@@ -99,6 +99,7 @@ const suites = [
   { name: "Universal MCP Client & Tool Discovery", file: "src/lib/mcp/test.ts" },
   { name: "External MCP Adapters (Slack/GitHub/Notion/Stripe)", file: "src/lib/mcp/adapters/test.ts" },
   { name: "MCP Server Registry & Endpoint Health", file: "src/lib/mcp/registry.test.ts" },
+  { name: "Number & Currency Formatting Edge Cases", file: "src/lib/format-number.test.ts" },
   { name: "Modular SKILL.md Parser & Runtime Injector", file: "src/lib/skills/test.ts" },
   { name: "RicoUI Generative UI & Live Dashboards Engine", file: "src/lib/ricoui/test.ts" },
   { name: "RICO-Browser Semantic Engine (@eN, Pool & Guards)", file: "src/lib/browser/semantic-v2.test.ts" },
