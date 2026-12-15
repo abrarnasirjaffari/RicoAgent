@@ -195,6 +195,10 @@ By default, Rico runs out-of-the-box in **local SQLite + High-Fidelity Sandbox S
 | `GEMINI_API_KEY` | Optional | Google Gemini API key (falls back to deterministic simulator if omitted). |
 | `DEEPSEEK_API_KEY` | Optional | DeepSeek API key for reasoning and batch workloads. |
 | `CRON_SECRET` | Optional | 32+ char Bearer secret for `POST /api/cron/sentinel` scheduled audits. |
+| `DECISION_MODEL_ENABLED` | Optional | Opt-in Decision Model toggle (`"false"` by default — uses zero-cost local heuristics when unset). |
+| `DECISION_MODEL_PROVIDER` | Optional | Active BYOK decision provider (`"none"` default, or `"google"`, `"jev"`, `"openai"`, `"openrouter"`, `"local"`). |
+| `TYPESAFE_API_KEY` / `OPENAI_API_KEY` / `OPENROUTER_API_KEY` | Optional | BYOK keys for TypeSafe `jev-1.14`, OpenAI Decisions, or OpenRouter (Google uses `GEMINI_API_KEY`). |
+| `LOCAL_DECISION_BASE_URL` | Optional | Local open-weight decision model endpoint (e.g., `http://127.0.0.1:11434` for Ollama/Clef/OpenJev). |
 
 ### 3. Start the Development Servers
 ```bash
@@ -237,6 +241,7 @@ npm test
 | `npm run test:ci:postgres` | 4 Suites (81 PG Cases) | Runs `test:postgres-runtime`, `test:payment-pg`, `test:payment-paths`, and `test:sentinel-cron` against a real PostgreSQL 16 server (`TEST_DATABASE_URL`). |
 | `npm run build:auth-test && npm run test:supabase-auth` | 32 Cases (E2E Server) | Builds production Next.js bundle, boots `next start` with a local GoTrue auth server, and tests login, refresh rotation, cookie tampering & payment confirmation. |
 | `npm run test:browser` | 5 Cases (Playwright) | Launches headless Chromium to verify DOM price scraping and parallel helper bots. |
+| `npm run eval:decisions` | Decision Evals (7 Domains) | Benchmarks accuracy, P50/P95 latency, calibration error (ECE), estimated cost & multi-provider parity offline (or `--live` with BYOK keys). |
 
 ---
 
