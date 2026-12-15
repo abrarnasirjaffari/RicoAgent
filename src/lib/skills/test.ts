@@ -183,6 +183,7 @@ Instructions here.
         const expectedIds = [
           "startup-credit-grant",
           "student-discount-enforcer",
+          "student-free-tools",
           "tax-deduction-ocr",
           "saas-renewal-negotiator",
           "payment-reconciler",
@@ -215,6 +216,20 @@ Instructions here.
           "Please reconcile payment mismatches and check for a double charge ledger break"
         );
         assert(reconMatches.length > 0 && reconMatches[0].skill.metadata.id === "payment-reconciler", "Matches payment-reconciler");
+
+        // Match student free-tools & credits playbook
+        const studentToolsMatches = skillInjector.matchSkills(
+          "How do I claim GitHub Student Pack, JetBrains student, Figma education, and student cloud credits?",
+          { persona: "student" }
+        );
+        assert(
+          studentToolsMatches.length > 0 && studentToolsMatches[0].skill.metadata.id === "student-free-tools",
+          "Matches student-free-tools"
+        );
+        const studentToolsInstructions = studentToolsMatches[0].skill.instructions.toLowerCase();
+        assert(studentToolsInstructions.includes("eligibility"), "Includes eligibility checklist");
+        assert(studentToolsInstructions.includes("verification"), "Includes verification steps");
+        assert(studentToolsInstructions.includes("graduation"), "Includes post-graduation renewal-trap warnings");
       },
     },
   ];
