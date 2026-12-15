@@ -104,6 +104,7 @@ const suites = [
   { name: "RicoUI Generative UI & Live Dashboards Engine", file: "src/lib/ricoui/test.ts" },
   { name: "Fiat currency formatting", file: "src/lib/format-fiat-currencies.test.ts" },
   { name: "RICO-Browser Semantic Engine (@eN, Pool & Guards)", file: "src/lib/browser/semantic-v2.test.ts" },
+  { name: "Decision Model Adapter & Safe Fallback", file: "src/lib/decisions/test.ts" },
 ];
 
 const results = [];
