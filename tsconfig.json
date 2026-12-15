@@ -18,9 +18,20 @@
       }
     ],
     "paths": {
-      "@/*": ["./src/*"]
+      "@/*": ["./src/*"],
+      "@rico/protocol": ["./packages/protocol/src/index.ts"]
     }
   },
   "include": ["next-env.d.ts", "**/*.ts", "**/*.tsx", ".next/types/**/*.ts"],
-  "exclude": ["node_modules", "website", "design", "packages", "apps"]
+  "exclude": [
+    "node_modules",
+    "website",
+    "extension",
+    "mobile",
+    "src-tauri",
+    "packages/sdk",
+    "packages/python-sdk",
+    "design",
+    "apps"
+  ]
 }

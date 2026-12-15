@@ -19,3 +19,11 @@
 /src/app/api/auth/                  @abrarnasirjaffari
 /scripts/                           @abrarnasirjaffari
 /render.yaml                        @abrarnasirjaffari
+/src-tauri/                         @abrarnasirjaffari
+/extension/                         @abrarnasirjaffari
+/packages/protocol/                 @abrarnasirjaffari
+/packages/sdk/                      @abrarnasirjaffari
+/packages/python-sdk/               @abrarnasirjaffari
+/catalogs/                          @abrarnasirjaffari
+/mobile/                            @abrarnasirjaffari
+/website/                           @abrarnasirjaffari

@@ -1,0 +1,10 @@
+# Keep root Next.js ESLint strictly scoped to the Core app (src/)
+website/
+extension/
+mobile/
+src-tauri/
+packages/
+catalogs/
+.next/
+out/
+dist/

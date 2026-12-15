@@ -1,0 +1,7 @@
+{
+  "name": "@rico/protocol",
+  "version": "0.1.0",
+  "description": "Shared zero-dependency TypeScript protocol types for Rico Core, Desktop (Tauri), Chromium Extension, Website, and Mobile.",
+  "private": true,
+  "types": "./src/index.ts"
+}

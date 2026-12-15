@@ -1,0 +1,96 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Rico Browser Co-Pilot</title>
+    <style>
+      :root {
+        color-scheme: light dark;
+        font-family: Inter, ui-sans-serif, system-ui, -apple-system, sans-serif;
+      }
+      body {
+        width: 300px;
+        margin: 0;
+        padding: 16px;
+        background: #ffffff;
+        color: #0d0d0d;
+      }
+      @media (prefers-color-scheme: dark) {
+        body {
+          background: #161618;
+          color: #f3f3f5;
+        }
+      }
+      .header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        margin-bottom: 14px;
+      }
+      .title {
+        font-size: 14px;
+        font-weight: 600;
+        letter-spacing: -0.015em;
+      }
+      .pill {
+        font-size: 11px;
+        padding: 3px 8px;
+        border-radius: 999px;
+        background: rgba(2, 133, 255, 0.12);
+        color: #0285ff;
+        font-weight: 500;
+      }
+      .meta {
+        font-size: 12px;
+        opacity: 0.72;
+        margin-bottom: 14px;
+        line-height: 1.45;
+      }
+      .actions {
+        display: grid;
+        gap: 8px;
+      }
+      button {
+        height: 34px;
+        border-radius: 10px;
+        border: 1px solid rgba(128, 128, 128, 0.22);
+        background: transparent;
+        color: inherit;
+        font-size: 12.5px;
+        font-weight: 500;
+        cursor: pointer;
+      }
+      button.primary {
+        background: #0d0d0d;
+        color: #ffffff;
+        border-color: transparent;
+      }
+      @media (prefers-color-scheme: dark) {
+        button.primary {
+          background: #f3f3f5;
+          color: #0d0d0d;
+        }
+      }
+      button.danger {
+        color: #c1322c;
+        border-color: rgba(193, 50, 44, 0.35);
+      }
+    </style>
+  </head>
+  <body>
+    <div class="header">
+      <div class="title">Rico Co-Pilot</div>
+      <div id="status-pill" class="pill">Checking…</div>
+    </div>
+    <div id="state-meta" class="meta">
+      Move your mouse or type anytime to take instant control. Double-tap Esc to stop all tasks.
+    </div>
+    <div class="actions">
+      <button id="btn-takeover" class="primary">Take Control</button>
+      <button id="btn-handback">Hand Back to Rico</button>
+      <button id="btn-kill" class="danger">Stop All (Esc Esc)</button>
+    </div>
+    <script type="module" src="./popup.js"></script>
+  </body>
+</html>

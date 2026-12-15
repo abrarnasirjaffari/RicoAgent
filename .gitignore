@@ -1,5 +1,7 @@
 # Local task and planning roadmap (strictly local, never pushed)
 task.md
+launch.md
+mvp.md
 
 # Dependencies
 node_modules/
@@ -46,3 +48,25 @@ pnpm-debug.log*
 # OS Files
 .DS_Store
 Thumbs.db
+
+# Tauri v2 Desktop (Windows / Linux / macOS)
+src-tauri/target/
+src-tauri/binaries/
+src-tauri/gen/
+*.AppImage
+*.deb
+*.msi
+*.dmg
+
+# Chromium Manifest V3 Extension
+extension/dist/
+extension/release/
+
+# Mobile (Expo CNG - Android & iOS native dirs generated at build time)
+mobile/.expo/
+mobile/android/
+mobile/ios/
+mobile/dist/
+
+# Local runtime IPC lockfile
+.rico-runtime.json

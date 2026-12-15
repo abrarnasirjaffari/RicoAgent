@@ -1,0 +1,23 @@
+{
+  "manifest_version": 3,
+  "name": "Rico — Local AI Finance & Browser Co-Pilot",
+  "version": "0.1.0",
+  "description": "Zero-flag local Chromium bridge for Rico Desktop with semantic @eN DOM control, instant takeover, Teach Mode, and Agent-Blind Vault fill.",
+  "permissions": ["activeTab", "tabs", "scripting", "storage"],
+  "host_permissions": ["http://127.0.0.1/*", "http://localhost/*"],
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  },
+  "content_scripts": [
+    {
+      "matches": ["http://*/*", "https://*/*"],
+      "js": ["content.js"],
+      "run_at": "document_idle"
+    }
+  ],
+  "action": {
+    "default_title": "Rico Browser Co-Pilot",
+    "default_popup": "popup.html"
+  }
+}

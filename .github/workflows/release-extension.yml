@@ -1,0 +1,45 @@
+name: Build Chromium Extension (Manifest V3)
+
+on:
+  pull_request:
+    paths:
+      - "extension/**"
+      - "packages/protocol/**"
+      - ".github/workflows/release-extension.yml"
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-extension:
+    name: Typecheck & Bundle Chromium MV3 Extension
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22.14.0"
+          cache: "npm"
+          cache-dependency-path: extension/package-lock.json
+
+      - name: Install Extension Dependencies
+        run: npm --prefix extension ci
+
+      - name: Typecheck Extension & Shared Protocol
+        run: npm --prefix extension run typecheck
+
+      - name: Build Manifest V3 Bundle
+        run: npm --prefix extension run build
+
+      - name: Upload Chromium Extension Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: rico-chromium-extension-mv3
+          path: extension/dist

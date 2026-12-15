@@ -1,0 +1,17 @@
+{
+  "name": "rico-browser-extension",
+  "version": "0.1.0",
+  "description": "Rico Chromium Manifest V3 Browser Extension for Chrome, Edge, Brave, Arc, Opera, and Vivaldi.",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "node scripts/build.mjs --watch",
+    "build": "node scripts/build.mjs",
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "@types/chrome": "^0.0.287",
+    "esbuild": "^0.25.0",
+    "typescript": "^5.7.3"
+  }
+}

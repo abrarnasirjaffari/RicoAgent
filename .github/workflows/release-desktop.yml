@@ -1,0 +1,67 @@
+name: Build Desktop Releases (Windows & Linux)
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-desktop:
+    name: Build ${{ matrix.platform }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: windows-x64
+            runner: windows-latest
+            config_overlay: src-tauri/tauri.windows.conf.json
+          - platform: linux-x64
+            runner: ubuntu-latest
+            config_overlay: src-tauri/tauri.linux.conf.json
+          # Post-MVP (macOS deferred per mvp.md):
+          # - platform: macos-arm64
+          #   runner: macos-latest
+          #   config_overlay: src-tauri/tauri.macos.conf.json
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22.14.0"
+          cache: "npm"
+          cache-dependency-path: package-lock.json
+
+      - name: Setup Rust Stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install Linux System Dependencies (WebKitGTK + libsecret)
+        if: matrix.runner == 'ubuntu-latest'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf libsecret-1-dev
+
+      - name: Install Core App Dependencies (Native per OS)
+        run: npm ci
+
+      - name: Build Standalone Next.js Sidecar
+        run: npm run build:desktop-sidecar
+
+      - name: Build Tauri v2 Bundle
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          args: --config ${{ matrix.config_overlay }}
+          tagName: v__VERSION__
+          releaseName: "Rico v__VERSION__"
+          releaseBody: "Local-first Rico Desktop release for Windows (.exe/.msi) and Linux (.AppImage/.deb)."
+          releaseDraft: true
+          prerelease: false
