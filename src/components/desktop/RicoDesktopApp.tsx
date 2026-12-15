@@ -1,6 +1,7 @@
 "use client";
 
 import React, { useEffect, useState } from "react";
+import { DesktopCallModal } from "./DesktopCallModal";
 import { DesktopGoalsPage } from "./DesktopGoalsPage";
 import { DesktopIdeasPage } from "./DesktopIdeasPage";
 import { DesktopLeftSidebar } from "./DesktopLeftSidebar";
@@ -429,6 +430,7 @@ export function RicoDesktopApp() {
   const [selectedSeats, setSelectedSeats] = useState<string[]>(["2-4", "2-5"]);
   const [isTakenOver, setIsTakenOver] = useState(false);
   const [isCallActive, setIsCallActive] = useState(false);
+  const [isCallModalOpen, setIsCallModalOpen] = useState(false);
   const [isLiveControlActive, setIsLiveControlActive] = useState(false);
   const [approval, setApproval] =
     useState<DesktopApprovalRequest>(INITIAL_APPROVAL);
@@ -466,6 +468,10 @@ export function RicoDesktopApp() {
         return;
       }
       if (e.key === "Escape") {
+        if (isCallModalOpen) {
+          setIsCallModalOpen(false);
+          return;
+        }
         if (isSettingsOpen) {
           setIsSettingsOpen(false);
           return;
@@ -485,7 +491,7 @@ export function RicoDesktopApp() {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [isSearchOpen, isSettingsOpen]);
+  }, [isSearchOpen, isSettingsOpen, isCallModalOpen]);
 
   const handleSelectTab = (tab: DesktopTabId) => {
     setActiveTab(tab);
@@ -583,6 +589,39 @@ export function RicoDesktopApp() {
         time: nowTimeLabel(),
       },
       ...prev,
+    ]);
+  };
+
+  const handleCallButtonClick = () => {
+    if (isCallActive) {
+      setIsCallActive(false);
+      setActivities((cur) => [
+        {
+          id: `act-${Date.now()}`,
+          title: "Ended voice session",
+          description: "Microphone muted and Live Voice closed",
+          time: nowTimeLabel(),
+          kind: "check",
+        },
+        ...cur,
+      ]);
+      return;
+    }
+    setIsCallModalOpen(true);
+  };
+
+  const handleConfirmStartCall = () => {
+    setIsCallModalOpen(false);
+    setIsCallActive(true);
+    setActivities((cur) => [
+      {
+        id: `act-${Date.now()}`,
+        title: "Started Live Voice call",
+        description: "Rico is listening · Mute or end anytime",
+        time: nowTimeLabel(),
+        kind: "control",
+      },
+      ...cur,
     ]);
   };
 
@@ -837,7 +876,7 @@ export function RicoDesktopApp() {
           isDrawerOpen={isDrawerOpen}
           onOpenDrawer={() => setIsDrawerOpen(true)}
           isCallActive={isCallActive}
-          onToggleCall={() => setIsCallActive((prev) => !prev)}
+          onToggleCall={handleCallButtonClick}
           isLiveControlActive={isLiveControlActive}
           onToggleLiveControl={handleToggleLiveControl}
           statusSubtext={statusSubtext}
@@ -861,6 +900,14 @@ export function RicoDesktopApp() {
           />
         </div>
       )}
+
+      {/* Voice Call Intro Modal */}
+      <DesktopCallModal
+        isOpen={isCallModalOpen}
+        isDark={settings.themeMode === "dark"}
+        onStartCall={handleConfirmStartCall}
+        onClose={() => setIsCallModalOpen(false)}
+      />
 
       {/* Deep Settings Modal (12 Pages) */}
       <DesktopSettingsModal
