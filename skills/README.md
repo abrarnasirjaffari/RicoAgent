@@ -9,6 +9,7 @@ skills/
 ├── core/                         # Core spending, savings, tax & renewal guardrails
 │   ├── startup-pitch/            # Startup Credit & Grant Application Drafter
 │   ├── student-discount/         # Student 50% Discount Enforcer
+│   ├── student-free-tools/       # Student Free-Tools & Credits Playbook
 │   ├── tax-deduction-ocr/        # IRS Schedule C Tax Deduction Classifier
 │   └── saas-renewal-negotiator/  # Annual Lock-In & Zombie Seat Negotiator
 │
