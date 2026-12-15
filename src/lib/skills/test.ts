@@ -190,6 +190,7 @@ Instructions here.
           "monthly-spend-closer",
           "saas-unit-economics",
           "invoice-statement-auditor",
+          "freelancer-cashflow",
           "cloud-credit-domino",
         ];
 
@@ -230,6 +231,20 @@ Instructions here.
         assert(studentToolsInstructions.includes("eligibility"), "Includes eligibility checklist");
         assert(studentToolsInstructions.includes("verification"), "Includes verification steps");
         assert(studentToolsInstructions.includes("graduation"), "Includes post-graduation renewal-trap warnings");
+
+        // Match freelancer cashflow playbook
+        const freelancerMatches = skillInjector.matchSkills(
+          "Help me split irregular income into a tax reserve bucket, emergency buffer, and check multi-currency invoice FX fees",
+          { persona: "freelancer" }
+        );
+        assert(
+          freelancerMatches.length > 0 && freelancerMatches[0].skill.metadata.id === "freelancer-cashflow",
+          "Matches freelancer-cashflow"
+        );
+        const freelancerInstructions = freelancerMatches[0].skill.instructions.toLowerCase();
+        assert(freelancerInstructions.includes("tax reserve"), "Includes tax reserve bucket");
+        assert(freelancerInstructions.includes("emergency buffer"), "Includes emergency buffer bucket");
+        assert(freelancerInstructions.includes("fx"), "Includes multi-currency FX fee reminders");
       },
     },
   ];
