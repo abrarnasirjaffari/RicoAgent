@@ -10,7 +10,8 @@ skills/
 │   ├── startup-pitch/            # Startup Credit & Grant Application Drafter
 │   ├── student-discount/         # Student 50% Discount Enforcer
 │   ├── tax-deduction-ocr/        # IRS Schedule C Tax Deduction Classifier
-│   └── saas-renewal-negotiator/  # Annual Lock-In & Zombie Seat Negotiator
+│   ├── saas-renewal-negotiator/  # Annual Lock-In & Zombie Seat Negotiator
+│   └── annual-vs-monthly-audit/  # Annual vs Monthly Break-Even & Lock-In Auditor
 │
 ├── finance-ops/                  # Autonomous FinOps, reconciliation & runway auditing
 │   ├── payment-reconciler/       # PayPal, card & mandate variance reconciler

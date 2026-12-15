@@ -185,6 +185,7 @@ Instructions here.
           "student-discount-enforcer",
           "tax-deduction-ocr",
           "saas-renewal-negotiator",
+          "annual-vs-monthly-audit",
           "payment-reconciler",
           "monthly-spend-closer",
           "saas-unit-economics",
@@ -215,6 +216,18 @@ Instructions here.
           "Please reconcile payment mismatches and check for a double charge ledger break"
         );
         assert(reconMatches.length > 0 && reconMatches[0].skill.metadata.id === "payment-reconciler", "Matches payment-reconciler");
+
+        // Match annual vs monthly subscription audit playbook
+        const annualAuditMatches = skillInjector.matchSkills(
+          "Run an annual vs monthly billing audit to see if switching to annual is worth it with break-even subscription math"
+        );
+        assert(
+          annualAuditMatches.length > 0 && annualAuditMatches[0].skill.metadata.id === "annual-vs-monthly-audit",
+          "Matches annual-vs-monthly-audit"
+        );
+        const annualAuditInstructions = annualAuditMatches[0].skill.instructions.toLowerCase();
+        assert(annualAuditInstructions.includes("break-even"), "Includes break-even math");
+        assert(annualAuditInstructions.includes("6") && annualAuditInstructions.includes("15%"), "Includes >6 months and >=15% rules");
       },
     },
   ];
