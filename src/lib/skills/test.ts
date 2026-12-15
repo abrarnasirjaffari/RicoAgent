@@ -189,6 +189,7 @@ Instructions here.
           "monthly-spend-closer",
           "saas-unit-economics",
           "invoice-statement-auditor",
+          "cloud-ai-cost-hygiene",
           "cloud-credit-domino",
         ];
 
@@ -215,6 +216,20 @@ Instructions here.
           "Please reconcile payment mismatches and check for a double charge ledger break"
         );
         assert(reconMatches.length > 0 && reconMatches[0].skill.metadata.id === "payment-reconciler", "Matches payment-reconciler");
+
+        // Match cloud & AI API cost-cutting checklist
+        const cloudCostMatches = skillInjector.matchSkills(
+          "Help with cloud cost cutting, runaway token spend, idle cloud vm, and aws billing alert setup",
+          { persona: "founder" }
+        );
+        assert(
+          cloudCostMatches.length > 0 && cloudCostMatches[0].skill.metadata.id === "cloud-ai-cost-hygiene",
+          "Matches cloud-ai-cost-hygiene"
+        );
+        const cloudCostInstructions = cloudCostMatches[0].skill.instructions.toLowerCase();
+        for (const provider of ["aws", "gcp", "vercel", "supabase", "openai", "anthropic", "gemini"]) {
+          assert(cloudCostInstructions.includes(provider), `Includes ${provider} billing checklist`);
+        }
       },
     },
   ];

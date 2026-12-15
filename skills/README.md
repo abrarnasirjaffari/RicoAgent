@@ -16,7 +16,8 @@ skills/
 │   ├── payment-reconciler/       # PayPal, card & mandate variance reconciler
 │   ├── monthly-spend-closer/     # Month-end close, accruals & variance commentary
 │   ├── saas-unit-economics/      # Burn rate, runway & AI/cloud gross margin modeler
-│   └── invoice-statement-auditor/# Line-item math, rate & billing error auditor
+│   ├── invoice-statement-auditor/# Line-item math, rate & billing error auditor
+│   └── cloud-ai-cost-hygiene/    # Cloud & AI API billing alerts and waste checklist
 │
 └── founder-playbooks/            # Real-world founder credit chains & approval patterns
     └── cloud-credit-domino/      # Stack-filtered partner chain ($50k PostHog -> $25k AWS & GCP)
