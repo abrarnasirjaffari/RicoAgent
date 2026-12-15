@@ -3,10 +3,11 @@
 import React, { useState } from "react";
 import Image from "next/image";
 import {
+  Briefcase,
   CalendarDays,
+  GraduationCap,
   LayoutGrid,
   Lightbulb,
-  Map,
   MessageCircle,
   PanelLeft,
   Plus,
@@ -14,7 +15,6 @@ import {
   ShoppingBag,
   SquareCheck,
   SquarePen,
-  Trophy,
   Wallet,
   type LucideIcon,
 } from "lucide-react";
@@ -54,16 +54,16 @@ function SpaceGlyph({ icon, color }: { icon: DesktopSpace["icon"]; color: string
     strokeWidth: 1.75,
   };
   switch (icon) {
+    case "briefcase":
+      return <Briefcase {...props} />;
+    case "wallet":
+      return <Wallet {...props} />;
+    case "graduation-cap":
+      return <GraduationCap {...props} />;
     case "calendar-days":
       return <CalendarDays {...props} />;
     case "shopping-bag":
       return <ShoppingBag {...props} />;
-    case "map":
-      return <Map {...props} />;
-    case "wallet":
-      return <Wallet {...props} />;
-    case "trophy":
-      return <Trophy {...props} />;
   }
 }
 

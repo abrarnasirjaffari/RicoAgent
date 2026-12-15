@@ -5,8 +5,15 @@ export type DrawerSegmentId = "activity" | "permissions" | "schedule" | "identit
 export interface DesktopSpace {
   id: string;
   name: string;
-  icon: "calendar-days" | "shopping-bag" | "map" | "wallet" | "trophy";
+  role: "Company CFO" | "Personal Finance" | "Student" | "Custom";
+  subtitle: string;
+  cfoEmail: string;
+  theme: "navy" | "forest" | "linen" | "slate";
+  kicker: string;
+  icon: "briefcase" | "wallet" | "graduation-cap" | "calendar-days" | "shopping-bag";
   iconColor: string;
+  metrics: Array<{ label: string; value: string }>;
+  updatedAt: string;
 }
 
 export interface SeatCoord {

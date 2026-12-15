@@ -5,7 +5,9 @@ import { DesktopCallModal } from "./DesktopCallModal";
 import { DesktopGoalsPage } from "./DesktopGoalsPage";
 import { DesktopIdeasPage } from "./DesktopIdeasPage";
 import { DesktopLeftSidebar } from "./DesktopLeftSidebar";
+import { DesktopLibraryPage } from "./DesktopLibraryPage";
 import { DesktopMainChat } from "./DesktopMainChat";
+import { DesktopSpacePage } from "./DesktopSpacePage";
 import { DesktopStatusDrawer } from "./DesktopStatusDrawer";
 import { DesktopSettingsModal } from "./settings/DesktopSettingsModal";
 import type {
@@ -25,34 +27,58 @@ import type {
 
 const INITIAL_SPACES: DesktopSpace[] = [
   {
-    id: "weekly-planner",
-    name: "Weekly Planner",
-    icon: "calendar-days",
+    id: "company-cfo",
+    name: "Company CFO",
+    role: "Company CFO",
+    subtitle:
+      "Startup burn rate, Stripe & AWS bills, 100 startup credit programs, and investor outreach.",
+    cfoEmail: "rico@yourcompany.com",
+    theme: "navy",
+    kicker: "COMPANY CFO SPACE · ISOLATED LEDGER",
+    icon: "briefcase",
     iconColor: "#2563EB",
+    metrics: [
+      { label: "Monthly SaaS burn", value: "$1,840" },
+      { label: "Matched credits", value: "$222,000" },
+      { label: "Active mandates", value: "6" },
+    ],
+    updatedAt: "Just now",
   },
   {
-    id: "shopping-hub",
-    name: "Shopping Hub",
-    icon: "shopping-bag",
-    iconColor: "#D97706",
-  },
-  {
-    id: "scotland-trip",
-    name: "Scotland Trip Planner",
-    icon: "map",
-    iconColor: "#059669",
-  },
-  {
-    id: "monthly-budget",
-    name: "Monthly Budget",
+    id: "personal-finance",
+    name: "Personal Finance",
+    role: "Personal Finance",
+    subtitle:
+      "Bills calendar, free-trial auto-killer, USD ↔ PKR FX leak detector, and safe-to-spend budget.",
+    cfoEmail: "finance@personal.local",
+    theme: "forest",
+    kicker: "PERSONAL FINANCE · PRIVATE ON-DEVICE",
     icon: "wallet",
-    iconColor: "#7C3AED",
+    iconColor: "#059669",
+    metrics: [
+      { label: "Safe to spend", value: "$420" },
+      { label: "Upcoming bills", value: "4" },
+      { label: "Active trials", value: "2" },
+    ],
+    updatedAt: "Today",
   },
   {
-    id: "fantasy-football",
-    name: "Fantasy Football",
-    icon: "trophy",
-    iconColor: "#DC2626",
+    id: "student-hub",
+    name: "Student Hub",
+    role: "Student",
+    subtitle:
+      ".edu freebies & student packs, grants and hackathons radar, weekly allowance cap, and bill splits.",
+    cfoEmail: "student@rico.local",
+    theme: "linen",
+    kicker: "STUDENT PACK · .EDU PERKS & GRANTS",
+    icon: "graduation-cap",
+    iconColor: "#D97706",
+    metrics: [
+      { label: "Perks claimed", value: "5" },
+      { label: "Weekly allowance", value: "$45 left" },
+      { label: "Open grants", value: "8" },
+    ],
+    updatedAt: "Yesterday",
   },
 ];
 
@@ -506,22 +532,68 @@ export function RicoDesktopApp() {
     const palette: Array<{
       icon: DesktopSpace["icon"];
       iconColor: string;
+      theme: DesktopSpace["theme"];
     }> = [
-      { icon: "wallet", iconColor: "#7C3AED" },
-      { icon: "calendar-days", iconColor: "#2563EB" },
-      { icon: "shopping-bag", iconColor: "#D97706" },
-      { icon: "map", iconColor: "#059669" },
-      { icon: "trophy", iconColor: "#DC2626" },
+      { icon: "briefcase", iconColor: "#2563EB", theme: "navy" },
+      { icon: "wallet", iconColor: "#059669", theme: "forest" },
+      { icon: "graduation-cap", iconColor: "#D97706", theme: "linen" },
+      { icon: "calendar-days", iconColor: "#7C3AED", theme: "slate" },
+      { icon: "shopping-bag", iconColor: "#DC2626", theme: "navy" },
     ];
     const pick = palette[spaces.length % palette.length];
+    const slug = name
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, "-")
+      .replace(/^-|-$/g, "");
     const created: DesktopSpace = {
       id: `space-${Date.now()}`,
       name,
+      role: "Custom",
+      subtitle:
+        "Isolated local space with its own chat, receipts, budget rules, and MEMORY.md.",
+      cfoEmail: `${slug || "space"}@rico.local`,
+      theme: pick.theme,
+      kicker: "CUSTOM SPACE · ISOLATED LEDGER",
       icon: pick.icon,
       iconColor: pick.iconColor,
+      metrics: [
+        { label: "Month spend", value: "$0" },
+        { label: "Saved docs", value: "0" },
+        { label: "Active rules", value: "1" },
+      ],
+      updatedAt: "Just now",
     };
     setSpaces((prev) => [...prev, created]);
     setActiveSpaceId(created.id);
+  };
+
+  const handleRunPromptInChat = (prompt: string) => {
+    setActiveTab("main-chat");
+    setActiveSpaceId(null);
+    setMessages((prev) => [
+      ...prev,
+      {
+        id: `msg-lib-${Date.now()}`,
+        sender: "user",
+        kind: "text",
+        content: prompt,
+      },
+      {
+        id: `msg-lib-reply-${Date.now() + 1}`,
+        sender: "assistant",
+        kind: "text",
+        maxWidth: 460,
+        content:
+          "Got it — loading your local MEMORY.md and workspace context now. I'll pause before any external submit or charge.",
+      },
+    ]);
+  };
+
+  const handleStartSpaceChat = (space: DesktopSpace, prompt?: string) => {
+    setActiveTab("main-chat");
+    setActiveSpaceId(null);
+    if (!prompt) return;
+    handleRunPromptInChat(`[${space.name}] ${prompt}`);
   };
 
   const handleToggleSeat = (seatKey: string) => {
@@ -791,99 +863,147 @@ export function RicoDesktopApp() {
         />
       )}
 
-      {activeTab === "ideas" && activeSpaceId === null ? (
-        <DesktopIdeasPage
-          ideas={ideas}
-          onDismissIdea={(id) =>
-            setIdeas((prev) => prev.filter((item) => item.id !== id))
-          }
-          onRunInChat={handleRunIdeaInChat}
-          onAddToGoals={handleAddIdeaToGoals}
-          isSidebarOpen={isSidebarOpen}
-          onOpenSidebar={() => setIsSidebarOpen(true)}
-          isDrawerOpen={isDrawerOpen}
-          onOpenDrawer={() => setIsDrawerOpen(true)}
-        />
-      ) : activeTab === "goals" && activeSpaceId === null ? (
-        <DesktopGoalsPage
-          goals={goals}
-          onToggleComplete={(id) =>
-            setGoals((prev) =>
-              prev.map((g) =>
-                g.id === id
-                  ? {
-                      ...g,
-                      status: g.status === "completed" ? "tracking" : "completed",
-                      progress: g.status === "completed" ? 50 : 100,
-                      updatedAt:
-                        g.status === "completed" ? "Reopened" : "Completed now",
-                    }
-                  : g
-              )
-            )
-          }
-          onTogglePause={(id) =>
-            setGoals((prev) =>
-              prev.map((g) =>
-                g.id === id
-                  ? {
-                      ...g,
-                      status: g.status === "paused" ? "tracking" : "paused",
-                      updatedAt: g.status === "paused" ? "Resumed" : "Paused",
-                    }
-                  : g
-              )
-            )
-          }
-          onBumpProgress={(id) =>
-            setGoals((prev) =>
-              prev.map((g) => {
-                if (g.id !== id) return g;
-                const nextProgress = Math.min(100, g.progress + 10);
-                return {
-                  ...g,
-                  progress: nextProgress,
-                  status: nextProgress === 100 ? "completed" : g.status,
-                  updatedAt:
-                    nextProgress === 100 ? "Completed now" : "Updated just now",
-                };
-              })
-            )
-          }
-          onDeleteGoal={(id) =>
-            setGoals((prev) => prev.filter((g) => g.id !== id))
-          }
-          onCreateGoal={handleCreateGoal}
-          onDiscussGoal={handleDiscussGoal}
-          isSidebarOpen={isSidebarOpen}
-          onOpenSidebar={() => setIsSidebarOpen(true)}
-          isDrawerOpen={isDrawerOpen}
-          onOpenDrawer={() => setIsDrawerOpen(true)}
-        />
-      ) : (
-        <DesktopMainChat
-          messages={messages}
-          composerValue={composerValue}
-          onComposerChange={setComposerValue}
-          onSendMessage={handleSendMessage}
-          selectedSeats={selectedSeats}
-          onToggleSeat={handleToggleSeat}
-          onConfirmSeats={handleConfirmSeats}
-          isTakenOver={isTakenOver}
-          onToggleTakeOver={() => setIsTakenOver((prev) => !prev)}
-          isSidebarOpen={isSidebarOpen}
-          onOpenSidebar={() => setIsSidebarOpen(true)}
-          isDrawerOpen={isDrawerOpen}
-          onOpenDrawer={() => setIsDrawerOpen(true)}
-          isCallActive={isCallActive}
-          onToggleCall={handleCallButtonClick}
-          isLiveControlActive={isLiveControlActive}
-          onToggleLiveControl={handleToggleLiveControl}
-          statusSubtext={statusSubtext}
-        />
-      )}
+      {(() => {
+        const activeSpace = activeSpaceId
+          ? spaces.find((s) => s.id === activeSpaceId) ?? null
+          : null;
 
-      {isDrawerOpen && (
+        if (activeSpace) {
+          return (
+            <DesktopSpacePage
+              space={activeSpace}
+              onStartSpaceChat={handleStartSpaceChat}
+              onOpenSpaceSettings={() => openSettingsAt("data-controls")}
+              isSidebarOpen={isSidebarOpen}
+              onOpenSidebar={() => setIsSidebarOpen(true)}
+              isDrawerOpen={isDrawerOpen}
+              onOpenDrawer={() => setIsDrawerOpen(true)}
+            />
+          );
+        }
+
+        if (activeTab === "library") {
+          return (
+            <DesktopLibraryPage
+              spaces={spaces}
+              onOpenSpace={(id) => setActiveSpaceId(id)}
+              onCreateSpace={handleCreateSpace}
+              onRunPromptInChat={handleRunPromptInChat}
+              onOpenSystemFileEditor={() => openSettingsAt("data-controls")}
+              isSidebarOpen={isSidebarOpen}
+              onOpenSidebar={() => setIsSidebarOpen(true)}
+            />
+          );
+        }
+
+        if (activeTab === "ideas") {
+          return (
+            <DesktopIdeasPage
+              ideas={ideas}
+              onDismissIdea={(id) =>
+                setIdeas((prev) => prev.filter((item) => item.id !== id))
+              }
+              onRunInChat={handleRunIdeaInChat}
+              onAddToGoals={handleAddIdeaToGoals}
+              isSidebarOpen={isSidebarOpen}
+              onOpenSidebar={() => setIsSidebarOpen(true)}
+              isDrawerOpen={isDrawerOpen}
+              onOpenDrawer={() => setIsDrawerOpen(true)}
+            />
+          );
+        }
+
+        if (activeTab === "goals") {
+          return (
+            <DesktopGoalsPage
+              goals={goals}
+              onToggleComplete={(id) =>
+                setGoals((prev) =>
+                  prev.map((g) =>
+                    g.id === id
+                      ? {
+                          ...g,
+                          status:
+                            g.status === "completed" ? "tracking" : "completed",
+                          progress: g.status === "completed" ? 50 : 100,
+                          updatedAt:
+                            g.status === "completed"
+                              ? "Reopened"
+                              : "Completed now",
+                        }
+                      : g
+                  )
+                )
+              }
+              onTogglePause={(id) =>
+                setGoals((prev) =>
+                  prev.map((g) =>
+                    g.id === id
+                      ? {
+                          ...g,
+                          status: g.status === "paused" ? "tracking" : "paused",
+                          updatedAt:
+                            g.status === "paused" ? "Resumed" : "Paused",
+                        }
+                      : g
+                  )
+                )
+              }
+              onBumpProgress={(id) =>
+                setGoals((prev) =>
+                  prev.map((g) => {
+                    if (g.id !== id) return g;
+                    const nextProgress = Math.min(100, g.progress + 10);
+                    return {
+                      ...g,
+                      progress: nextProgress,
+                      status: nextProgress === 100 ? "completed" : g.status,
+                      updatedAt:
+                        nextProgress === 100
+                          ? "Completed now"
+                          : "Updated just now",
+                    };
+                  })
+                )
+              }
+              onDeleteGoal={(id) =>
+                setGoals((prev) => prev.filter((g) => g.id !== id))
+              }
+              onCreateGoal={handleCreateGoal}
+              onDiscussGoal={handleDiscussGoal}
+              isSidebarOpen={isSidebarOpen}
+              onOpenSidebar={() => setIsSidebarOpen(true)}
+              isDrawerOpen={isDrawerOpen}
+              onOpenDrawer={() => setIsDrawerOpen(true)}
+            />
+          );
+        }
+
+        return (
+          <DesktopMainChat
+            messages={messages}
+            composerValue={composerValue}
+            onComposerChange={setComposerValue}
+            onSendMessage={handleSendMessage}
+            selectedSeats={selectedSeats}
+            onToggleSeat={handleToggleSeat}
+            onConfirmSeats={handleConfirmSeats}
+            isTakenOver={isTakenOver}
+            onToggleTakeOver={() => setIsTakenOver((prev) => !prev)}
+            isSidebarOpen={isSidebarOpen}
+            onOpenSidebar={() => setIsSidebarOpen(true)}
+            isDrawerOpen={isDrawerOpen}
+            onOpenDrawer={() => setIsDrawerOpen(true)}
+            isCallActive={isCallActive}
+            onToggleCall={handleCallButtonClick}
+            isLiveControlActive={isLiveControlActive}
+            onToggleLiveControl={handleToggleLiveControl}
+            statusSubtext={statusSubtext}
+          />
+        );
+      })()}
+
+      {isDrawerOpen && !(activeTab === "library" && activeSpaceId === null) && (
         <div className="hidden min-[1180px]:flex h-full shrink-0">
           <DesktopStatusDrawer
             activeSegment={activeSegment}
