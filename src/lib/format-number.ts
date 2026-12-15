@@ -25,9 +25,18 @@ function formatAbbreviated(absValue: number, decimals: number): string {
     { threshold: 1e3, suffix: "K" },
   ];
 
-  for (const tier of tiers) {
+  for (let i = 0; i < tiers.length; i++) {
+    const tier = tiers[i];
     if (absValue >= tier.threshold) {
       const scaled = roundHalfAwayFromZero(absValue / tier.threshold, decimals);
+      // Rounding can push a value into the next tier (999,999 -> 1000K).
+      // Promote it so it reads as 1M instead.
+      if (scaled >= 1000 && i > 0) {
+        const next = tiers[i - 1];
+        const promoted = roundHalfAwayFromZero(absValue / next.threshold, decimals);
+        const fixed = promoted.toFixed(decimals).replace(/\.?0+$/, "");
+        return `${fixed}${next.suffix}`;
+      }
       const fixed = scaled.toFixed(decimals).replace(/\.?0+$/, "");
       return `${fixed}${tier.suffix}`;
     }

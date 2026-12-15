@@ -40,6 +40,7 @@
     "test:mcp": "tsx src/lib/mcp/test.ts",
     "test:adapters": "tsx src/lib/mcp/adapters/test.ts",
     "test:registry": "tsx src/lib/mcp/registry.test.ts",
+    "test:format-number": "tsx src/lib/format-number.test.ts",
     "test:paypal-safety": "tsx src/lib/paypal/provider-safety.test.ts",
     "test:payment-paths": "tsx src/lib/safety/guarded-payment.pg.test.ts",
     "test:ownership": "tsx src/lib/safety/mandate-ownership.test.ts",
