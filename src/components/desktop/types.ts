@@ -45,3 +45,28 @@ export interface DesktopApprovalRequest {
   description: string;
   status: "pending" | "allowed" | "denied";
 }
+
+import type { Idea3DIconKey } from "./Idea3DIcons";
+
+export type DesktopIdeaGroup = "favorites" | "productivity";
+
+export interface DesktopIdea {
+  id: string;
+  title: string;
+  description: string;
+  group: DesktopIdeaGroup;
+  impactLabel: string;
+  icon: Idea3DIconKey;
+  addedToGoals?: boolean;
+}
+
+export interface DesktopGoal {
+  id: string;
+  title: string;
+  subtitle: string;
+  category: "Savings" | "Credits" | "Runway" | "Personal";
+  progress: number;
+  targetLabel: string;
+  status: "tracking" | "paused" | "completed";
+  updatedAt: string;
+}

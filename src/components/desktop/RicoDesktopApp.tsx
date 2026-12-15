@@ -1,6 +1,8 @@
 "use client";
 
 import React, { useEffect, useState } from "react";
+import { DesktopGoalsPage } from "./DesktopGoalsPage";
+import { DesktopIdeasPage } from "./DesktopIdeasPage";
 import { DesktopLeftSidebar } from "./DesktopLeftSidebar";
 import { DesktopMainChat } from "./DesktopMainChat";
 import { DesktopStatusDrawer } from "./DesktopStatusDrawer";
@@ -13,6 +15,8 @@ import type {
   DesktopActivityItem,
   DesktopApprovalRequest,
   DesktopChatMessage,
+  DesktopGoal,
+  DesktopIdea,
   DesktopSpace,
   DesktopTabId,
   DrawerSegmentId,
@@ -127,6 +131,116 @@ const INITIAL_APPROVAL: DesktopApprovalRequest = {
   description: "2 tickets (C5, C6) · Link Wallet ••4242",
   status: "pending",
 };
+
+const INITIAL_IDEAS: DesktopIdea[] = [
+  {
+    id: "idea-burn-board",
+    title: "Before tomorrow morning, I can prep your live SaaS burn board",
+    description:
+      "I can pull every recurring subscription from Stripe, AWS, and your Gmail receipts into a single monthly ledger, flag idle seats, and surface the three highest-impact cancellations right at the top.",
+    group: "favorites",
+    impactLabel: "Save ~$340/mo",
+    icon: "bar-chart",
+  },
+  {
+    id: "idea-cloud-credits",
+    title: "I can draft your Top 12 startup credit applications",
+    description:
+      "Using your MEMORY.md pre-seed profile, I can prepare copy-ready answers for AWS Activate, Google Cloud, Cloudflare, and Vercel, fill each portal in your browser, and pause so you review and submit yourself.",
+    group: "favorites",
+    impactLabel: "+$25k credits",
+    icon: "clipboard",
+  },
+  {
+    id: "idea-student-perks",
+    title: "Before free trials renew, I can time cancellations and discount requests",
+    description:
+      "I can log every trial expiry from your inbox, remind you on WhatsApp or Telegram 24 hours ahead, and draft polite retention-discount messages from rico@yourcompany.com before any card gets billed.",
+    group: "favorites",
+    impactLabel: "Zero surprises",
+    icon: "ticket",
+  },
+  {
+    id: "idea-price-drop",
+    title: "I can get you money back when a tracked price drops",
+    description:
+      "Forward a receipt or order confirmation and I watch retailer and card price-protection windows automatically, alerting you the moment a refund claim opens.",
+    group: "favorites",
+    impactLabel: "Auto-watch",
+    icon: "coins",
+  },
+  {
+    id: "idea-invoice-chaser",
+    title: "I can chase overdue client invoices every Friday automatically",
+    description:
+      "I track unpaid receivables in your local SQLite ledger and prepare calm, polite follow-up drafts from your CFO mailbox—each waiting for your 1-tap approval before sending.",
+    group: "productivity",
+    impactLabel: "Faster cash flow",
+    icon: "envelope",
+  },
+  {
+    id: "idea-fx-leaks",
+    title: "I can spot hidden USD ↔ PKR card conversion leaks",
+    description:
+      "I compare the rate charged on Wise, Payoneer, and local bank cards against mid-market FX so you always know which rail costs the least on international SaaS bills.",
+    group: "productivity",
+    impactLabel: "Cut FX fees",
+    icon: "card",
+  },
+];
+
+const INITIAL_GOALS: DesktopGoal[] = [
+  {
+    id: "goal-saas-cap",
+    title: "Monthly SaaS Spend Cap",
+    subtitle: "On track · $342 spent of $500 monthly ceiling",
+    category: "Savings",
+    progress: 68,
+    targetLabel: "$500 / mo",
+    status: "tracking",
+    updatedAt: "Today",
+  },
+  {
+    id: "goal-cloud-credits",
+    title: "Claim $50,000 in Startup Cloud Credits",
+    subtitle: "2 of 5 applications submitted · AWS Activate ready for review",
+    category: "Credits",
+    progress: 40,
+    targetLabel: "$50,000 credits",
+    status: "tracking",
+    updatedAt: "Today",
+  },
+  {
+    id: "goal-monthly-savings",
+    title: "Monthly Savings Goal",
+    subtitle: "On track · $420 saved toward $500 target",
+    category: "Personal",
+    progress: 84,
+    targetLabel: "$500 / mo",
+    status: "tracking",
+    updatedAt: "Yesterday",
+  },
+  {
+    id: "goal-runway",
+    title: "Build 6-Month Operating Runway",
+    subtitle: "Tracking · $4,200 reserved of $6,000 milestone",
+    category: "Runway",
+    progress: 70,
+    targetLabel: "$6,000 reserve",
+    status: "tracking",
+    updatedAt: "2d ago",
+  },
+  {
+    id: "goal-sentinel-done",
+    title: "Enable Price-Spike Guardrails & Local Vault",
+    subtitle: "20% spike hold and Windows OS Keystore verified active",
+    category: "Runway",
+    progress: 100,
+    targetLabel: "Completed",
+    status: "completed",
+    updatedAt: "Completed today",
+  },
+];
 
 const INITIAL_SETTINGS: DesktopSettingsState = {
   themeMode: "light",
@@ -320,6 +434,8 @@ export function RicoDesktopApp() {
     useState<DesktopApprovalRequest>(INITIAL_APPROVAL);
   const [activities, setActivities] =
     useState<DesktopActivityItem[]>(INITIAL_ACTIVITIES);
+  const [ideas, setIdeas] = useState<DesktopIdea[]>(INITIAL_IDEAS);
+  const [goals, setGoals] = useState<DesktopGoal[]>(INITIAL_GOALS);
   const [isSearchOpen, setIsSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
@@ -499,6 +615,106 @@ export function RicoDesktopApp() {
     }
   };
 
+  const handleRunIdeaInChat = (idea: DesktopIdea) => {
+    setActiveTab("main-chat");
+    setActiveSpaceId(null);
+    setMessages((prev) => [
+      ...prev,
+      {
+        id: `msg-idea-${Date.now()}`,
+        sender: "user",
+        kind: "text",
+        content: `Let's do this: ${idea.title}`,
+      },
+      {
+        id: `msg-idea-reply-${Date.now() + 1}`,
+        sender: "assistant",
+        kind: "text",
+        maxWidth: 460,
+        content: `On it. I'll start with "${idea.title}" using your MEMORY.md profile and pause before any external submit or payment.`,
+      },
+    ]);
+  };
+
+  const handleAddIdeaToGoals = (idea: DesktopIdea) => {
+    if (idea.addedToGoals) return;
+    setIdeas((prev) =>
+      prev.map((item) =>
+        item.id === idea.id ? { ...item, addedToGoals: true } : item
+      )
+    );
+    const goalCategory: DesktopGoal["category"] =
+      idea.icon === "clipboard" || idea.icon === "cloud"
+        ? "Credits"
+        : idea.icon === "coins" || idea.icon === "bar-chart"
+          ? "Savings"
+          : "Runway";
+    setGoals((prev) => [
+      {
+        id: `goal-${Date.now()}`,
+        title: idea.title.replace(/^I can\s+/i, "").replace(/^./, (c) => c.toUpperCase()),
+        subtitle: `Tracking · ${idea.impactLabel}`,
+        category: goalCategory,
+        progress: 10,
+        targetLabel: idea.impactLabel,
+        status: "tracking",
+        updatedAt: "Just added",
+      },
+      ...prev,
+    ]);
+    setActivities((cur) => [
+      {
+        id: `act-${Date.now()}`,
+        title: "Added goal from Ideas",
+        description: idea.title,
+        time: nowTimeLabel(),
+        kind: "check",
+      },
+      ...cur,
+    ]);
+  };
+
+  const handleCreateGoal = (input: {
+    title: string;
+    targetLabel: string;
+    category: DesktopGoal["category"];
+  }) => {
+    setGoals((prev) => [
+      {
+        id: `goal-${Date.now()}`,
+        title: input.title,
+        subtitle: `Tracking · ${input.targetLabel}`,
+        category: input.category,
+        progress: 0,
+        targetLabel: input.targetLabel,
+        status: "tracking",
+        updatedAt: "Just now",
+      },
+      ...prev,
+    ]);
+  };
+
+  const handleDiscussGoal = (goal: DesktopGoal) => {
+    setActiveTab("main-chat");
+    setActiveSpaceId(null);
+    setMessages((prev) => [
+      ...prev,
+      {
+        id: `msg-goal-${Date.now()}`,
+        sender: "user",
+        kind: "text",
+        content: `Give me a quick status update and next step on my goal: ${goal.title}`,
+      },
+      {
+        id: `msg-goal-reply-${Date.now() + 1}`,
+        sender: "assistant",
+        kind: "text",
+        maxWidth: 460,
+        content: `${goal.title} is currently at ${goal.progress}% (${goal.subtitle}). Want me to run the next browser check or update the target?`,
+      },
+    ]);
+  };
+
   const statusSubtext = isCallActive
     ? "Live voice active..."
     : isTakenOver
@@ -536,26 +752,97 @@ export function RicoDesktopApp() {
         />
       )}
 
-      <DesktopMainChat
-        messages={messages}
-        composerValue={composerValue}
-        onComposerChange={setComposerValue}
-        onSendMessage={handleSendMessage}
-        selectedSeats={selectedSeats}
-        onToggleSeat={handleToggleSeat}
-        onConfirmSeats={handleConfirmSeats}
-        isTakenOver={isTakenOver}
-        onToggleTakeOver={() => setIsTakenOver((prev) => !prev)}
-        isSidebarOpen={isSidebarOpen}
-        onOpenSidebar={() => setIsSidebarOpen(true)}
-        isDrawerOpen={isDrawerOpen}
-        onOpenDrawer={() => setIsDrawerOpen(true)}
-        isCallActive={isCallActive}
-        onToggleCall={() => setIsCallActive((prev) => !prev)}
-        isLiveControlActive={isLiveControlActive}
-        onToggleLiveControl={handleToggleLiveControl}
-        statusSubtext={statusSubtext}
-      />
+      {activeTab === "ideas" && activeSpaceId === null ? (
+        <DesktopIdeasPage
+          ideas={ideas}
+          onDismissIdea={(id) =>
+            setIdeas((prev) => prev.filter((item) => item.id !== id))
+          }
+          onRunInChat={handleRunIdeaInChat}
+          onAddToGoals={handleAddIdeaToGoals}
+          isSidebarOpen={isSidebarOpen}
+          onOpenSidebar={() => setIsSidebarOpen(true)}
+          isDrawerOpen={isDrawerOpen}
+          onOpenDrawer={() => setIsDrawerOpen(true)}
+        />
+      ) : activeTab === "goals" && activeSpaceId === null ? (
+        <DesktopGoalsPage
+          goals={goals}
+          onToggleComplete={(id) =>
+            setGoals((prev) =>
+              prev.map((g) =>
+                g.id === id
+                  ? {
+                      ...g,
+                      status: g.status === "completed" ? "tracking" : "completed",
+                      progress: g.status === "completed" ? 50 : 100,
+                      updatedAt:
+                        g.status === "completed" ? "Reopened" : "Completed now",
+                    }
+                  : g
+              )
+            )
+          }
+          onTogglePause={(id) =>
+            setGoals((prev) =>
+              prev.map((g) =>
+                g.id === id
+                  ? {
+                      ...g,
+                      status: g.status === "paused" ? "tracking" : "paused",
+                      updatedAt: g.status === "paused" ? "Resumed" : "Paused",
+                    }
+                  : g
+              )
+            )
+          }
+          onBumpProgress={(id) =>
+            setGoals((prev) =>
+              prev.map((g) => {
+                if (g.id !== id) return g;
+                const nextProgress = Math.min(100, g.progress + 10);
+                return {
+                  ...g,
+                  progress: nextProgress,
+                  status: nextProgress === 100 ? "completed" : g.status,
+                  updatedAt:
+                    nextProgress === 100 ? "Completed now" : "Updated just now",
+                };
+              })
+            )
+          }
+          onDeleteGoal={(id) =>
+            setGoals((prev) => prev.filter((g) => g.id !== id))
+          }
+          onCreateGoal={handleCreateGoal}
+          onDiscussGoal={handleDiscussGoal}
+          isSidebarOpen={isSidebarOpen}
+          onOpenSidebar={() => setIsSidebarOpen(true)}
+          isDrawerOpen={isDrawerOpen}
+          onOpenDrawer={() => setIsDrawerOpen(true)}
+        />
+      ) : (
+        <DesktopMainChat
+          messages={messages}
+          composerValue={composerValue}
+          onComposerChange={setComposerValue}
+          onSendMessage={handleSendMessage}
+          selectedSeats={selectedSeats}
+          onToggleSeat={handleToggleSeat}
+          onConfirmSeats={handleConfirmSeats}
+          isTakenOver={isTakenOver}
+          onToggleTakeOver={() => setIsTakenOver((prev) => !prev)}
+          isSidebarOpen={isSidebarOpen}
+          onOpenSidebar={() => setIsSidebarOpen(true)}
+          isDrawerOpen={isDrawerOpen}
+          onOpenDrawer={() => setIsDrawerOpen(true)}
+          isCallActive={isCallActive}
+          onToggleCall={() => setIsCallActive((prev) => !prev)}
+          isLiveControlActive={isLiveControlActive}
+          onToggleLiveControl={handleToggleLiveControl}
+          statusSubtext={statusSubtext}
+        />
+      )}
 
       {isDrawerOpen && (
         <div className="hidden min-[1180px]:flex h-full shrink-0">
