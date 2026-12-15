@@ -45,7 +45,13 @@ function formatAbbreviated(absValue: number, decimals: number): string {
   return absValue.toFixed(2);
 }
 
+const fiatSymbols = {
+  PKR: "PKR\u00a0", AED: "AED\u00a0", INR: "₹", CAD: "CA$", AUD: "A$",
+  EUR: "€", GBP: "£", USD: "$", JPY: "¥",
+} as const;
+
 export interface FormatFiatOptions {
+  currency?: keyof typeof fiatSymbols;
   context?: FormatContext;
   signed?: boolean;
   currencySymbol?: string;
@@ -61,24 +67,18 @@ export function formatFiat(
 ): string {
   if (isInvalidNumber(value)) return "--";
 
-  const { context = "detailed", signed = false, currencySymbol = "$" } = options;
+  const { context = "detailed", signed = false, currency = "USD" } = options;
+  const currencySymbol = options.currencySymbol ?? fiatSymbols[currency];
+  const decimals = currency === "JPY" ? 0 : 2;
+  const rounded = roundHalfAwayFromZero(value, decimals);
+  const signPrefix = value < 0 ? "-" : signed && value > 0 ? "+" : "";
 
-  if (value === 0) return `${currencySymbol}0.00`;
-
-  const abs = Math.abs(value);
-
-  // Tiny non-zero amounts that would round to 0.00
-  if (abs > 0 && abs < 0.005) {
-    if (signed) {
-      return value < 0 ? `-${`<${currencySymbol}0.01`}` : `+${`<${currencySymbol}0.01`}`;
-    }
-    return value < 0 ? `-${`<${currencySymbol}0.01`}` : `<${currencySymbol}0.01`;
+  if (value === 0) return `${currencySymbol}${(0).toFixed(decimals)}`;
+  if (rounded === 0) {
+    const unit = decimals === 0 ? "1" : "0.01";
+    return `${signPrefix}<${currencySymbol}${unit}`;
   }
 
-  const rounded = roundHalfAwayFromZero(value, 2);
-  if (rounded === 0) return `${currencySymbol}0.00`;
-
-  const signPrefix = rounded < 0 ? "-" : signed && rounded > 0 ? "+" : "";
   const absRounded = Math.abs(rounded);
 
   if (context === "compact" && absRounded >= 1000) {
@@ -86,8 +86,8 @@ export function formatFiat(
   }
 
   const formatted = new Intl.NumberFormat("en-US", {
-    minimumFractionDigits: 2,
-    maximumFractionDigits: 2,
+    minimumFractionDigits: decimals,
+    maximumFractionDigits: decimals,
   }).format(absRounded);
 
   return `${signPrefix}${currencySymbol}${formatted}`;
