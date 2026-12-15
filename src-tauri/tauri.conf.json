@@ -4,7 +4,7 @@
   "version": "0.1.0",
   "identifier": "tech.ricoagent.desktop",
   "build": {
-    "devUrl": "http://127.0.0.1:3000",
+    "devUrl": "http://127.0.0.1:3000/desktop",
     "beforeDevCommand": "npm run dev",
     "beforeBuildCommand": "npm run build:desktop-sidecar"
   },
@@ -13,10 +13,10 @@
       {
         "label": "main",
         "title": "Rico",
-        "width": 1320,
-        "height": 860,
-        "minWidth": 960,
-        "minHeight": 640,
+        "width": 1440,
+        "height": 900,
+        "minWidth": 1080,
+        "minHeight": 680,
         "resizable": true,
         "decorations": true
       }
