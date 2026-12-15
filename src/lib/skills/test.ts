@@ -185,6 +185,7 @@ Instructions here.
           "student-discount-enforcer",
           "tax-deduction-ocr",
           "saas-renewal-negotiator",
+          "onboarding-budget-setup",
           "payment-reconciler",
           "monthly-spend-closer",
           "saas-unit-economics",
@@ -215,6 +216,20 @@ Instructions here.
           "Please reconcile payment mismatches and check for a double charge ledger break"
         );
         assert(reconMatches.length > 0 && reconMatches[0].skill.metadata.id === "payment-reconciler", "Matches payment-reconciler");
+
+        // Match first-time budget rules & spending guardrails onboarding playbook
+        const onboardingMatches = skillInjector.matchSkills(
+          "I am new to Rico. Help me set up my budget rules and starter guardrails"
+        );
+        assert(
+          onboardingMatches.length > 0 && onboardingMatches[0].skill.metadata.id === "onboarding-budget-setup",
+          "Matches onboarding-budget-setup"
+        );
+        const onboardingInstructions = onboardingMatches[0].skill.instructions.toLowerCase();
+        assert(onboardingInstructions.includes("home currency"), "Asks for home currency");
+        assert(onboardingInstructions.includes("top 5 recurring bills"), "Asks for top 5 recurring bills");
+        assert(onboardingInstructions.includes("alert threshold"), "Asks for alert threshold");
+        assert(onboardingInstructions.includes("template"), "Includes sample mandate templates");
       },
     },
   ];
