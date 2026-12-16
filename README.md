@@ -69,15 +69,8 @@ MIT — see [`LICENSE`](LICENSE).
 
 ## Contributors
 
-Thanks to everyone helping build RicoAgent:
+Thanks to everyone helping build RicoAgent. This list updates automatically from GitHub contributors:
 
 <a href="https://github.com/abrarnasirjaffari/RicoAgent/graphs/contributors">
   <img src="https://contrib.rocks/image?repo=abrarnasirjaffari/RicoAgent" alt="RicoAgent contributors" />
 </a>
-
-- [@abrarnasirjaffari](https://github.com/abrarnasirjaffari)
-- [@BlazedLith](https://github.com/BlazedLith)
-- [@saad0-0hehe](https://github.com/saad0-0hehe)
-- [@BernardoCarvajal](https://github.com/BernardoCarvajal)
-- [@hammadjaffari472-byte](https://github.com/hammadjaffari472-byte)
-- Shayan Baig
