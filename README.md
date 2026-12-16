@@ -69,8 +69,47 @@ MIT — see [`LICENSE`](LICENSE).
 
 ## Contributors
 
-Thanks to everyone helping build RicoAgent. This list updates automatically from GitHub contributors:
+Thanks to everyone helping build RicoAgent. New contributors are added here automatically when their PR is merged.
 
-<a href="https://github.com/abrarnasirjaffari/RicoAgent/graphs/contributors">
-  <img src="https://contrib.rocks/image?repo=abrarnasirjaffari/RicoAgent" alt="RicoAgent contributors" />
-</a>
+<!-- CONTRIBUTORS:START -->
+<table>
+  <tr>
+    <td align="center" valign="top" width="120">
+      <a href="https://github.com/abrarnasirj">
+        <img src="https://avatars.githubusercontent.com/u/224425592?v=4&amp;s=100" width="64" height="64" alt="abrarnasirj" /><br />
+        <sub><b>@abrarnasirj</b></sub>
+      </a>
+    </td>
+    <td align="center" valign="top" width="120">
+      <a href="https://github.com/abrarnasirjaffari">
+        <img src="https://avatars.githubusercontent.com/u/186157524?v=4&amp;s=100" width="64" height="64" alt="abrarnasirjaffari" /><br />
+        <sub><b>@abrarnasirjaffari</b></sub>
+      </a>
+    </td>
+    <td align="center" valign="top" width="120">
+      <a href="https://github.com/BlazedLith">
+        <img src="https://avatars.githubusercontent.com/u/128648028?v=4&amp;s=100" width="64" height="64" alt="BlazedLith" /><br />
+        <sub><b>@BlazedLith</b></sub>
+      </a>
+    </td>
+    <td align="center" valign="top" width="120">
+      <a href="https://github.com/saad0-0hehe">
+        <img src="https://avatars.githubusercontent.com/u/190999540?v=4&amp;s=100" width="64" height="64" alt="saad0-0hehe" /><br />
+        <sub><b>@saad0-0hehe</b></sub>
+      </a>
+    </td>
+    <td align="center" valign="top" width="120">
+      <a href="https://github.com/BernardoCarvajal">
+        <img src="https://avatars.githubusercontent.com/u/163200059?v=4&amp;s=100" width="64" height="64" alt="BernardoCarvajal" /><br />
+        <sub><b>@BernardoCarvajal</b></sub>
+      </a>
+    </td>
+    <td align="center" valign="top" width="120">
+      <a href="https://github.com/hammadjaffari472-byte">
+        <img src="https://avatars.githubusercontent.com/u/368539965?v=4&amp;s=100" width="64" height="64" alt="hammadjaffari472-byte" /><br />
+        <sub><b>@hammadjaffari472-byte</b></sub>
+      </a>
+    </td>
+  </tr>
+</table>
+<!-- CONTRIBUTORS:END -->
