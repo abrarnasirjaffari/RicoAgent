@@ -1,12 +1,22 @@
 "use client";
 
-import React, { useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
+import type { AuthUser } from "@/lib/auth/types";
 import { DesktopCallModal } from "./DesktopCallModal";
+import { DesktopCreateSpaceModal } from "./DesktopCreateSpaceModal";
 import { DesktopGoalsPage } from "./DesktopGoalsPage";
+import { DesktopGoogleSignup } from "./DesktopGoogleSignup";
 import { DesktopIdeasPage } from "./DesktopIdeasPage";
 import { DesktopLeftSidebar } from "./DesktopLeftSidebar";
 import { DesktopLibraryPage } from "./DesktopLibraryPage";
-import { DesktopMainChat } from "./DesktopMainChat";
+import {
+  DesktopMainChat,
+  type ComposerAttachment,
+} from "./DesktopMainChat";
+import {
+  DesktopOnboardingFlow,
+  type OnboardingResult,
+} from "./DesktopOnboardingFlow";
 import { DesktopSpacePage } from "./DesktopSpacePage";
 import { DesktopStatusDrawer } from "./DesktopStatusDrawer";
 import { DesktopSettingsModal } from "./settings/DesktopSettingsModal";
@@ -14,72 +24,29 @@ import type {
   DesktopSettingsState,
   SettingsSectionId,
 } from "./settings/types";
+import {
+  buildGoalsForTemplates,
+  buildIdeasForTemplates,
+  createBlankCustomSpace,
+  createSpaceFromTemplate,
+} from "./spaceTemplates";
 import type {
   DesktopActivityItem,
   DesktopApprovalRequest,
   DesktopChatMessage,
   DesktopGoal,
   DesktopIdea,
+  DesktopScheduleItem,
   DesktopSpace,
   DesktopTabId,
   DrawerSegmentId,
+  SpaceTemplateId,
 } from "./types";
 
+// Neutral clean default: start with Personal Finance only so Company/Student never get mixed.
+// Onboarding replaces this strictly with the Space template(s) the user selects.
 const INITIAL_SPACES: DesktopSpace[] = [
-  {
-    id: "company-cfo",
-    name: "Company CFO",
-    role: "Company CFO",
-    subtitle:
-      "Startup burn rate, Stripe & AWS bills, 100 startup credit programs, and investor outreach.",
-    cfoEmail: "rico@yourcompany.com",
-    theme: "navy",
-    kicker: "COMPANY CFO SPACE · ISOLATED LEDGER",
-    icon: "briefcase",
-    iconColor: "#2563EB",
-    metrics: [
-      { label: "Monthly SaaS burn", value: "$1,840" },
-      { label: "Matched credits", value: "$222,000" },
-      { label: "Active mandates", value: "6" },
-    ],
-    updatedAt: "Just now",
-  },
-  {
-    id: "personal-finance",
-    name: "Personal Finance",
-    role: "Personal Finance",
-    subtitle:
-      "Bills calendar, free-trial auto-killer, USD ↔ PKR FX leak detector, and safe-to-spend budget.",
-    cfoEmail: "finance@personal.local",
-    theme: "forest",
-    kicker: "PERSONAL FINANCE · PRIVATE ON-DEVICE",
-    icon: "wallet",
-    iconColor: "#059669",
-    metrics: [
-      { label: "Safe to spend", value: "$420" },
-      { label: "Upcoming bills", value: "4" },
-      { label: "Active trials", value: "2" },
-    ],
-    updatedAt: "Today",
-  },
-  {
-    id: "student-hub",
-    name: "Student Hub",
-    role: "Student",
-    subtitle:
-      ".edu freebies & student packs, grants and hackathons radar, weekly allowance cap, and bill splits.",
-    cfoEmail: "student@rico.local",
-    theme: "linen",
-    kicker: "STUDENT PACK · .EDU PERKS & GRANTS",
-    icon: "graduation-cap",
-    iconColor: "#D97706",
-    metrics: [
-      { label: "Perks claimed", value: "5" },
-      { label: "Weekly allowance", value: "$45 left" },
-      { label: "Open grants", value: "8" },
-    ],
-    updatedAt: "Yesterday",
-  },
+  createSpaceFromTemplate("personal-finance"),
 ];
 
 const INITIAL_MESSAGES: DesktopChatMessage[] = [
@@ -431,6 +398,81 @@ const INITIAL_SETTINGS: DesktopSettingsState = {
   voicePreset: "Kore (Calm Executive)",
 };
 
+const INITIAL_SCHEDULES: DesktopScheduleItem[] = [
+  {
+    id: "sched-sentinel",
+    title: "SaaS price sentinel",
+    cadence: "Daily · 9:00 am",
+    enabled: true,
+    lastRun: "today",
+  },
+  {
+    id: "sched-burn",
+    title: "Weekly burn summary",
+    cadence: "Mon · 9:00 am · WhatsApp",
+    enabled: true,
+  },
+  {
+    id: "sched-trials",
+    title: "Free-trial expiry alert",
+    cadence: "3 days before charge",
+    enabled: true,
+  },
+];
+
+const ONBOARDING_STORAGE_KEY = "rico.desktop.onboarding.v1";
+
+interface SavedOnboardingPrefs {
+  completed: boolean;
+  userName?: string;
+  activeSpaceRole?: DesktopSettingsState["activeSpaceRole"];
+  currency?: string;
+  monthlyCeiling?: number;
+  mainModel?: string;
+  decisionModel?: string;
+  themeMode?: DesktopSettingsState["themeMode"];
+  extensionPaired?: boolean;
+  memoryMd?: string;
+}
+
+function buildStarterMemoryMd(result: OnboardingResult): string {
+  const who = result.userName || "Founder";
+  const focusNotes =
+    result.activeSpaceRole === "Company CFO"
+      ? "Startup burn rate, 100 cloud/SaaS credit programs, and 200 active investors"
+      : result.activeSpaceRole === "Student"
+        ? ".edu student perks, grants & hackathons, weekly allowance cap, and trial auto-killer"
+        : "Bills calendar, free-trial auto-killer, FX fee leak detection, and safe-to-spend budget";
+
+  return `# MEMORY.md — Local Profile & Finance Context
+- Owner: ${who}
+- Primary Space: ${result.activeSpaceRole}
+- Country / Region: ${result.countryRegion}
+- Default Currency: ${result.currency}
+- Monthly Spend Guardrail: $${result.monthlyCeiling}
+- Focus: ${focusNotes}
+- Main Brain: ${result.mainModel}
+- Fast Hands: ${result.decisionModel}`;
+}
+
+function buildWelcomeGreeting(result: OnboardingResult): DesktopChatMessage {
+  const greetingName = result.userName ? ` ${result.userName}` : "";
+  const firstSuggestion =
+    result.activeSpaceRole === "Company CFO"
+      ? "Want me to match your startup against the 100 cloud & AI credit programs first, or audit your recurring SaaS burn?"
+      : result.activeSpaceRole === "Student"
+        ? "Want me to find the .edu perks and open grants you qualify for first, or set up your free-trial auto-killer?"
+        : "Want me to scan your upcoming recurring bills and free trials first, or check for hidden FX conversion fees?";
+
+  return {
+    id: `msg-welcome-${Date.now()}`,
+    sender: "assistant",
+    kind: "text",
+    maxWidth: 470,
+    content: `Hey${greetingName} — I'm Rico, running locally on your PC in ${result.activeSpaceRole} mode (${result.mainModel}) with your $${result.monthlyCeiling}/mo guardrail active. ${firstSuggestion}`,
+  };
+}
+
 function formatSeatLabel(key: string): string {
   const [r, c] = key.split("-").map(Number);
   return `${String.fromCharCode(65 + r)}${c + 1}`;
@@ -464,13 +506,311 @@ export function RicoDesktopApp() {
     useState<DesktopActivityItem[]>(INITIAL_ACTIVITIES);
   const [ideas, setIdeas] = useState<DesktopIdea[]>(INITIAL_IDEAS);
   const [goals, setGoals] = useState<DesktopGoal[]>(INITIAL_GOALS);
+  const [schedules, setSchedules] =
+    useState<DesktopScheduleItem[]>(INITIAL_SCHEDULES);
+  const [isThinking, setIsThinking] = useState(false);
   const [isSearchOpen, setIsSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
+  const [isCreateSpaceModalOpen, setIsCreateSpaceModalOpen] = useState(false);
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
   const [activeSettingsSection, setActiveSettingsSection] =
     useState<SettingsSectionId>("general");
   const [settings, setSettings] =
     useState<DesktopSettingsState>(INITIAL_SETTINGS);
+  const [isOnboardingOpen, setIsOnboardingOpen] = useState(false);
+
+  // Google Auth session state
+  const [authChecked, setAuthChecked] = useState(false);
+  const [authUser, setAuthUser] = useState<AuthUser | null>(null);
+  const [authError, setAuthError] = useState<string | null>(null);
+  const [forceSignupView, setForceSignupView] = useState(false);
+
+  // System theme detection for "system" mode + calm toast feedback
+  const [systemPrefersDark, setSystemPrefersDark] = useState(false);
+  const [toastMessage, setToastMessage] = useState<string | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
+  const hasHydratedDiskRef = useRef(false);
+
+  const showToast = useCallback((msg: string) => {
+    setToastMessage(msg);
+    if (toastTimerRef.current) {
+      window.clearTimeout(toastTimerRef.current);
+    }
+    toastTimerRef.current = window.setTimeout(() => {
+      setToastMessage(null);
+    }, 3200);
+  }, []);
+
+  useEffect(() => {
+    if (typeof window === "undefined" || !window.matchMedia) return;
+    const mq = window.matchMedia("(prefers-color-scheme: dark)");
+    setSystemPrefersDark(mq.matches);
+    const handler = (e: MediaQueryListEvent) => setSystemPrefersDark(e.matches);
+    mq.addEventListener("change", handler);
+    return () => mq.removeEventListener("change", handler);
+  }, []);
+
+  const isDarkTheme =
+    settings.themeMode === "dark" ||
+    (settings.themeMode === "system" && systemPrefersDark);
+
+  // 1. Check Google Auth session + local onboarding + disk state on mount
+  useEffect(() => {
+    let cancelled = false;
+
+    const bootstrap = async () => {
+      try {
+        const params = new URLSearchParams(window.location.search);
+        const forceOnboarding = params.get("onboarding") === "1";
+        const forceSignup = params.get("signup") === "1";
+        const errParam = params.get("authError");
+        if (errParam) setAuthError(errParam);
+        if (forceSignup) setForceSignupView(true);
+
+        // Fetch Google / Supabase auth session
+        try {
+          const sessionRes = await fetch("/api/auth/session", {
+            cache: "no-store",
+          });
+          if (sessionRes.ok) {
+            const sessionData = (await sessionRes.json()) as {
+              authenticated?: boolean;
+              user?: AuthUser | null;
+            };
+            if (!cancelled && sessionData.authenticated && sessionData.user) {
+              setAuthUser(sessionData.user);
+            }
+          }
+        } catch {
+          // ignore network hiccup
+        }
+
+        // Load persisted local desktop state from disk (.rico-desktop/)
+        try {
+          const diskRes = await fetch("/api/desktop/state", {
+            cache: "no-store",
+          });
+          if (diskRes.ok) {
+            const diskData = (await diskRes.json()) as {
+              ok?: boolean;
+              state?: {
+                spaces?: DesktopSpace[];
+                messages?: DesktopChatMessage[];
+                ideas?: DesktopIdea[];
+                goals?: DesktopGoal[];
+                schedules?: DesktopScheduleItem[];
+                activities?: DesktopActivityItem[];
+                settings?: Partial<DesktopSettingsState>;
+              } | null;
+              memoryMd?: string | null;
+              soulMd?: string | null;
+            };
+            if (!cancelled && diskData.ok && diskData.state) {
+              const s = diskData.state;
+              if (Array.isArray(s.spaces) && s.spaces.length > 0) setSpaces(s.spaces);
+              if (Array.isArray(s.messages) && s.messages.length > 0) setMessages(s.messages);
+              if (Array.isArray(s.ideas)) setIdeas(s.ideas);
+              if (Array.isArray(s.goals)) setGoals(s.goals);
+              if (Array.isArray(s.schedules) && s.schedules.length > 0) setSchedules(s.schedules);
+              if (Array.isArray(s.activities) && s.activities.length > 0) setActivities(s.activities);
+              if (s.settings) {
+                setSettings((prev) => ({
+                  ...prev,
+                  ...s.settings,
+                  memoryMd: diskData.memoryMd ?? s.settings?.memoryMd ?? prev.memoryMd,
+                  soulMd: diskData.soulMd ?? s.settings?.soulMd ?? prev.soulMd,
+                }));
+              }
+            }
+          }
+        } catch {
+          // fallback to localStorage / defaults
+        }
+
+        // Check onboarding completion flag
+        const raw = window.localStorage.getItem(ONBOARDING_STORAGE_KEY);
+        if (raw) {
+          const parsed = JSON.parse(raw) as SavedOnboardingPrefs;
+          if (!cancelled && parsed && typeof parsed === "object") {
+            setSettings((prev) => ({
+              ...prev,
+              activeSpaceRole: parsed.activeSpaceRole ?? prev.activeSpaceRole,
+              currency: parsed.currency ?? prev.currency,
+              monthlyCeiling: parsed.monthlyCeiling ?? prev.monthlyCeiling,
+              mainModel: parsed.mainModel ?? prev.mainModel,
+              decisionModel: parsed.decisionModel ?? prev.decisionModel,
+              themeMode: parsed.themeMode ?? prev.themeMode,
+              extensionPaired: parsed.extensionPaired ?? prev.extensionPaired,
+              memoryMd: parsed.memoryMd ?? prev.memoryMd,
+            }));
+          }
+          if (!cancelled && (forceOnboarding || !parsed?.completed)) {
+            setIsOnboardingOpen(true);
+          }
+        } else if (!cancelled) {
+          setIsOnboardingOpen(true);
+        }
+      } catch {
+        // ignore storage errors
+      } finally {
+        if (!cancelled) {
+          hasHydratedDiskRef.current = true;
+          setAuthChecked(true);
+        }
+      }
+    };
+
+    void bootstrap();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  // 2. Debounced auto-save to real local disk (.rico-desktop/state.json + MEMORY.md + SOUL.md)
+  useEffect(() => {
+    if (!hasHydratedDiskRef.current) return;
+    const timer = window.setTimeout(() => {
+      void fetch("/api/desktop/state", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          state: {
+            spaces,
+            messages: messages.slice(-60),
+            ideas,
+            goals,
+            schedules,
+            activities: activities.slice(0, 40),
+            settings,
+          },
+          memoryMd: settings.memoryMd,
+          soulMd: settings.soulMd,
+        }),
+      }).catch(() => {
+        // non-fatal if dev server restarting
+      });
+    }, 650);
+    return () => window.clearTimeout(timer);
+  }, [spaces, messages, ideas, goals, schedules, activities, settings]);
+
+  const handleSignOut = async () => {
+    try {
+      await fetch("/api/auth/logout", { method: "POST" });
+    } catch {
+      // ignore network error
+    }
+    setIsSettingsOpen(false);
+    setAuthUser(null);
+    setForceSignupView(true);
+    showToast("Signed out of Google account");
+  };
+
+  const handleCompleteOnboarding = (result: OnboardingResult) => {
+    const nextMemoryMd = buildStarterMemoryMd(result);
+    setSettings((prev) => {
+      const nextVaultEntries = result.addedVaultEntry
+        ? [
+            result.addedVaultEntry,
+            ...prev.vaultEntries.filter(
+              (entry) => entry.alias !== result.addedVaultEntry?.alias
+            ),
+          ]
+        : prev.vaultEntries;
+
+      const nextConnectors = prev.connectors.map((conn) =>
+        result.connectedAppIds.includes(conn.id)
+          ? {
+              ...conn,
+              connected: true,
+              accountHint: conn.accountHint || "Browser-native · Connected",
+            }
+          : conn
+      );
+
+      return {
+        ...prev,
+        activeSpaceRole: result.activeSpaceRole,
+        currency: result.currency,
+        monthlyCeiling: result.monthlyCeiling,
+        mainModel: result.mainModel,
+        decisionModel: result.decisionModel,
+        themeMode: result.themeMode,
+        extensionPaired: result.extensionPaired,
+        connectors: nextConnectors,
+        whatsappConnected: result.whatsappConnected,
+        telegramEnabled: result.telegramEnabled,
+        memoryMd: nextMemoryMd,
+        vaultEntries: nextVaultEntries,
+      };
+    });
+
+    try {
+      const prefs: SavedOnboardingPrefs = {
+        completed: true,
+        userName: result.userName,
+        activeSpaceRole: result.activeSpaceRole,
+        currency: result.currency,
+        monthlyCeiling: result.monthlyCeiling,
+        mainModel: result.mainModel,
+        decisionModel: result.decisionModel,
+        themeMode: result.themeMode,
+        extensionPaired: result.extensionPaired,
+        memoryMd: nextMemoryMd,
+      };
+      window.localStorage.setItem(
+        ONBOARDING_STORAGE_KEY,
+        JSON.stringify(prefs)
+      );
+    } catch {
+      // Ignore storage write errors
+    }
+
+    // Option 1: Build ONLY the Space(s) the user selected in Onboarding — nothing mixed!
+    const chosenTemplates: SpaceTemplateId[] =
+      result.selectedSpaceTemplates.length > 0
+        ? result.selectedSpaceTemplates
+        : ["personal-finance"];
+    const tailoredSpaces = chosenTemplates.map((tplId) =>
+      createSpaceFromTemplate(tplId)
+    );
+    setSpaces(tailoredSpaces);
+    setIdeas(buildIdeasForTemplates(chosenTemplates));
+    setGoals(buildGoalsForTemplates(chosenTemplates, result.monthlyCeiling));
+
+    setActiveTab("main-chat");
+    setActiveSpaceId(null);
+    setMessages((prev) => [buildWelcomeGreeting(result), ...prev]);
+    setActivities((prev) => [
+      {
+        id: `act-onboard-${Date.now()}`,
+        title: "Completed 60-second local setup",
+        description: `${tailoredSpaces.map((s) => s.name).join(" + ")} · ${result.mainModel} · $${result.monthlyCeiling}/mo cap`,
+        time: nowTimeLabel(),
+        kind: "check",
+      },
+      ...prev,
+    ]);
+    setIsOnboardingOpen(false);
+    showToast(
+      `Ready with ${tailoredSpaces.map((s) => s.name).join(", ")}`
+    );
+  };
+
+  const handleSkipOnboarding = () => {
+    try {
+      const existingRaw = window.localStorage.getItem(ONBOARDING_STORAGE_KEY);
+      const existing = existingRaw
+        ? (JSON.parse(existingRaw) as SavedOnboardingPrefs)
+        : {};
+      window.localStorage.setItem(
+        ONBOARDING_STORAGE_KEY,
+        JSON.stringify({ ...existing, completed: true })
+      );
+    } catch {
+      // Ignore storage write errors
+    }
+    setIsOnboardingOpen(false);
+  };
 
   const handleUpdateSetting = <K extends keyof DesktopSettingsState>(
     key: K,
@@ -485,7 +825,10 @@ export function RicoDesktopApp() {
   };
 
   // Cmd/Ctrl + K quick search modal + Esc Esc emergency stop
+  const isSignupGateOpen = authChecked && (!authUser || forceSignupView);
+
   useEffect(() => {
+    if (isOnboardingOpen || isSignupGateOpen) return;
     let lastEsc = 0;
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
@@ -511,13 +854,21 @@ export function RicoDesktopApp() {
           setIsTakenOver(true);
           setIsCallActive(false);
           setIsLiveControlActive(false);
+          showToast("Emergency stop (Esc Esc) — Rico paused all active tasks");
         }
         lastEsc = now;
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [isSearchOpen, isSettingsOpen, isCallModalOpen]);
+  }, [
+    isSearchOpen,
+    isSettingsOpen,
+    isCallModalOpen,
+    isOnboardingOpen,
+    isSignupGateOpen,
+    showToast,
+  ]);
 
   const handleSelectTab = (tab: DesktopTabId) => {
     setActiveTab(tab);
@@ -528,72 +879,176 @@ export function RicoDesktopApp() {
     setActiveSpaceId(spaceId);
   };
 
-  const handleCreateSpace = (name: string) => {
-    const palette: Array<{
-      icon: DesktopSpace["icon"];
-      iconColor: string;
-      theme: DesktopSpace["theme"];
-    }> = [
-      { icon: "briefcase", iconColor: "#2563EB", theme: "navy" },
-      { icon: "wallet", iconColor: "#059669", theme: "forest" },
-      { icon: "graduation-cap", iconColor: "#D97706", theme: "linen" },
-      { icon: "calendar-days", iconColor: "#7C3AED", theme: "slate" },
-      { icon: "shopping-bag", iconColor: "#DC2626", theme: "navy" },
-    ];
-    const pick = palette[spaces.length % palette.length];
-    const slug = name
-      .toLowerCase()
-      .replace(/[^a-z0-9]+/g, "-")
-      .replace(/^-|-$/g, "");
-    const created: DesktopSpace = {
-      id: `space-${Date.now()}`,
-      name,
-      role: "Custom",
-      subtitle:
-        "Isolated local space with its own chat, receipts, budget rules, and MEMORY.md.",
-      cfoEmail: `${slug || "space"}@rico.local`,
-      theme: pick.theme,
-      kicker: "CUSTOM SPACE · ISOLATED LEDGER",
-      icon: pick.icon,
-      iconColor: pick.iconColor,
-      metrics: [
-        { label: "Month spend", value: "$0" },
-        { label: "Saved docs", value: "0" },
-        { label: "Active rules", value: "1" },
-      ],
-      updatedAt: "Just now",
-    };
+  const handleAddTemplateSpace = (templateId: SpaceTemplateId) => {
+    const existing = spaces.find(
+      (s) => s.templateId === templateId || s.id === templateId
+    );
+    if (existing) {
+      setActiveSpaceId(existing.id);
+      return;
+    }
+    const created = createSpaceFromTemplate(templateId);
     setSpaces((prev) => [...prev, created]);
     setActiveSpaceId(created.id);
+    showToast(`Added ${created.name} space`);
+  };
+
+  const handleCreateCustomSpace = (
+    name: string,
+    theme: DesktopSpace["theme"]
+  ) => {
+    const created = createBlankCustomSpace(name, theme);
+    setSpaces((prev) => [...prev, created]);
+    setActiveSpaceId(created.id);
+    showToast(`Created "${created.name}" space`);
+  };
+
+  const handleRenameSpace = (spaceId: string, newName: string) => {
+    setSpaces((prev) =>
+      prev.map((s) =>
+        s.id === spaceId ? { ...s, name: newName, updatedAt: "Just now" } : s
+      )
+    );
+    showToast(`Renamed space to "${newName}"`);
+  };
+
+  const handleDeleteSpace = (spaceId: string) => {
+    const target = spaces.find((s) => s.id === spaceId);
+    setSpaces((prev) => prev.filter((s) => s.id !== spaceId));
+    if (activeSpaceId === spaceId) {
+      setActiveSpaceId(null);
+      setActiveTab("main-chat");
+    }
+    if (target) {
+      showToast(`Removed "${target.name}" space`);
+    }
+  };
+
+  const sendPromptToRico = async (
+    promptText: string,
+    opts?: {
+      spaceName?: string;
+      attachment?: ComposerAttachment;
+      replyToSnippet?: string;
+    }
+  ) => {
+    const cleanPrompt =
+      promptText.trim() ||
+      (opts?.attachment ? `Review attached file: ${opts.attachment.name}` : "");
+    if (!cleanPrompt) return;
+
+    const userMsg: DesktopChatMessage = {
+      id: `msg-user-${Date.now()}`,
+      sender: "user",
+      kind: "text",
+      content: cleanPrompt,
+      attachment: opts?.attachment
+        ? { name: opts.attachment.name, sizeLabel: opts.attachment.sizeLabel }
+        : undefined,
+      replyToSnippet: opts?.replyToSnippet,
+    };
+
+    const history = messages
+      .filter((m) => m.kind === "text" && m.content)
+      .slice(-8)
+      .map((m) => ({
+        role: m.sender,
+        content: m.content || "",
+      }));
+
+    setMessages((prev) => [...prev, userMsg]);
+    setIsThinking(true);
+
+    try {
+      const res = await fetch("/api/desktop/chat", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          message: cleanPrompt,
+          spaceName: opts?.spaceName,
+          attachment: opts?.attachment,
+          replyTo: opts?.replyToSnippet,
+          history,
+          settings: {
+            activeSpaceRole: settings.activeSpaceRole,
+            currency: settings.currency,
+            monthlyCeiling: settings.monthlyCeiling,
+            singleTxnLimit: settings.singleTxnLimit,
+            mainModel: settings.mainModel,
+            memoryMd: settings.memoryMd,
+            soulMd: settings.soulMd,
+          },
+        }),
+      });
+      const data = (await res.json()) as {
+        ok?: boolean;
+        reply?: string;
+        approval?: DesktopApprovalRequest | null;
+        activity?: { title: string; description: string };
+      };
+
+      const replyText =
+        data.reply ||
+        "Got it — I'm checking your local MEMORY.md and workspace rules now. I'll pause before any payment or external submission.";
+
+      setMessages((prev) => [
+        ...prev,
+        {
+          id: `msg-rico-${Date.now() + 1}`,
+          sender: "assistant",
+          kind: "text",
+          maxWidth: 465,
+          content: replyText,
+        },
+      ]);
+
+      if (data.approval) {
+        setApproval(data.approval);
+        setIsDrawerOpen(true);
+        setActiveSegment("activity");
+        showToast(`Approval required · ${data.approval.price}`);
+      }
+
+      if (data.activity) {
+        setActivities((prev) => [
+          {
+            id: `act-${Date.now() + 2}`,
+            title: data.activity?.title || "Rico responded",
+            description: data.activity?.description || settings.activeSpaceRole,
+            time: nowTimeLabel(),
+            kind: data.approval ? "shield" : "check",
+          },
+          ...prev,
+        ]);
+      }
+    } catch {
+      setMessages((prev) => [
+        ...prev,
+        {
+          id: `msg-rico-err-${Date.now() + 1}`,
+          sender: "assistant",
+          kind: "text",
+          maxWidth: 460,
+          content:
+            "I couldn't reach the local chat engine just now — please try sending that again.",
+        },
+      ]);
+    } finally {
+      setIsThinking(false);
+    }
   };
 
   const handleRunPromptInChat = (prompt: string) => {
     setActiveTab("main-chat");
     setActiveSpaceId(null);
-    setMessages((prev) => [
-      ...prev,
-      {
-        id: `msg-lib-${Date.now()}`,
-        sender: "user",
-        kind: "text",
-        content: prompt,
-      },
-      {
-        id: `msg-lib-reply-${Date.now() + 1}`,
-        sender: "assistant",
-        kind: "text",
-        maxWidth: 460,
-        content:
-          "Got it — loading your local MEMORY.md and workspace context now. I'll pause before any external submit or charge.",
-      },
-    ]);
+    void sendPromptToRico(prompt);
   };
 
   const handleStartSpaceChat = (space: DesktopSpace, prompt?: string) => {
     setActiveTab("main-chat");
     setActiveSpaceId(null);
     if (!prompt) return;
-    handleRunPromptInChat(`[${space.name}] ${prompt}`);
+    void sendPromptToRico(prompt, { spaceName: space.name });
   };
 
   const handleToggleSeat = (seatKey: string) => {
@@ -618,24 +1073,92 @@ export function RicoDesktopApp() {
         title: "Updated seat selection",
         description: `Confirmed seats ${labels} at Theater ABC`,
         time: nowTimeLabel(),
+        kind: "seats",
       },
       ...prev,
     ]);
+    showToast(`Confirmed seats ${labels}`);
   };
 
-  const handleSendMessage = () => {
+  const handleSendMessage = (options?: {
+    attachment?: ComposerAttachment;
+    replyToSnippet?: string;
+  }) => {
     const trimmed = composerValue.trim();
-    if (!trimmed) return;
+    if (!trimmed && !options?.attachment) return;
     setComposerValue("");
-    setMessages((prev) => [
-      ...prev,
+    void sendPromptToRico(trimmed, options);
+  };
+
+  const handleReactMessage = (messageId: string, emoji: string) => {
+    setMessages((prev) =>
+      prev.map((m) =>
+        m.id === messageId
+          ? { ...m, reaction: m.reaction === emoji ? undefined : emoji }
+          : m
+      )
+    );
+  };
+
+  const handleCreateIdea = (input: { title: string; description: string }) => {
+    setIdeas((prev) => [
       {
-        id: `msg-user-${Date.now()}`,
-        sender: "user",
-        kind: "text",
-        content: trimmed,
+        id: `idea-${Date.now()}`,
+        title: input.title,
+        description: input.description,
+        group: "favorites",
+        impactLabel: "Saved idea",
+        icon: "clipboard",
       },
+      ...prev,
     ]);
+    showToast("Saved idea for later");
+  };
+
+  const handleToggleSchedule = (id: string) => {
+    setSchedules((prev) =>
+      prev.map((job) =>
+        job.id === id ? { ...job, enabled: !job.enabled } : job
+      )
+    );
+  };
+
+  const handleRunScheduleNow = (job: DesktopScheduleItem) => {
+    const time = nowTimeLabel();
+    setSchedules((prev) =>
+      prev.map((item) =>
+        item.id === job.id ? { ...item, lastRun: time } : item
+      )
+    );
+    setActivities((prev) => [
+      {
+        id: `act-sched-${Date.now()}`,
+        title: `Ran routine · ${job.title}`,
+        description: `Executed locally (${job.cadence}) · No unexpected spikes`,
+        time,
+        kind: "check",
+      },
+      ...prev,
+    ]);
+    showToast(`Ran "${job.title}"`);
+  };
+
+  const handleCreateSchedule = (title: string, cadence: string) => {
+    setSchedules((prev) => [
+      {
+        id: `sched-${Date.now()}`,
+        title,
+        cadence,
+        enabled: true,
+      },
+      ...prev,
+    ]);
+    showToast(`Scheduled "${title}"`);
+  };
+
+  const handleDeleteSchedule = (id: string) => {
+    setSchedules((prev) => prev.filter((item) => item.id !== id));
+    showToast("Removed routine");
   };
 
   const handleAllowApproval = () => {
@@ -646,9 +1169,11 @@ export function RicoDesktopApp() {
         title: "Payment approved",
         description: `${approval.title} (${approval.price}) cleared via local guardrail`,
         time: nowTimeLabel(),
+        kind: "shield",
       },
       ...prev,
     ]);
+    showToast(`Approved ${approval.title} (${approval.price})`);
   };
 
   const handleDenyApproval = () => {
@@ -659,9 +1184,11 @@ export function RicoDesktopApp() {
         title: "Payment denied",
         description: `${approval.title} cancelled before checkout submission`,
         time: nowTimeLabel(),
+        kind: "shield",
       },
       ...prev,
     ]);
+    showToast(`Denied ${approval.title} — no charge made`);
   };
 
   const handleCallButtonClick = () => {
@@ -729,22 +1256,7 @@ export function RicoDesktopApp() {
   const handleRunIdeaInChat = (idea: DesktopIdea) => {
     setActiveTab("main-chat");
     setActiveSpaceId(null);
-    setMessages((prev) => [
-      ...prev,
-      {
-        id: `msg-idea-${Date.now()}`,
-        sender: "user",
-        kind: "text",
-        content: `Let's do this: ${idea.title}`,
-      },
-      {
-        id: `msg-idea-reply-${Date.now() + 1}`,
-        sender: "assistant",
-        kind: "text",
-        maxWidth: 460,
-        content: `On it. I'll start with "${idea.title}" using your MEMORY.md profile and pause before any external submit or payment.`,
-      },
-    ]);
+    void sendPromptToRico(`Let's do this: ${idea.title}`);
   };
 
   const handleAddIdeaToGoals = (idea: DesktopIdea) => {
@@ -808,22 +1320,9 @@ export function RicoDesktopApp() {
   const handleDiscussGoal = (goal: DesktopGoal) => {
     setActiveTab("main-chat");
     setActiveSpaceId(null);
-    setMessages((prev) => [
-      ...prev,
-      {
-        id: `msg-goal-${Date.now()}`,
-        sender: "user",
-        kind: "text",
-        content: `Give me a quick status update and next step on my goal: ${goal.title}`,
-      },
-      {
-        id: `msg-goal-reply-${Date.now() + 1}`,
-        sender: "assistant",
-        kind: "text",
-        maxWidth: 460,
-        content: `${goal.title} is currently at ${goal.progress}% (${goal.subtitle}). Want me to run the next browser check or update the target?`,
-      },
-    ]);
+    void sendPromptToRico(
+      `Give me a quick status update and next step on my goal: ${goal.title} (${goal.progress}% — ${goal.subtitle})`
+    );
   };
 
   const statusSubtext = isCallActive
@@ -837,7 +1336,11 @@ export function RicoDesktopApp() {
           : "Booking reservation...";
 
   return (
-    <div className="relative w-screen h-screen bg-[#FFFFFF] text-[#111318] flex overflow-hidden font-['Inter',ui-sans-serif,system-ui,-apple-system,sans-serif]">
+    <div
+      className={`relative w-screen h-screen bg-[#FFFFFF] text-[#111318] flex overflow-hidden font-['Inter',ui-sans-serif,system-ui,-apple-system,sans-serif] ${
+        isDarkTheme ? "rico-desktop-dark" : ""
+      }`}
+    >
       {isSidebarOpen && (
         <DesktopLeftSidebar
           activeTab={activeTab}
@@ -845,7 +1348,7 @@ export function RicoDesktopApp() {
           spaces={spaces}
           activeSpaceId={activeSpaceId}
           onSelectSpace={handleSelectSpace}
-          onCreateSpace={handleCreateSpace}
+          onOpenCreateSpaceModal={() => setIsCreateSpaceModalOpen(true)}
           onCollapse={() => setIsSidebarOpen(false)}
           onOpenSearch={() => setIsSearchOpen(true)}
           onNewChat={() => {
@@ -872,8 +1375,11 @@ export function RicoDesktopApp() {
           return (
             <DesktopSpacePage
               space={activeSpace}
+              canDelete={spaces.length > 1}
               onStartSpaceChat={handleStartSpaceChat}
               onOpenSpaceSettings={() => openSettingsAt("data-controls")}
+              onRenameSpace={handleRenameSpace}
+              onDeleteSpace={handleDeleteSpace}
               isSidebarOpen={isSidebarOpen}
               onOpenSidebar={() => setIsSidebarOpen(true)}
               isDrawerOpen={isDrawerOpen}
@@ -887,7 +1393,7 @@ export function RicoDesktopApp() {
             <DesktopLibraryPage
               spaces={spaces}
               onOpenSpace={(id) => setActiveSpaceId(id)}
-              onCreateSpace={handleCreateSpace}
+              onOpenCreateSpaceModal={() => setIsCreateSpaceModalOpen(true)}
               onRunPromptInChat={handleRunPromptInChat}
               onOpenSystemFileEditor={() => openSettingsAt("data-controls")}
               isSidebarOpen={isSidebarOpen}
@@ -900,11 +1406,16 @@ export function RicoDesktopApp() {
           return (
             <DesktopIdeasPage
               ideas={ideas}
-              onDismissIdea={(id) =>
-                setIdeas((prev) => prev.filter((item) => item.id !== id))
-              }
+              onDismissIdea={(id) => {
+                setIdeas((prev) => prev.filter((item) => item.id !== id));
+                showToast("Idea dismissed");
+              }}
               onRunInChat={handleRunIdeaInChat}
-              onAddToGoals={handleAddIdeaToGoals}
+              onAddToGoals={(idea) => {
+                handleAddIdeaToGoals(idea);
+                showToast("Promoted idea to Goals");
+              }}
+              onCreateIdea={handleCreateIdea}
               isSidebarOpen={isSidebarOpen}
               onOpenSidebar={() => setIsSidebarOpen(true)}
               isDrawerOpen={isDrawerOpen}
@@ -982,14 +1493,26 @@ export function RicoDesktopApp() {
         return (
           <DesktopMainChat
             messages={messages}
+            isThinking={isThinking}
             composerValue={composerValue}
             onComposerChange={setComposerValue}
             onSendMessage={handleSendMessage}
+            onReactMessage={handleReactMessage}
             selectedSeats={selectedSeats}
             onToggleSeat={handleToggleSeat}
             onConfirmSeats={handleConfirmSeats}
             isTakenOver={isTakenOver}
-            onToggleTakeOver={() => setIsTakenOver((prev) => !prev)}
+            onToggleTakeOver={() => {
+              setIsTakenOver((prev) => {
+                const next = !prev;
+                showToast(
+                  next
+                    ? "You have control of the browser tab"
+                    : "Handed browser tab back to Rico"
+                );
+                return next;
+              });
+            }}
             isSidebarOpen={isSidebarOpen}
             onOpenSidebar={() => setIsSidebarOpen(true)}
             isDrawerOpen={isDrawerOpen}
@@ -999,12 +1522,13 @@ export function RicoDesktopApp() {
             isLiveControlActive={isLiveControlActive}
             onToggleLiveControl={handleToggleLiveControl}
             statusSubtext={statusSubtext}
+            onNotify={showToast}
           />
         );
       })()}
 
       {isDrawerOpen && !(activeTab === "library" && activeSpaceId === null) && (
-        <div className="hidden min-[1180px]:flex h-full shrink-0">
+        <div className="fixed inset-y-0 right-0 z-40 flex h-full shrink-0 shadow-[0_0_40px_rgba(15,23,42,0.18)] min-[1180px]:static min-[1180px]:z-auto min-[1180px]:shadow-none">
           <DesktopStatusDrawer
             activeSegment={activeSegment}
             onSelectSegment={setActiveSegment}
@@ -1015,6 +1539,14 @@ export function RicoDesktopApp() {
               setApproval((prev) => ({ ...prev, status: "pending" }))
             }
             activities={activities}
+            schedules={schedules}
+            onToggleSchedule={handleToggleSchedule}
+            onRunScheduleNow={handleRunScheduleNow}
+            onCreateSchedule={handleCreateSchedule}
+            onDeleteSchedule={handleDeleteSchedule}
+            settings={settings}
+            onUpdateSetting={handleUpdateSetting}
+            authUser={authUser}
             onClose={() => setIsDrawerOpen(false)}
             onOpenSettingsSection={(sec) => openSettingsAt(sec)}
           />
@@ -1024,9 +1556,19 @@ export function RicoDesktopApp() {
       {/* Voice Call Intro Modal */}
       <DesktopCallModal
         isOpen={isCallModalOpen}
-        isDark={settings.themeMode === "dark"}
+        isDark={isDarkTheme}
         onStartCall={handleConfirmStartCall}
         onClose={() => setIsCallModalOpen(false)}
+      />
+
+      {/* Add / Create Space Template Modal (Option 1 — nothing mixed) */}
+      <DesktopCreateSpaceModal
+        isOpen={isCreateSpaceModalOpen}
+        isDark={isDarkTheme}
+        existingSpaces={spaces}
+        onAddTemplateSpace={handleAddTemplateSpace}
+        onCreateCustomSpace={handleCreateCustomSpace}
+        onClose={() => setIsCreateSpaceModalOpen(false)}
       />
 
       {/* Deep Settings Modal (12 Pages) */}
@@ -1036,18 +1578,55 @@ export function RicoDesktopApp() {
         onSelectSection={setActiveSettingsSection}
         state={settings}
         onChange={handleUpdateSetting}
-        onResetDefaults={() => setSettings(INITIAL_SETTINGS)}
+        authUser={authUser}
+        onSignOut={handleSignOut}
+        onResetDefaults={() => {
+          setSettings(INITIAL_SETTINGS);
+          showToast("Restored default settings");
+        }}
+        onReplayOnboarding={() => {
+          setIsSettingsOpen(false);
+          setIsOnboardingOpen(true);
+        }}
         onClose={() => setIsSettingsOpen(false)}
       />
 
-      {/* Quick Search Modal (⌘K) */}
+      {/* Google-Only Sign-In Gate (Unlocks Partner Deals, Credits & User Record) */}
+      {isSignupGateOpen && (
+        <DesktopGoogleSignup
+          isDark={isDarkTheme}
+          onToggleTheme={() =>
+            handleUpdateSetting("themeMode", isDarkTheme ? "light" : "dark")
+          }
+          authError={authError}
+          onSignedIn={(user) => {
+            setAuthUser(user);
+            setAuthError(null);
+            setForceSignupView(false);
+            showToast(`Signed in as ${user.fullName || user.email}`);
+          }}
+        />
+      )}
+
+      {/* 60-Second First-Run Local Onboarding (After Google Sign-In) */}
+      {!isSignupGateOpen && isOnboardingOpen && (
+        <DesktopOnboardingFlow
+          isOpen={isOnboardingOpen}
+          initialSettings={settings}
+          defaultUserName={authUser?.fullName || ""}
+          onComplete={handleCompleteOnboarding}
+          onSkip={handleSkipOnboarding}
+        />
+      )}
+
+      {/* Quick Search Modal (⌘K) — Searches Spaces, Tabs, Goals, Ideas & Actions */}
       {isSearchOpen && (
         <div
-          className="fixed inset-0 z-50 bg-black/20 backdrop-blur-[2px] flex items-start justify-center pt-[120px] px-4"
+          className="fixed inset-0 z-50 bg-black/25 backdrop-blur-[2px] flex items-start justify-center pt-[110px] px-4"
           onClick={() => setIsSearchOpen(false)}
         >
           <div
-            className="w-full max-w-[460px] bg-white border border-[#E5E7EB] rounded-[16px] shadow-[0_20px_60px_rgba(0,0,0,0.12)] overflow-hidden"
+            className="w-full max-w-[500px] bg-white border border-[#E5E7EB] rounded-[16px] shadow-[0_20px_60px_rgba(0,0,0,0.16)] overflow-hidden"
             onClick={(e) => e.stopPropagation()}
           >
             <div className="px-[16px] py-[12px] border-b border-[#ECEEF2] flex items-center justify-between gap-[10px]">
@@ -1056,32 +1635,138 @@ export function RicoDesktopApp() {
                 autoFocus
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
-                placeholder="Search chats, spaces, or actions..."
+                placeholder="Search spaces, goals, ideas, or quick actions..."
                 className="w-full bg-transparent text-[14px] text-[#111318] placeholder:text-[#8E95A2] focus:outline-none"
               />
               <span className="text-[11px] text-[#9CA3AF] shrink-0">ESC</span>
             </div>
-            <div className="p-[8px] flex flex-col gap-[2px] max-h-[260px] overflow-y-auto">
-              {spaces
-                .filter((s) =>
-                  s.name.toLowerCase().includes(searchQuery.trim().toLowerCase())
-                )
-                .map((s) => (
+            <div className="p-[8px] flex flex-col gap-[2px] max-h-[320px] overflow-y-auto rico-scroller">
+              {(() => {
+                const q = searchQuery.trim().toLowerCase();
+                const items: Array<{
+                  id: string;
+                  group: string;
+                  label: string;
+                  onSelect: () => void;
+                }> = [
+                  ...spaces.map((s) => ({
+                    id: `sp-${s.id}`,
+                    group: "Space",
+                    label: s.name,
+                    onSelect: () => handleSelectSpace(s.id),
+                  })),
+                  {
+                    id: "tab-chat",
+                    group: "Tab",
+                    label: "Main chat",
+                    onSelect: () => handleSelectTab("main-chat"),
+                  },
+                  {
+                    id: "tab-ideas",
+                    group: "Tab",
+                    label: "Ideas",
+                    onSelect: () => handleSelectTab("ideas"),
+                  },
+                  {
+                    id: "tab-goals",
+                    group: "Tab",
+                    label: "Goals",
+                    onSelect: () => handleSelectTab("goals"),
+                  },
+                  {
+                    id: "tab-library",
+                    group: "Tab",
+                    label: "Library (Credits, Investors & Playbooks)",
+                    onSelect: () => handleSelectTab("library"),
+                  },
+                  ...goals.map((g) => ({
+                    id: `gl-${g.id}`,
+                    group: "Goal",
+                    label: `${g.title} (${g.progress}%)`,
+                    onSelect: () => handleSelectTab("goals"),
+                  })),
+                  ...ideas.slice(0, 6).map((i) => ({
+                    id: `id-${i.id}`,
+                    group: "Idea",
+                    label: i.title,
+                    onSelect: () => handleRunIdeaInChat(i),
+                  })),
+                  {
+                    id: "act-live",
+                    group: "Action",
+                    label: isLiveControlActive
+                      ? "Stop Live Control"
+                      : "Start Live Control",
+                    onSelect: handleToggleLiveControl,
+                  },
+                  {
+                    id: "act-call",
+                    group: "Action",
+                    label: isCallActive ? "End Voice Call" : "Start Voice Call",
+                    onSelect: handleCallButtonClick,
+                  },
+                  {
+                    id: "act-settings",
+                    group: "Action",
+                    label: "Open Settings",
+                    onSelect: () => openSettingsAt("general"),
+                  },
+                  {
+                    id: "act-setup",
+                    group: "Action",
+                    label: "Run 60-Second Setup Wizard",
+                    onSelect: () => setIsOnboardingOpen(true),
+                  },
+                ];
+
+                const filtered = items.filter(
+                  (it) =>
+                    !q ||
+                    it.label.toLowerCase().includes(q) ||
+                    it.group.toLowerCase().includes(q)
+                );
+
+                if (filtered.length === 0) {
+                  return (
+                    <div className="px-[10px] py-[18px] text-center text-[13px] text-[#6B7280]">
+                      No matches for &ldquo;{searchQuery}&rdquo;
+                    </div>
+                  );
+                }
+
+                return filtered.slice(0, 12).map((item) => (
                   <button
-                    key={s.id}
+                    key={item.id}
                     type="button"
                     onClick={() => {
-                      handleSelectSpace(s.id);
+                      item.onSelect();
                       setIsSearchOpen(false);
                       setSearchQuery("");
                     }}
-                    className="w-full px-[10px] py-[8px] rounded-[9px] text-left text-[13.5px] font-medium text-[#2D333D] hover:bg-[#F3F4F6] transition-colors"
+                    className="w-full px-[10px] py-[8px] rounded-[9px] text-left flex items-center justify-between gap-[10px] hover:bg-[#F3F4F6] transition-colors cursor-pointer"
                   >
-                    {s.name}
+                    <span className="text-[13.5px] font-medium text-[#2D333D] truncate">
+                      {item.label}
+                    </span>
+                    <span className="text-[11px] font-medium text-[#8E95A2] shrink-0">
+                      {item.group}
+                    </span>
                   </button>
-                ))}
+                ));
+              })()}
             </div>
           </div>
+        </div>
+      )}
+
+      {/* Subtle Bottom Toast Notification */}
+      {toastMessage && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="fixed bottom-[22px] left-1/2 -translate-x-1/2 z-[60] px-[16px] py-[9px] rounded-full bg-[#111318] text-white text-[12.5px] font-medium shadow-[0_12px_32px_rgba(15,23,42,0.22)] pointer-events-none"
+        >
+          {toastMessage}
         </div>
       )}
     </div>

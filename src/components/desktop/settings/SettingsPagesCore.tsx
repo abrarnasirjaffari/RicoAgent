@@ -19,6 +19,7 @@ import {
   Trash2,
   Zap,
 } from "lucide-react";
+import type { AuthUser } from "@/lib/auth/types";
 import { ConnectorBrandIcon } from "../BrandIcons";
 import type {
   ConnectorPermissionMode,
@@ -34,6 +35,8 @@ interface SettingsPageProps {
     value: DesktopSettingsState[K]
   ) => void;
   isDark: boolean;
+  authUser?: AuthUser | null;
+  onSignOut?: () => void;
 }
 
 export function SettingsToggle({
@@ -154,6 +157,8 @@ export function GeneralSettingsPage({
   state,
   onChange,
   isDark,
+  authUser,
+  onSignOut,
 }: SettingsPageProps) {
   const c = getSettingsThemeClasses(isDark);
   const themes: Array<{
@@ -168,6 +173,40 @@ export function GeneralSettingsPage({
 
   return (
     <div className="flex flex-col gap-[18px]">
+      {/* Signed-in Google Account Card (Unlocks Partner Deals & Credits) */}
+      {authUser && (
+        <div
+          className={`${c.card} px-[18px] py-[14px] flex items-center justify-between gap-[14px]`}
+        >
+          <div className="flex items-center gap-[12px] min-w-0">
+            <div className="w-[36px] h-[36px] rounded-full bg-[#0082FB] text-white text-[13.5px] font-bold flex items-center justify-center shrink-0 uppercase">
+              {(authUser.fullName || authUser.email || "R").slice(0, 1)}
+            </div>
+            <div className="flex flex-col gap-[1px] min-w-0">
+              <span className={`text-[14px] font-semibold truncate ${c.title}`}>
+                {authUser.fullName || "Rico Founder"}
+              </span>
+              <span className={`text-[12px] truncate ${c.sub}`}>
+                {authUser.email} · Google Account · Deals &amp; credits active
+              </span>
+            </div>
+          </div>
+          {onSignOut && (
+            <button
+              type="button"
+              onClick={onSignOut}
+              className={`h-[30px] px-[13px] rounded-full border text-[12px] font-semibold transition-colors shrink-0 cursor-pointer ${
+                isDark
+                  ? "border-[#454950] text-[#E5E7EB] hover:bg-[#3A3D42]"
+                  : "border-[#DCE0E8] bg-white text-[#374151] hover:bg-[#F3F4F6]"
+              }`}
+            >
+              Sign out
+            </button>
+          )}
+        </div>
+      )}
+
       {/* Local Workspace & AI CFO Identity Card */}
       <div
         className={`${c.card} px-[18px] py-[15px] flex items-center justify-between gap-[14px]`}

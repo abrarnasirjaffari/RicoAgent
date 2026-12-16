@@ -18,6 +18,7 @@ interface DesktopIdeasPageProps {
   onDismissIdea: (id: string) => void;
   onRunInChat: (idea: DesktopIdea) => void;
   onAddToGoals: (idea: DesktopIdea) => void;
+  onCreateIdea?: (input: { title: string; description: string }) => void;
   isSidebarOpen: boolean;
   onOpenSidebar: () => void;
   isDrawerOpen: boolean;
@@ -29,12 +30,31 @@ export function DesktopIdeasPage({
   onDismissIdea,
   onRunInChat,
   onAddToGoals,
+  onCreateIdea,
   isSidebarOpen,
   onOpenSidebar,
   isDrawerOpen,
   onOpenDrawer,
 }: DesktopIdeasPageProps) {
   const [openMenuId, setOpenMenuId] = useState<string | null>(null);
+  const [isAddingIdea, setIsAddingIdea] = useState(false);
+  const [newIdeaTitle, setNewIdeaTitle] = useState("");
+  const [newIdeaDesc, setNewIdeaDesc] = useState("");
+
+  const handleSaveIdea = (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleanedTitle = newIdeaTitle.trim();
+    if (!cleanedTitle) return;
+    onCreateIdea?.({
+      title: cleanedTitle,
+      description:
+        newIdeaDesc.trim() ||
+        "Saved for later — click anytime to run in chat or promote to a Goal.",
+    });
+    setNewIdeaTitle("");
+    setNewIdeaDesc("");
+    setIsAddingIdea(false);
+  };
 
   useEffect(() => {
     if (!openMenuId) return;
@@ -187,14 +207,64 @@ export function DesktopIdeasPage({
       <div className="flex-1 min-h-0 overflow-y-auto rico-scroller px-[44px] pt-[36px] pb-[56px]">
         <div className="w-full max-w-[660px] mx-auto flex flex-col">
           {/* Header */}
-          <header className="flex flex-col gap-[8px]">
-            <h1 className="text-[28px] font-bold tracking-[-0.55px] text-[#111318] leading-tight">
-              Ideas
-            </h1>
-            <p className="text-[14.5px] font-normal text-[#4B5563] leading-[1.45]">
-              I&apos;m always thinking about new and different ways to help you. I&apos;ll surface my favorite ideas here.
-            </p>
+          <header className="flex items-start justify-between gap-[16px]">
+            <div className="flex flex-col gap-[8px]">
+              <h1 className="text-[28px] font-bold tracking-[-0.55px] text-[#111318] leading-tight">
+                Ideas
+              </h1>
+              <p className="text-[14.5px] font-normal text-[#4B5563] leading-[1.45]">
+                Anything you&apos;re thinking about for later lives here — promote it to a Goal or run it in chat with one click.
+              </p>
+            </div>
+            {onCreateIdea && (
+              <button
+                type="button"
+                onClick={() => setIsAddingIdea((v) => !v)}
+                className="h-[34px] px-[14px] rounded-full bg-[#111318] hover:bg-[#232730] text-white text-[12.5px] font-semibold flex items-center gap-[5px] shrink-0 transition-colors cursor-pointer"
+              >
+                <Plus className="w-[14px] h-[14px]" strokeWidth={2.2} />
+                Save idea
+              </button>
+            )}
           </header>
+
+          {isAddingIdea && (
+            <form
+              onSubmit={handleSaveIdea}
+              className="mt-[18px] rounded-[16px] bg-[#FAFAFB] border border-[#ECEEF2] p-[16px] flex flex-col gap-[10px]"
+            >
+              <input
+                type="text"
+                autoFocus
+                value={newIdeaTitle}
+                onChange={(e) => setNewIdeaTitle(e.target.value)}
+                placeholder="What idea do you want to save for later?"
+                className="h-[38px] rounded-[10px] bg-white border border-[#E2E5EC] px-[12px] text-[13.5px] text-[#111318] placeholder:text-[#8E95A2] focus:outline-none focus:border-[#0082FB]"
+              />
+              <input
+                type="text"
+                value={newIdeaDesc}
+                onChange={(e) => setNewIdeaDesc(e.target.value)}
+                placeholder="Optional note or detail..."
+                className="h-[36px] rounded-[10px] bg-white border border-[#E2E5EC] px-[12px] text-[13px] text-[#111318] placeholder:text-[#8E95A2] focus:outline-none focus:border-[#0082FB]"
+              />
+              <div className="flex items-center justify-end gap-[8px]">
+                <button
+                  type="button"
+                  onClick={() => setIsAddingIdea(false)}
+                  className="h-[32px] px-[13px] rounded-full text-[12.5px] font-medium text-[#5F6673] hover:bg-[#ECEEF2] cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  className="h-[32px] px-[15px] rounded-full bg-[#0082FB] hover:bg-[#0071DB] text-white text-[12.5px] font-semibold cursor-pointer"
+                >
+                  Save idea
+                </button>
+              </div>
+            </form>
+          )}
 
           {/* Top Favorite Ideas */}
           {favoriteIdeas.length > 0 && (

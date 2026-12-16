@@ -9,15 +9,20 @@ import {
   Mail,
   PanelLeft,
   PanelRight,
+  Pencil,
   Settings,
   Shield,
+  Trash2,
 } from "lucide-react";
 import type { DesktopSpace } from "./types";
 
 interface DesktopSpacePageProps {
   space: DesktopSpace;
+  canDelete?: boolean;
   onStartSpaceChat: (space: DesktopSpace, prompt?: string) => void;
   onOpenSpaceSettings: () => void;
+  onRenameSpace?: (spaceId: string, newName: string) => void;
+  onDeleteSpace?: (spaceId: string) => void;
   isSidebarOpen: boolean;
   onOpenSidebar: () => void;
   isDrawerOpen: boolean;
@@ -113,6 +118,22 @@ function getSpaceQuickActions(space: DesktopSpace) {
       },
     ];
   }
+  if (space.role === "Freelancer") {
+    return [
+      {
+        title: "Generate a clean client invoice & track due dates",
+        desc: "Creates a branded PDF invoice in RICO-DOC and logs receivables locally.",
+      },
+      {
+        title: "Chase overdue client invoices politely",
+        desc: "Drafts calm follow-up reminders waiting for your 1-tap approval before sending.",
+      },
+      {
+        title: "Compare Wise vs Payoneer FX fees on client payouts",
+        desc: "Checks mid-market FX spread so you keep more of every international wire.",
+      },
+    ];
+  }
   return [
     {
       title: `Review latest notes & budget for ${space.name}`,
@@ -127,8 +148,11 @@ function getSpaceQuickActions(space: DesktopSpace) {
 
 export function DesktopSpacePage({
   space,
+  canDelete = true,
   onStartSpaceChat,
   onOpenSpaceSettings,
+  onRenameSpace,
+  onDeleteSpace,
   isSidebarOpen,
   onOpenSidebar,
   isDrawerOpen,
@@ -136,9 +160,20 @@ export function DesktopSpacePage({
 }: DesktopSpacePageProps) {
   const [activeTab, setActiveTab] = useState<SpaceTab>("overview");
   const [quickPrompt, setQuickPrompt] = useState("");
+  const [isRenaming, setIsRenaming] = useState(false);
+  const [renameDraft, setRenameDraft] = useState(space.name);
 
   const hero = getHeroClasses(space.theme);
   const quickActions = getSpaceQuickActions(space);
+
+  const handleRenameSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleaned = renameDraft.trim();
+    if (cleaned && cleaned !== space.name) {
+      onRenameSpace?.(space.id, cleaned);
+    }
+    setIsRenaming(false);
+  };
 
   const handlePromptSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -193,22 +228,70 @@ export function DesktopSpacePage({
               >
                 {space.kicker}
               </span>
-              <button
-                type="button"
-                onClick={onOpenSpaceSettings}
-                className={`h-[30px] px-[11px] rounded-full border text-[12px] font-medium flex items-center gap-[5px] transition-colors ${hero.pill}`}
-              >
-                <Settings className="w-[13px] h-[13px]" strokeWidth={1.7} />
-                Space settings
-              </button>
+              <div className="flex items-center gap-[6px]">
+                {onRenameSpace && (
+                  <button
+                    type="button"
+                    aria-label="Rename space"
+                    onClick={() => {
+                      setRenameDraft(space.name);
+                      setIsRenaming((v) => !v);
+                    }}
+                    className={`h-[30px] px-[10px] rounded-full border text-[12px] font-medium flex items-center gap-[5px] transition-colors cursor-pointer ${hero.pill}`}
+                  >
+                    <Pencil className="w-[12px] h-[12px]" strokeWidth={1.7} />
+                    Rename
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={onOpenSpaceSettings}
+                  className={`h-[30px] px-[11px] rounded-full border text-[12px] font-medium flex items-center gap-[5px] transition-colors cursor-pointer ${hero.pill}`}
+                >
+                  <Settings className="w-[13px] h-[13px]" strokeWidth={1.7} />
+                  Space settings
+                </button>
+                {canDelete && onDeleteSpace && (
+                  <button
+                    type="button"
+                    aria-label={`Remove ${space.name}`}
+                    title="Remove space from sidebar"
+                    onClick={() => onDeleteSpace(space.id)}
+                    className={`w-[30px] h-[30px] rounded-full border flex items-center justify-center transition-colors cursor-pointer ${hero.pill}`}
+                  >
+                    <Trash2 className="w-[13px] h-[13px]" strokeWidth={1.7} />
+                  </button>
+                )}
+              </div>
             </div>
 
             <div className="flex flex-col gap-[6px]">
-              <h1
-                className={`text-[26px] font-bold tracking-[-0.5px] leading-tight ${hero.title}`}
-              >
-                {space.name}
-              </h1>
+              {isRenaming ? (
+                <form
+                  onSubmit={handleRenameSubmit}
+                  className="flex items-center gap-[8px] max-w-[380px]"
+                >
+                  <input
+                    type="text"
+                    autoFocus
+                    value={renameDraft}
+                    onChange={(e) => setRenameDraft(e.target.value)}
+                    className="flex-1 h-[36px] rounded-[10px] bg-white/95 text-[#111318] px-[11px] text-[15px] font-semibold focus:outline-none"
+                  />
+                  <button
+                    type="submit"
+                    className="h-[34px] px-[13px] rounded-full bg-[#0082FB] text-white text-[12px] font-semibold cursor-pointer"
+                  >
+                    Save
+                  </button>
+                </form>
+              ) : (
+                <h1
+                  className={`text-[26px] font-bold tracking-[-0.5px] leading-tight ${hero.title}`}
+                >
+                  {space.name}
+                </h1>
+              )}
               <p className={`text-[13.5px] leading-[1.45] max-w-[520px] ${hero.sub}`}>
                 {space.subtitle}
               </p>

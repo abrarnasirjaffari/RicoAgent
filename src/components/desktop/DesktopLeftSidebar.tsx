@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState } from "react";
+import React from "react";
 import Image from "next/image";
 import {
   Briefcase,
@@ -27,7 +27,7 @@ interface DesktopLeftSidebarProps {
   spaces: DesktopSpace[];
   activeSpaceId: string | null;
   onSelectSpace: (spaceId: string) => void;
-  onCreateSpace: (name: string) => void;
+  onOpenCreateSpaceModal: () => void;
   onCollapse: () => void;
   onOpenSearch: () => void;
   onNewChat: () => void;
@@ -73,7 +73,7 @@ export function DesktopLeftSidebar({
   spaces,
   activeSpaceId,
   onSelectSpace,
-  onCreateSpace,
+  onOpenCreateSpaceModal,
   onCollapse,
   onOpenSearch,
   onNewChat,
@@ -81,20 +81,6 @@ export function DesktopLeftSidebar({
   onOpenSettings,
   onOpenMessagingSettings,
 }: DesktopLeftSidebarProps) {
-  const [isAddingSpace, setIsAddingSpace] = useState(false);
-  const [newSpaceName, setNewSpaceName] = useState("");
-
-  const handleAddSpaceSubmit = (e: React.FormEvent) => {
-    e.preventDefault();
-    const trimmed = newSpaceName.trim();
-    if (!trimmed) {
-      setIsAddingSpace(false);
-      return;
-    }
-    onCreateSpace(trimmed);
-    setNewSpaceName("");
-    setIsAddingSpace(false);
-  };
 
   return (
     <aside
@@ -192,41 +178,18 @@ export function DesktopLeftSidebar({
             );
           })}
 
-          {isAddingSpace ? (
-            <form
-              onSubmit={handleAddSpaceSubmit}
-              className="w-full h-[34px] rounded-[9px] px-[8px] flex items-center gap-[8px] bg-white border border-[#D4E4FC]"
-            >
-              <input
-                type="text"
-                autoFocus
-                value={newSpaceName}
-                onChange={(e) => setNewSpaceName(e.target.value)}
-                onBlur={handleAddSpaceSubmit}
-                onKeyDown={(e) => {
-                  if (e.key === "Escape") {
-                    setNewSpaceName("");
-                    setIsAddingSpace(false);
-                  }
-                }}
-                placeholder="Space name..."
-                className="w-full bg-transparent text-[13px] text-[#111318] placeholder:text-[#8E95A2] focus:outline-none"
-              />
-            </form>
-          ) : (
-            <button
-              type="button"
-              onClick={() => setIsAddingSpace(true)}
-              className="w-full h-[34px] rounded-[9px] px-[10px] flex items-center gap-[10px] text-left text-[#7A8291] hover:bg-[#ECEEF2]/60 hover:text-[#2D333D] transition-colors"
-            >
-              <span className="w-[22px] h-[22px] rounded-[6px] border border-dashed border-[#CBD2DC] flex items-center justify-center shrink-0">
-                <Plus className="w-[12px] h-[12px] text-[#8E95A2]" strokeWidth={2} />
-              </span>
-              <span className="text-[13.5px] font-medium leading-none">
-                Create a space
-              </span>
-            </button>
-          )}
+          <button
+            type="button"
+            onClick={onOpenCreateSpaceModal}
+            className="w-full h-[34px] rounded-[9px] px-[10px] flex items-center gap-[10px] text-left text-[#7A8291] hover:bg-[#ECEEF2]/60 hover:text-[#2D333D] transition-colors cursor-pointer"
+          >
+            <span className="w-[22px] h-[22px] rounded-[6px] border border-dashed border-[#CBD2DC] flex items-center justify-center shrink-0">
+              <Plus className="w-[12px] h-[12px] text-[#8E95A2]" strokeWidth={2} />
+            </span>
+            <span className="text-[13.5px] font-medium leading-none">
+              Create a space
+            </span>
+          </button>
         </div>
 
         {/* Divider 2 */}

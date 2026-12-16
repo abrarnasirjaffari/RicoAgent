@@ -2,10 +2,17 @@ export type DesktopTabId = "main-chat" | "ideas" | "goals" | "library";
 
 export type DrawerSegmentId = "activity" | "permissions" | "schedule" | "identity";
 
+export type SpaceTemplateId =
+  | "personal-finance"
+  | "company-cfo"
+  | "student-hub"
+  | "freelancer-hub";
+
 export interface DesktopSpace {
   id: string;
+  templateId?: SpaceTemplateId;
   name: string;
-  role: "Company CFO" | "Personal Finance" | "Student" | "Custom";
+  role: "Company CFO" | "Personal Finance" | "Student" | "Freelancer" | "Custom";
   subtitle: string;
   cfoEmail: string;
   theme: "navy" | "forest" | "linen" | "slate";
@@ -27,6 +34,12 @@ export interface DesktopChatMessage {
   kind: "text" | "browser-card";
   content?: string;
   maxWidth?: number;
+  reaction?: string;
+  attachment?: {
+    name: string;
+    sizeLabel: string;
+  };
+  replyToSnippet?: string;
   browserCard?: {
     title: string;
     subtitle: string;
@@ -35,6 +48,14 @@ export interface DesktopChatMessage {
     confirmLabel: string;
     openTabLabel: string;
   };
+}
+
+export interface DesktopScheduleItem {
+  id: string;
+  title: string;
+  cadence: string;
+  enabled: boolean;
+  lastRun?: string;
 }
 
 export interface DesktopActivityItem {

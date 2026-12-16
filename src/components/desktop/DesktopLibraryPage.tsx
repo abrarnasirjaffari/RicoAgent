@@ -33,7 +33,7 @@ type LibrarySectionId =
 interface DesktopLibraryPageProps {
   spaces: DesktopSpace[];
   onOpenSpace: (spaceId: string) => void;
-  onCreateSpace: (name: string) => void;
+  onOpenCreateSpaceModal: () => void;
   onRunPromptInChat: (prompt: string) => void;
   onOpenSystemFileEditor: () => void;
   isSidebarOpen: boolean;
@@ -270,7 +270,7 @@ function getSpaceCoverStyle(theme: DesktopSpace["theme"]) {
 export function DesktopLibraryPage({
   spaces,
   onOpenSpace,
-  onCreateSpace,
+  onOpenCreateSpaceModal,
   onRunPromptInChat,
   onOpenSystemFileEditor,
   isSidebarOpen,
@@ -278,22 +278,8 @@ export function DesktopLibraryPage({
 }: DesktopLibraryPageProps) {
   const [activeSection, setActiveSection] = useState<LibrarySectionId>("spaces");
   const [query, setQuery] = useState("");
-  const [isCreatingSpace, setIsCreatingSpace] = useState(false);
-  const [newSpaceName, setNewSpaceName] = useState("");
 
   const q = query.trim().toLowerCase();
-
-  const handleCreateSpaceSubmit = (e: React.FormEvent) => {
-    e.preventDefault();
-    const cleaned = newSpaceName.trim();
-    if (!cleaned) {
-      setIsCreatingSpace(false);
-      return;
-    }
-    onCreateSpace(cleaned);
-    setNewSpaceName("");
-    setIsCreatingSpace(false);
-  };
 
   const navBtn = (
     id: LibrarySectionId,
@@ -402,42 +388,13 @@ export function DesktopLibraryPage({
                 </h1>
                 <button
                   type="button"
-                  onClick={() => setIsCreatingSpace((prev) => !prev)}
-                  className="h-[36px] px-[16px] rounded-full bg-[#0082FB] hover:bg-[#0071DB] text-white text-[13px] font-semibold flex items-center gap-[6px] transition-colors"
+                  onClick={onOpenCreateSpaceModal}
+                  className="h-[36px] px-[16px] rounded-full bg-[#0082FB] hover:bg-[#0071DB] text-white text-[13px] font-semibold flex items-center gap-[6px] transition-colors cursor-pointer"
                 >
                   <Plus className="w-[14.5px] h-[14.5px]" strokeWidth={2.2} />
                   Create a space
                 </button>
               </header>
-
-              {isCreatingSpace && (
-                <form
-                  onSubmit={handleCreateSpaceSubmit}
-                  className="w-full rounded-[14px] border border-[#D4E4FC] bg-[#F7FAFF] p-[12px] flex items-center gap-[10px]"
-                >
-                  <input
-                    type="text"
-                    autoFocus
-                    value={newSpaceName}
-                    onChange={(e) => setNewSpaceName(e.target.value)}
-                    placeholder="New space name (e.g. Q1 Fundraising, Tax 2026)..."
-                    className="flex-1 h-[34px] rounded-[9px] bg-white border border-[#E2E5EC] px-[12px] text-[13.5px] text-[#111318] placeholder:text-[#8E95A2] focus:outline-none focus:border-[#0082FB]"
-                  />
-                  <button
-                    type="submit"
-                    className="h-[34px] px-[15px] rounded-full bg-[#0082FB] text-white text-[12.5px] font-semibold hover:bg-[#0071DB]"
-                  >
-                    Create
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setIsCreatingSpace(false)}
-                    className="h-[34px] px-[12px] rounded-full bg-white border border-[#E5E7EB] text-[12.5px] font-medium text-[#374151]"
-                  >
-                    Cancel
-                  </button>
-                </form>
-              )}
 
               {/* Editorial Space Cards Grid */}
               <div className="grid grid-cols-1 md:grid-cols-3 gap-[18px]">

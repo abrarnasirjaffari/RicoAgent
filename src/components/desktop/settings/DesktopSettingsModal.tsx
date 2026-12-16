@@ -34,6 +34,7 @@ import {
   MessagingSettingsPage,
   VoiceAvatarSettingsPage,
 } from "./SettingsPagesMore";
+import type { AuthUser } from "@/lib/auth/types";
 import type { DesktopSettingsState, SettingsSectionId } from "./types";
 
 interface DesktopSettingsModalProps {
@@ -45,7 +46,10 @@ interface DesktopSettingsModalProps {
     key: K,
     value: DesktopSettingsState[K]
   ) => void;
+  authUser?: AuthUser | null;
+  onSignOut?: () => void;
   onResetDefaults: () => void;
+  onReplayOnboarding?: () => void;
   onClose: () => void;
 }
 
@@ -74,7 +78,10 @@ export function DesktopSettingsModal({
   onSelectSection,
   state,
   onChange,
+  authUser,
+  onSignOut,
   onResetDefaults,
+  onReplayOnboarding,
   onClose,
 }: DesktopSettingsModalProps) {
   useEffect(() => {
@@ -99,7 +106,13 @@ export function DesktopSettingsModal({
     switch (activeSection) {
       case "general":
         return (
-          <GeneralSettingsPage state={state} onChange={onChange} isDark={isDark} />
+          <GeneralSettingsPage
+            state={state}
+            onChange={onChange}
+            isDark={isDark}
+            authUser={authUser}
+            onSignOut={onSignOut}
+          />
         );
       case "browser":
         return (
@@ -162,7 +175,12 @@ export function DesktopSettingsModal({
           />
         );
       case "help-support":
-        return <HelpSupportSettingsPage isDark={isDark} />;
+        return (
+          <HelpSupportSettingsPage
+            isDark={isDark}
+            onReplayOnboarding={onReplayOnboarding}
+          />
+        );
       case "legal-info":
         return <LegalInfoSettingsPage isDark={isDark} />;
     }

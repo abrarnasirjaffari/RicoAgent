@@ -68,5 +68,6 @@ mobile/android/
 mobile/ios/
 mobile/dist/
 
-# Local runtime IPC lockfile
+# Local runtime IPC lockfile & local desktop workspace state
 .rico-runtime.json
+.rico-desktop/

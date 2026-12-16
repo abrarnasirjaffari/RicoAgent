@@ -1,6 +1,6 @@
 "use client";
 
-import React from "react";
+import React, { useState } from "react";
 import Image from "next/image";
 import {
   Calendar,
@@ -11,15 +11,21 @@ import {
   Mail,
   MousePointer2,
   Pencil,
+  Play,
+  Plus,
   Shield,
   ShieldCheck,
+  Trash2,
   X,
   type LucideIcon,
 } from "lucide-react";
+import type { AuthUser } from "@/lib/auth/types";
 import { LiveControlIcon } from "./BrandIcons";
+import type { DesktopSettingsState } from "./settings/types";
 import type {
   DesktopActivityItem,
   DesktopApprovalRequest,
+  DesktopScheduleItem,
   DrawerSegmentId,
 } from "./types";
 
@@ -31,8 +37,21 @@ interface DesktopStatusDrawerProps {
   onDenyApproval: () => void;
   onResetApproval: () => void;
   activities: DesktopActivityItem[];
+  schedules: DesktopScheduleItem[];
+  onToggleSchedule: (id: string) => void;
+  onRunScheduleNow: (job: DesktopScheduleItem) => void;
+  onCreateSchedule: (title: string, cadence: string) => void;
+  onDeleteSchedule: (id: string) => void;
+  settings: DesktopSettingsState;
+  onUpdateSetting: <K extends keyof DesktopSettingsState>(
+    key: K,
+    value: DesktopSettingsState[K]
+  ) => void;
+  authUser?: AuthUser | null;
   onClose: () => void;
-  onOpenSettingsSection?: (section: "permissions" | "voice-avatar" | "secure-store" | "data-controls") => void;
+  onOpenSettingsSection?: (
+    section: "general" | "permissions" | "voice-avatar" | "secure-store" | "data-controls"
+  ) => void;
 }
 
 const SEGMENTS: Array<{
@@ -73,9 +92,31 @@ export function DesktopStatusDrawer({
   onDenyApproval,
   onResetApproval,
   activities,
+  schedules,
+  onToggleSchedule,
+  onRunScheduleNow,
+  onCreateSchedule,
+  onDeleteSchedule,
+  settings,
+  onUpdateSetting,
+  authUser,
   onClose,
   onOpenSettingsSection,
 }: DesktopStatusDrawerProps) {
+  const [isAddingSchedule, setIsAddingSchedule] = useState(false);
+  const [newTitle, setNewTitle] = useState("");
+  const [newCadence, setNewCadence] = useState("Daily · 9:00 am");
+
+  const handleAddScheduleSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleaned = newTitle.trim();
+    if (!cleaned) return;
+    onCreateSchedule(cleaned, newCadence.trim() || "Daily · 9:00 am");
+    setNewTitle("");
+    setNewCadence("Daily · 9:00 am");
+    setIsAddingSchedule(false);
+  };
+
   return (
     <aside
       aria-label="Rico status and activity"
@@ -87,7 +128,7 @@ export function DesktopStatusDrawer({
           type="button"
           onClick={onClose}
           aria-label="Close status drawer"
-          className="w-[26px] h-[26px] -mr-[4px] rounded-[7px] flex items-center justify-center text-[#5F6673] hover:bg-[#F3F4F6] hover:text-[#111318] transition-colors"
+          className="w-[26px] h-[26px] -mr-[4px] rounded-[7px] flex items-center justify-center text-[#5F6673] hover:bg-[#F3F4F6] hover:text-[#111318] transition-colors cursor-pointer"
         >
           <X className="w-[16px] h-[16px]" strokeWidth={1.65} />
         </button>
@@ -110,7 +151,7 @@ export function DesktopStatusDrawer({
             type="button"
             onClick={() => onOpenSettingsSection?.("voice-avatar")}
             aria-label="Edit agent identity"
-            className="absolute left-[64px] top-[64px] w-[28px] h-[28px] rounded-full bg-white border border-[#E5E7EB] shadow-[0_2px_6px_rgba(0,0,0,0.08)] flex items-center justify-center text-[#374151] hover:bg-[#F7F8FA] transition-colors"
+            className="absolute left-[64px] top-[64px] w-[28px] h-[28px] rounded-full bg-white border border-[#E5E7EB] shadow-[0_2px_6px_rgba(0,0,0,0.08)] flex items-center justify-center text-[#374151] hover:bg-[#F7F8FA] transition-colors cursor-pointer"
           >
             <Pencil className="w-[12.5px] h-[12.5px]" strokeWidth={1.7} />
           </button>
@@ -123,7 +164,7 @@ export function DesktopStatusDrawer({
           <div className="flex items-center gap-[7px]">
             <span className="w-[7px] h-[7px] rounded-full bg-[#16A34A] ring-[3px] ring-[#16A34A]/15 shrink-0" />
             <span className="text-[13px] font-medium text-[#6B7280] leading-none">
-              Connected
+              Connected · {settings.activeSpaceRole}
             </span>
           </div>
         </div>
@@ -146,7 +187,7 @@ export function DesktopStatusDrawer({
               aria-selected={isActive}
               aria-label={seg.label}
               onClick={() => onSelectSegment(seg.id)}
-              className={`flex-1 h-full rounded-full flex items-center justify-center transition-all ${
+              className={`flex-1 h-full rounded-full flex items-center justify-center transition-all cursor-pointer ${
                 isActive
                   ? "bg-white text-[#111318] shadow-[0_1px_4px_rgba(0,0,0,0.07)]"
                   : "bg-transparent text-[#6B7280] hover:text-[#111318]"
@@ -178,14 +219,14 @@ export function DesktopStatusDrawer({
             <button
               type="button"
               onClick={onDenyApproval}
-              className="flex-1 h-[32px] rounded-full bg-[#E5E7EB] hover:bg-[#D8DCE3] text-[12.5px] font-semibold text-[#374151] transition-colors"
+              className="flex-1 h-[32px] rounded-full bg-[#E5E7EB] hover:bg-[#D8DCE3] text-[12.5px] font-semibold text-[#374151] transition-colors cursor-pointer"
             >
               Deny
             </button>
             <button
               type="button"
               onClick={onAllowApproval}
-              className="flex-1 h-[32px] rounded-full bg-[#0082FB] hover:bg-[#0071DB] text-[12.5px] font-semibold text-white transition-colors"
+              className="flex-1 h-[32px] rounded-full bg-[#0082FB] hover:bg-[#0071DB] text-[12.5px] font-semibold text-white transition-colors cursor-pointer"
             >
               Allow
             </button>
@@ -206,7 +247,7 @@ export function DesktopStatusDrawer({
             <button
               type="button"
               onClick={onResetApproval}
-              className="text-[11.5px] font-medium text-[#0082FB] hover:underline"
+              className="text-[11.5px] font-medium text-[#0082FB] hover:underline cursor-pointer"
             >
               Reset
             </button>
@@ -253,53 +294,172 @@ export function DesktopStatusDrawer({
             <button
               type="button"
               onClick={() => onOpenSettingsSection?.("permissions")}
-              className="text-[12px] font-medium text-[#0082FB] hover:underline"
+              className="text-[12px] font-medium text-[#0082FB] hover:underline cursor-pointer"
             >
               Configure
             </button>
           </div>
           <div className="flex flex-col gap-[8px]">
             {[
-              { label: "Financial actions", value: "Always ask" },
-              { label: "Price-spike hold", value: ">20% freeze" },
-              { label: "Instant mouse takeover", value: "Enabled" },
-              { label: "Emergency stop", value: "Esc Esc" },
+              {
+                label: "Approve every payment",
+                value: settings.requireConfirmEveryPay ? "Always ask" : "Mandate cap",
+                checked: settings.requireConfirmEveryPay,
+                onClick: () =>
+                  onUpdateSetting(
+                    "requireConfirmEveryPay",
+                    !settings.requireConfirmEveryPay
+                  ),
+              },
+              {
+                label: "Price-spike hold (>20%)",
+                value: settings.priceSpikeGuard ? "Active" : "Off",
+                checked: settings.priceSpikeGuard,
+                onClick: () =>
+                  onUpdateSetting("priceSpikeGuard", !settings.priceSpikeGuard),
+              },
+              {
+                label: "Instant mouse takeover",
+                value: settings.instantTakeover ? "Enabled" : "Off",
+                checked: settings.instantTakeover,
+                onClick: () =>
+                  onUpdateSetting("instantTakeover", !settings.instantTakeover),
+              },
             ].map((row) => (
-              <div
+              <button
                 key={row.label}
-                className="px-[12px] py-[10px] rounded-[11px] bg-[#F7F8FA] border border-[#ECEEF2] flex items-center justify-between"
+                type="button"
+                onClick={row.onClick}
+                className="w-full px-[12px] py-[10px] rounded-[11px] bg-[#F7F8FA] hover:bg-[#F1F3F6] border border-[#ECEEF2] flex items-center justify-between transition-colors cursor-pointer"
               >
                 <span className="text-[13px] font-medium text-[#2D333D]">
                   {row.label}
                 </span>
-                <span className="text-[12px] font-medium text-[#6B7280]">
+                <span
+                  className={`text-[11.5px] font-semibold px-[8px] py-[2px] rounded-full ${
+                    row.checked
+                      ? "bg-[#EFF6FF] text-[#0082FB]"
+                      : "bg-[#E5E7EB] text-[#6B7280]"
+                  }`}
+                >
                   {row.value}
                 </span>
-              </div>
+              </button>
             ))}
+            <div className="px-[12px] py-[10px] rounded-[11px] bg-[#F7F8FA] border border-[#ECEEF2] flex items-center justify-between">
+              <span className="text-[13px] font-medium text-[#2D333D]">
+                Monthly guardrail
+              </span>
+              <span className="text-[12px] font-semibold text-[#111318] tabular-nums">
+                ${settings.monthlyCeiling} / mo
+              </span>
+            </div>
           </div>
         </div>
       )}
 
       {activeSegment === "schedule" && (
         <div className="w-full flex flex-col gap-[12px]">
-          <h2 className="text-[14px] font-bold text-[#111318] leading-none">
-            Scheduled Routines
-          </h2>
+          <div className="flex items-center justify-between">
+            <h2 className="text-[14px] font-bold text-[#111318] leading-none">
+              Scheduled Routines
+            </h2>
+            <button
+              type="button"
+              onClick={() => setIsAddingSchedule((v) => !v)}
+              className="text-[12px] font-medium text-[#0082FB] hover:underline flex items-center gap-[3px] cursor-pointer"
+            >
+              <Plus className="w-[13px] h-[13px]" />
+              New
+            </button>
+          </div>
+
+          {isAddingSchedule && (
+            <form
+              onSubmit={handleAddScheduleSubmit}
+              className="p-[10px] rounded-[12px] bg-[#F7F8FA] border border-[#ECEEF2] flex flex-col gap-[7px]"
+            >
+              <input
+                type="text"
+                autoFocus
+                value={newTitle}
+                onChange={(e) => setNewTitle(e.target.value)}
+                placeholder="Routine (e.g. Check AWS bill)"
+                className="h-[32px] rounded-[8px] bg-white border border-[#E2E5EC] px-[9px] text-[12.5px] text-[#111318] focus:outline-none focus:border-[#0082FB]"
+              />
+              <div className="flex items-center gap-[6px]">
+                <input
+                  type="text"
+                  value={newCadence}
+                  onChange={(e) => setNewCadence(e.target.value)}
+                  placeholder="Daily · 9:00 am"
+                  className="flex-1 h-[30px] rounded-[8px] bg-white border border-[#E2E5EC] px-[9px] text-[12px] text-[#111318] focus:outline-none"
+                />
+                <button
+                  type="submit"
+                  className="h-[30px] px-[12px] rounded-full bg-[#0082FB] text-white text-[12px] font-semibold cursor-pointer"
+                >
+                  Add
+                </button>
+              </div>
+            </form>
+          )}
+
           <div className="flex flex-col gap-[8px]">
-            {[
-              { title: "SaaS price sentinel", cadence: "Daily · 9:00 am" },
-              { title: "Weekly burn summary", cadence: "Mon · 9:00 am · WhatsApp" },
-              { title: "Free-trial expiry alert", cadence: "3 days before charge" },
-            ].map((job) => (
+            {schedules.map((job) => (
               <div
-                key={job.title}
-                className="px-[12px] py-[10px] rounded-[11px] bg-[#F7F8FA] border border-[#ECEEF2] flex flex-col gap-[2px]"
+                key={job.id}
+                className="px-[12px] py-[10px] rounded-[11px] bg-[#F7F8FA] border border-[#ECEEF2] flex flex-col gap-[6px]"
               >
-                <span className="text-[13px] font-semibold text-[#111318]">
-                  {job.title}
-                </span>
-                <span className="text-[12px] text-[#6B7280]">{job.cadence}</span>
+                <div className="flex items-start justify-between gap-[8px]">
+                  <div className="flex flex-col gap-[2px] min-w-0">
+                    <span
+                      className={`text-[13px] font-semibold truncate ${
+                        job.enabled ? "text-[#111318]" : "text-[#8E95A2] line-through"
+                      }`}
+                    >
+                      {job.title}
+                    </span>
+                    <span className="text-[11.5px] text-[#6B7280]">
+                      {job.cadence}
+                      {job.lastRun ? ` · Ran ${job.lastRun}` : ""}
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    aria-label={`Toggle ${job.title}`}
+                    onClick={() => onToggleSchedule(job.id)}
+                    className={`w-[32px] h-[18px] rounded-full p-[2px] transition-colors shrink-0 flex items-center cursor-pointer ${
+                      job.enabled ? "bg-[#0082FB]" : "bg-[#D1D5DB]"
+                    }`}
+                  >
+                    <span
+                      data-keep-white
+                      className={`w-[14px] h-[14px] rounded-full bg-white transition-transform ${
+                        job.enabled ? "translate-x-[14px]" : "translate-x-0"
+                      }`}
+                    />
+                  </button>
+                </div>
+
+                <div className="flex items-center justify-between pt-[2px]">
+                  <button
+                    type="button"
+                    onClick={() => onRunScheduleNow(job)}
+                    className="text-[11.5px] font-semibold text-[#0082FB] hover:underline flex items-center gap-[4px] cursor-pointer"
+                  >
+                    <Play className="w-[10.5px] h-[10.5px]" />
+                    Run now
+                  </button>
+                  <button
+                    type="button"
+                    aria-label={`Delete ${job.title}`}
+                    onClick={() => onDeleteSchedule(job.id)}
+                    className="text-[#9CA3AF] hover:text-[#DC2626] transition-colors cursor-pointer"
+                  >
+                    <Trash2 className="w-[12.5px] h-[12.5px]" />
+                  </button>
+                </div>
               </div>
             ))}
           </div>
@@ -315,46 +475,62 @@ export function DesktopStatusDrawer({
             <button
               type="button"
               onClick={() => onOpenSettingsSection?.("data-controls")}
-              className="text-[12px] font-medium text-[#0082FB] hover:underline"
+              className="text-[12px] font-medium text-[#0082FB] hover:underline cursor-pointer"
             >
               Edit files
             </button>
           </div>
           <div className="flex flex-col gap-[8px]">
+            {authUser && (
+              <button
+                type="button"
+                onClick={() => onOpenSettingsSection?.("general")}
+                className="px-[12px] py-[10px] rounded-[11px] bg-[#F7FAFF] hover:bg-[#EFF6FF] border border-[#D4E4FC] flex flex-col items-start gap-[2px] text-left transition-colors cursor-pointer"
+              >
+                <span className="text-[13px] font-semibold text-[#111318]">
+                  Google Account · {authUser.fullName}
+                </span>
+                <span className="text-[12px] text-[#5F6673] truncate w-full">
+                  {authUser.email} · Deals &amp; credits unlocked
+                </span>
+              </button>
+            )}
             <button
               type="button"
               onClick={() => onOpenSettingsSection?.("data-controls")}
-              className="px-[12px] py-[10px] rounded-[11px] bg-[#F7F8FA] hover:bg-[#F1F3F6] border border-[#ECEEF2] flex flex-col items-start gap-[2px] text-left transition-colors"
+              className="px-[12px] py-[10px] rounded-[11px] bg-[#F7F8FA] hover:bg-[#F1F3F6] border border-[#ECEEF2] flex flex-col items-start gap-[2px] text-left transition-colors cursor-pointer"
             >
               <span className="text-[13px] font-semibold text-[#111318]">
                 MEMORY.md
               </span>
               <span className="text-[12px] text-[#6B7280]">
-                Company CFO · Pre-Seed · USD / PKR
+                {settings.activeSpaceRole} · {settings.currency} · $
+                {settings.monthlyCeiling}/mo cap
               </span>
             </button>
             <button
               type="button"
               onClick={() => onOpenSettingsSection?.("data-controls")}
-              className="px-[12px] py-[10px] rounded-[11px] bg-[#F7F8FA] hover:bg-[#F1F3F6] border border-[#ECEEF2] flex flex-col items-start gap-[2px] text-left transition-colors"
+              className="px-[12px] py-[10px] rounded-[11px] bg-[#F7F8FA] hover:bg-[#F1F3F6] border border-[#ECEEF2] flex flex-col items-start gap-[2px] text-left transition-colors cursor-pointer"
             >
               <span className="text-[13px] font-semibold text-[#111318]">
                 SOUL.md
               </span>
               <span className="text-[12px] text-[#6B7280]">
-                Calm executive CFO · Hard approval guardrails
+                {settings.mainModel} · Hard approval guardrails
               </span>
             </button>
             <button
               type="button"
               onClick={() => onOpenSettingsSection?.("secure-store")}
-              className="px-[12px] py-[10px] rounded-[11px] bg-[#F7F8FA] hover:bg-[#F1F3F6] border border-[#ECEEF2] flex flex-col items-start gap-[2px] text-left transition-colors"
+              className="px-[12px] py-[10px] rounded-[11px] bg-[#F7F8FA] hover:bg-[#F1F3F6] border border-[#ECEEF2] flex flex-col items-start gap-[2px] text-left transition-colors cursor-pointer"
             >
               <span className="text-[13px] font-semibold text-[#111318]">
-                Agent-Blind Local Vault
+                Agent-Blind Vault
               </span>
               <span className="text-[12px] text-[#6B7280]">
-                4 tokens locked in OS Keystore
+                {settings.vaultEntries.length} vaulted token
+                {settings.vaultEntries.length === 1 ? "" : "s"} · OS Keystore
               </span>
             </button>
           </div>

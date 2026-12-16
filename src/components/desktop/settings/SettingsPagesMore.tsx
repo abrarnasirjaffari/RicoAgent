@@ -599,7 +599,10 @@ export function VoiceAvatarSettingsPage({
  * ============================================================================ */
 export function HelpSupportSettingsPage({
   isDark,
-}: Pick<SettingsPageProps, "isDark">) {
+  onReplayOnboarding,
+}: Pick<SettingsPageProps, "isDark"> & {
+  onReplayOnboarding?: () => void;
+}) {
   const c = getSettingsThemeClasses(isDark);
   const shortcuts = [
     { keys: "⌘K / Ctrl+K", desc: "Quick search across spaces, chats & actions" },
@@ -635,6 +638,25 @@ export function HelpSupportSettingsPage({
       <div
         className={`${c.card} px-[16px] py-[4px] flex flex-col divide-y ${c.divideClass}`}
       >
+        {onReplayOnboarding && (
+          <div className="py-[13px] flex items-center justify-between gap-[12px]">
+            <div className="flex flex-col">
+              <span className={`text-[13.5px] font-medium ${c.title}`}>
+                60-Second Local Setup Wizard
+              </span>
+              <span className={`text-[12px] ${c.sub}`}>
+                Re-run onboarding for space role, AI brain, and browser pairing
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={onReplayOnboarding}
+              className="h-[32px] px-[14px] rounded-full bg-[#0082FB] hover:bg-[#0071DB] text-white text-[12px] font-semibold transition-colors shrink-0 cursor-pointer"
+            >
+              Run setup
+            </button>
+          </div>
+        )}
         {[
           {
             label: "Rico Documentation & Playbooks",

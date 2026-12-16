@@ -458,3 +458,64 @@
 :root:not(.dark) .border-\[\#D6D3D1\] {
   border-color: #c4ccd6;
 }
+
+/* Scoped Dark Mode Surface Overrides strictly for /desktop workspace */
+.rico-desktop-dark {
+  background-color: #191a1d !important;
+  color: #f3f4f6 !important;
+}
+.rico-desktop-dark aside,
+.rico-desktop-dark nav[aria-label="Library navigation"] {
+  background-color: #1f2024 !important;
+  border-color: #2f3237 !important;
+}
+.rico-desktop-dark main {
+  background-color: #191a1d !important;
+}
+.rico-desktop-dark .bg-\[\#FFFFFF\],
+.rico-desktop-dark .bg-white:not([data-keep-white]) {
+  background-color: #232426 !important;
+}
+.rico-desktop-dark .bg-\[\#FAFAFB\],
+.rico-desktop-dark .bg-\[\#F7F8FA\],
+.rico-desktop-dark .bg-\[\#F4F5F7\],
+.rico-desktop-dark .bg-\[\#F3F4F6\],
+.rico-desktop-dark .bg-\[\#F2F3F5\] {
+  background-color: #2a2c30 !important;
+}
+.rico-desktop-dark .bg-\[\#F7FAFF\],
+.rico-desktop-dark .bg-\[\#EFF6FF\],
+.rico-desktop-dark .bg-\[\#F0F7FF\] {
+  background-color: #1e2a3b !important;
+}
+.rico-desktop-dark .bg-\[\#D9EAFF\] {
+  background-color: #1d3a5f !important;
+}
+.rico-desktop-dark .border-\[\#ECEEF2\],
+.rico-desktop-dark .border-\[\#E6E8ED\],
+.rico-desktop-dark .border-\[\#E5E7EB\],
+.rico-desktop-dark .border-\[\#E2E5EC\],
+.rico-desktop-dark .border-\[\#EAECEF\],
+.rico-desktop-dark .border-\[\#D4E4FC\] {
+  border-color: #34373d !important;
+}
+.rico-desktop-dark .text-\[\#111318\],
+.rico-desktop-dark .text-\[\#0F172A\],
+.rico-desktop-dark .text-\[\#2D333D\],
+.rico-desktop-dark .text-\[\#374151\] {
+  color: #f3f4f6 !important;
+}
+.rico-desktop-dark .text-\[\#5F6673\],
+.rico-desktop-dark .text-\[\#6B7280\],
+.rico-desktop-dark .text-\[\#4B5563\] {
+  color: #a1a6af !important;
+}
+.rico-desktop-dark .hover\:bg-\[\#ECEEF2\]:hover,
+.rico-desktop-dark .hover\:bg-\[\#F3F4F6\]:hover,
+.rico-desktop-dark .hover\:bg-\[\#FAFAFB\]:hover,
+.rico-desktop-dark .hover\:bg-\[\#F7F8FA\]:hover {
+  background-color: #32353b !important;
+}
+.rico-desktop-dark [data-keep-white] {
+  background-color: #ffffff !important;
+}
