@@ -21,6 +21,7 @@ import {
 import { DesktopSpacePage } from "./DesktopSpacePage";
 import { DesktopStatusDrawer } from "./DesktopStatusDrawer";
 import { useGeminiLiveVoice } from "./useGeminiLiveVoice";
+import { isTauriDesktopRuntime } from "./vaultClient";
 import { DesktopSettingsModal } from "./settings/DesktopSettingsModal";
 import type {
   DesktopSettingsState,
@@ -923,6 +924,64 @@ export function RicoDesktopApp() {
     disconnectVoice,
     showToast,
   ]);
+
+  // Native Tauri v2 desktop events (system tray menu + global Ctrl+Space summon)
+  useEffect(() => {
+    if (!isTauriDesktopRuntime()) return;
+    let disposed = false;
+    const unlisteners: Array<() => void> = [];
+
+    void (async () => {
+      try {
+        const { listen } = await import("@tauri-apps/api/event");
+        if (disposed) return;
+
+        const unSummon = await listen("rico://summon", () => {
+          window.requestAnimationFrame(() => {
+            const input = document.querySelector<HTMLTextAreaElement | HTMLInputElement>(
+              "textarea:not([disabled]), input[type='text']:not([disabled])"
+            );
+            input?.focus();
+          });
+        });
+        unlisteners.push(unSummon);
+
+        const unLive = await listen("rico://tray-live-mode", () => {
+          setActiveSpaceId(null);
+          setActiveTab("main-chat");
+          setIsLiveControlActive(true);
+        });
+        unlisteners.push(unLive);
+
+        const unStop = await listen("rico://emergency-stop", () => {
+          setIsTakenOver(true);
+          setIsCallActive(false);
+          disconnectVoice();
+          setIsLiveControlActive(false);
+          void fetch("/api/desktop/live", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ action: "stop" }),
+          }).catch(() => {});
+          showToast("Emergency stop — Rico paused all active tasks");
+        });
+        unlisteners.push(unStop);
+      } catch {
+        // Ignore if running outside full Tauri event bridge
+      }
+    })();
+
+    return () => {
+      disposed = true;
+      for (const unlisten of unlisteners) {
+        try {
+          unlisten();
+        } catch {
+          // ignore cleanup errors
+        }
+      }
+    };
+  }, [disconnectVoice, showToast]);
 
   const handleSelectTab = (tab: DesktopTabId) => {
     setActiveTab(tab);
