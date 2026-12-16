@@ -1,8 +1,8 @@
 {
   "name": "rico",
   "version": "0.1.0",
-  "description": "Enterprise autonomous financial operations (FinOps) and agentic commerce platform with multi-model AI reasoning, split-screen workspace, semantic browser automation, dual-rail PayPal execution, and database-enforced financial guardrails.",
-  "homepage": "https://ricoagent.tech",
+  "description": "Open-source AI agent for finance. Helps startups, students, and individuals manage money, spending, and payments with clear limits, and find credits, discounts, and tools to save money.",
+  "homepage": "https://www.ricoagent.tech",
   "private": true,
   "scripts": {
     "dev": "next dev",
