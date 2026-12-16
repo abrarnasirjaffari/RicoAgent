@@ -69,11 +69,25 @@ function buildSemanticSnapshot(tabId: number): SemanticDomSnapshot {
     if (elements.length >= 250) break;
   }
 
+  let hasProminentCanvas = false;
+  const vw = Math.max(1, window.innerWidth);
+  const vh = Math.max(1, window.innerHeight);
+  const canvases = document.querySelectorAll("canvas");
+  for (const c of canvases) {
+    const r = c.getBoundingClientRect();
+    if (r.width >= 300 && r.height >= 200 && (r.width * r.height) / (vw * vh) >= 0.22) {
+      hasProminentCanvas = true;
+      break;
+    }
+  }
+
   return {
     tabId,
     url: window.location.href,
     title: document.title,
     capturedAt: new Date().toISOString(),
+    hasProminentCanvas,
+    viewport: { width: vw, height: vh },
     elements,
   };
 }
@@ -201,7 +215,33 @@ chrome.runtime.onMessage.addListener((message: CoreToExtensionMessage, _sender, 
     const target = message.elementRef ? refMap.get(message.elementRef) : undefined;
     if (message.action === "click" && target) {
       renderHighlight(message.elementRef, "Clicking");
+      target.scrollIntoView({ block: "center", behavior: "instant" });
       target.click();
+      sendResponse({ type: "act_result", requestId: message.requestId, ok: true });
+      return true;
+    }
+
+    if (message.action === "double_click" && target) {
+      renderHighlight(message.elementRef, "Double-clicking");
+      target.scrollIntoView({ block: "center", behavior: "instant" });
+      target.dispatchEvent(new MouseEvent("dblclick", { bubbles: true, cancelable: true }));
+      sendResponse({ type: "act_result", requestId: message.requestId, ok: true });
+      return true;
+    }
+
+    if (message.action === "right_click" && target) {
+      renderHighlight(message.elementRef, "Right-clicking");
+      target.scrollIntoView({ block: "center", behavior: "instant" });
+      target.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, button: 2 }));
+      sendResponse({ type: "act_result", requestId: message.requestId, ok: true });
+      return true;
+    }
+
+    if (message.action === "hover" && target) {
+      renderHighlight(message.elementRef, "Hovering");
+      target.scrollIntoView({ block: "center", behavior: "instant" });
+      target.dispatchEvent(new MouseEvent("mouseover", { bubbles: true }));
+      target.dispatchEvent(new MouseEvent("mouseenter", { bubbles: false }));
       sendResponse({ type: "act_result", requestId: message.requestId, ok: true });
       return true;
     }
@@ -218,9 +258,100 @@ chrome.runtime.onMessage.addListener((message: CoreToExtensionMessage, _sender, 
       }
       renderHighlight(message.elementRef, "Typing");
       target.focus();
-      target.value = message.text ?? "";
+      const proto = target instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+      const nativeSetter = Object.getOwnPropertyDescriptor(proto, "value")?.set;
+      if (nativeSetter) {
+        nativeSetter.call(target, message.text ?? "");
+      } else {
+        target.value = message.text ?? "";
+      }
       target.dispatchEvent(new Event("input", { bubbles: true }));
       target.dispatchEvent(new Event("change", { bubbles: true }));
+      sendResponse({ type: "act_result", requestId: message.requestId, ok: true });
+      return true;
+    }
+
+    if (message.action === "batch_fill" && Array.isArray(message.batchFills)) {
+      let filled = 0;
+      for (const item of message.batchFills) {
+        const el = refMap.get(item.elementRef);
+        if (!el || !(el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement)) continue;
+        if (isSensitiveElement(el)) continue;
+        el.focus();
+        const proto =
+          el instanceof HTMLTextAreaElement
+            ? HTMLTextAreaElement.prototype
+            : HTMLInputElement.prototype;
+        const nativeSetter = Object.getOwnPropertyDescriptor(proto, "value")?.set;
+        if (nativeSetter) {
+          nativeSetter.call(el, item.text);
+        } else {
+          el.value = item.text;
+        }
+        el.dispatchEvent(new Event("input", { bubbles: true }));
+        el.dispatchEvent(new Event("change", { bubbles: true }));
+        filled++;
+      }
+      sendResponse({
+        type: "act_result",
+        requestId: message.requestId,
+        ok: filled > 0,
+        summary: `Batch-filled ${filled} fields in your Chrome`,
+      });
+      return true;
+    }
+
+    if (
+      message.action === "click_coords" &&
+      typeof message.x === "number" &&
+      typeof message.y === "number"
+    ) {
+      const targetAtPt = document.elementFromPoint(message.x, message.y) as HTMLElement | null;
+      if (targetAtPt) {
+        const opts: MouseEventInit = {
+          bubbles: true,
+          cancelable: true,
+          clientX: message.x,
+          clientY: message.y,
+        };
+        targetAtPt.dispatchEvent(new MouseEvent("mousedown", opts));
+        targetAtPt.dispatchEvent(new MouseEvent("mouseup", opts));
+        targetAtPt.dispatchEvent(new MouseEvent("click", opts));
+        sendResponse({
+          type: "act_result",
+          requestId: message.requestId,
+          ok: true,
+          summary: `Clicked (${message.x}, ${message.y}) in your Chrome`,
+        });
+        return true;
+      }
+    }
+
+    if (message.action === "select" && target instanceof HTMLSelectElement) {
+      renderHighlight(message.elementRef, "Selecting");
+      target.value = message.text ?? "";
+      target.dispatchEvent(new Event("change", { bubbles: true }));
+      sendResponse({ type: "act_result", requestId: message.requestId, ok: true });
+      return true;
+    }
+
+    if (message.action === "scroll") {
+      window.scrollBy({ top: message.deltaY ?? 480, behavior: "smooth" });
+      sendResponse({ type: "act_result", requestId: message.requestId, ok: true });
+      return true;
+    }
+
+    if (message.action === "press") {
+      const key = message.key ?? message.text ?? "Enter";
+      const active = (document.activeElement as HTMLElement | null) ?? document.body;
+      active.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true }));
+      active.dispatchEvent(new KeyboardEvent("keyup", { key, bubbles: true, cancelable: true }));
+      sendResponse({ type: "act_result", requestId: message.requestId, ok: true });
+      return true;
+    }
+
+    if (message.action === "navigate" && message.url) {
+      window.location.assign(message.url);
       sendResponse({ type: "act_result", requestId: message.requestId, ok: true });
       return true;
     }

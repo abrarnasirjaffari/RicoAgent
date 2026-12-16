@@ -300,10 +300,14 @@ export function GeneralSettingsPage({
               isDark={isDark}
               options={[
                 {
+                  value: "gemini-decision-2",
+                  label: "gemini-decision-2 (Fastest)",
+                },
+                { value: "gemini-decision-1", label: "gemini-decision-1" },
+                {
                   value: "Local GGUF (1.5B Ollama)",
                   label: "Local GGUF (1.5B)",
                 },
-                { value: "gemini-decision-1", label: "gemini-decision-1" },
                 { value: "jev-1.14", label: "jev-1.14" },
                 {
                   value: "Offline Heuristics (0 ms)",

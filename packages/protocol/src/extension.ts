@@ -35,6 +35,8 @@ export interface SemanticDomSnapshot {
   url: string;
   title: string;
   capturedAt: string;
+  hasProminentCanvas?: boolean;
+  viewport?: { width: number; height: number };
   elements: SemanticElementNode[];
 }
 
@@ -53,15 +55,36 @@ export interface TeachModeRecordedStep {
 export type CoreToExtensionMessage =
   | { type: "auth_ok"; sessionId: string }
   | { type: "ping"; ts: number }
+  | { type: "open_tab"; requestId: string; url: string; newTab?: boolean }
+  | { type: "capture_tab"; requestId: string; tabId?: number }
   | { type: "snapshot_dom"; requestId: string; tabId?: number }
   | {
       type: "act";
       requestId: string;
       tabId?: number;
-      action: "click" | "type" | "scroll" | "press" | "navigate";
+      action:
+        | "click"
+        | "double_click"
+        | "right_click"
+        | "hover"
+        | "type"
+        | "batch_fill"
+        | "select"
+        | "scroll"
+        | "press"
+        | "navigate"
+        | "go_back"
+        | "go_forward"
+        | "reload"
+        | "click_coords";
       elementRef?: string;
       text?: string;
       url?: string;
+      deltaY?: number;
+      key?: string;
+      x?: number;
+      y?: number;
+      batchFills?: Array<{ elementRef: string; text: string }>;
     }
   | { type: "blind_fill"; payload: BlindFillRequest }
   | {
@@ -82,8 +105,26 @@ export type ExtensionToCoreMessage =
       authToken: string;
     }
   | { type: "pong"; ts: number }
+  | {
+      type: "tab_opened";
+      requestId: string;
+      ok: boolean;
+      tabId?: number;
+      url?: string;
+      title?: string;
+      error?: string;
+    }
+  | {
+      type: "tab_screenshot";
+      requestId: string;
+      ok: boolean;
+      base64?: string;
+      url?: string;
+      title?: string;
+      error?: string;
+    }
   | { type: "dom_snapshot"; requestId: string; snapshot: SemanticDomSnapshot }
-  | { type: "act_result"; requestId: string; ok: boolean; error?: string }
+  | { type: "act_result"; requestId: string; ok: boolean; summary?: string; error?: string }
   | { type: "blind_fill_result"; payload: BlindFillResult }
   | {
       type: "user_takeover";

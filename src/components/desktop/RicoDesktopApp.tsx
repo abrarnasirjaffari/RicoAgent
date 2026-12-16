@@ -9,6 +9,7 @@ import { DesktopGoogleSignup } from "./DesktopGoogleSignup";
 import { DesktopIdeasPage } from "./DesktopIdeasPage";
 import { DesktopLeftSidebar } from "./DesktopLeftSidebar";
 import { DesktopLibraryPage } from "./DesktopLibraryPage";
+import { DesktopLiveControlView } from "./DesktopLiveControlView";
 import {
   DesktopMainChat,
   type ComposerAttachment,
@@ -19,6 +20,7 @@ import {
 } from "./DesktopOnboardingFlow";
 import { DesktopSpacePage } from "./DesktopSpacePage";
 import { DesktopStatusDrawer } from "./DesktopStatusDrawer";
+import { useGeminiLiveVoice } from "./useGeminiLiveVoice";
 import { DesktopSettingsModal } from "./settings/DesktopSettingsModal";
 import type {
   DesktopSettingsState,
@@ -42,6 +44,11 @@ import type {
   DrawerSegmentId,
   SpaceTemplateId,
 } from "./types";
+
+// Feature flag: Google Auth gate is disabled for now during local development.
+// Set NEXT_PUBLIC_DESKTOP_REQUIRE_GOOGLE_AUTH="true" (or visit /desktop?signup=1) to re-enable.
+const REQUIRE_GOOGLE_AUTH =
+  process.env.NEXT_PUBLIC_DESKTOP_REQUIRE_GOOGLE_AUTH === "true";
 
 // Neutral clean default: start with Personal Finance only so Company/Student never get mixed.
 // Onboarding replaces this strictly with the Space template(s) the user selects.
@@ -243,7 +250,7 @@ const INITIAL_SETTINGS: DesktopSettingsState = {
   activeSpaceRole: "Company CFO",
   cfoEmail: "rico@yourcompany.com",
   mainModel: "Gemini 2.5 (Free Tier)",
-  decisionModel: "Local GGUF (1.5B Ollama)",
+  decisionModel: "gemini-decision-2",
 
   browserSpeed: "turbo",
   extensionPaired: true,
@@ -528,6 +535,10 @@ export function RicoDesktopApp() {
   // System theme detection for "system" mode + calm toast feedback
   const [systemPrefersDark, setSystemPrefersDark] = useState(false);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
+  const [liveEyesFrame, setLiveEyesFrame] = useState<{
+    base64: string | null;
+    updatedAt: number | null;
+  }>({ base64: null, updatedAt: null });
   const toastTimerRef = useRef<number | null>(null);
   const hasHydratedDiskRef = useRef(false);
 
@@ -540,6 +551,37 @@ export function RicoDesktopApp() {
       setToastMessage(null);
     }, 3200);
   }, []);
+
+  const handleLiveFrameUpdated = useCallback(
+    (base64: string | null, updatedAt: number | null) => {
+      setLiveEyesFrame((prev) =>
+        prev.updatedAt === updatedAt ? prev : { base64, updatedAt }
+      );
+    },
+    []
+  );
+
+  // Real-time Gemini 4 Live (`gemini-4-live`) Voice + Change-Gated Tab Vision
+  const liveVoice = useGeminiLiveVoice({
+    memoryMd: settings.memoryMd,
+    soulMd: settings.soulMd,
+    liveFrameBase64: liveEyesFrame.base64,
+    liveFrameUpdatedAt: liveEyesFrame.updatedAt,
+    onToolExecuted: (summary) => {
+      setActivities((cur) => [
+        {
+          id: `act-voice-tool-${Date.now()}`,
+          title: "Voice → Fast Hands",
+          description: summary,
+          time: nowTimeLabel(),
+          kind: "control",
+        },
+        ...cur,
+      ]);
+    },
+    onNotify: showToast,
+  });
+  const disconnectVoice = liveVoice.disconnect;
 
   useEffect(() => {
     if (typeof window === "undefined" || !window.matchMedia) return;
@@ -567,22 +609,24 @@ export function RicoDesktopApp() {
         if (errParam) setAuthError(errParam);
         if (forceSignup) setForceSignupView(true);
 
-        // Fetch Google / Supabase auth session
-        try {
-          const sessionRes = await fetch("/api/auth/session", {
-            cache: "no-store",
-          });
-          if (sessionRes.ok) {
-            const sessionData = (await sessionRes.json()) as {
-              authenticated?: boolean;
-              user?: AuthUser | null;
-            };
-            if (!cancelled && sessionData.authenticated && sessionData.user) {
-              setAuthUser(sessionData.user);
+        // Fetch Google / Supabase auth session only when Google Auth is enabled or explicitly forced
+        if (REQUIRE_GOOGLE_AUTH || forceSignup) {
+          try {
+            const sessionRes = await fetch("/api/auth/session", {
+              cache: "no-store",
+            });
+            if (sessionRes.ok) {
+              const sessionData = (await sessionRes.json()) as {
+                authenticated?: boolean;
+                user?: AuthUser | null;
+              };
+              if (!cancelled && sessionData.authenticated && sessionData.user) {
+                setAuthUser(sessionData.user);
+              }
             }
+          } catch {
+            // ignore network hiccup
           }
-        } catch {
-          // ignore network hiccup
         }
 
         // Load persisted local desktop state from disk (.rico-desktop/)
@@ -701,7 +745,9 @@ export function RicoDesktopApp() {
     }
     setIsSettingsOpen(false);
     setAuthUser(null);
-    setForceSignupView(true);
+    if (REQUIRE_GOOGLE_AUTH) {
+      setForceSignupView(true);
+    }
     showToast("Signed out of Google account");
   };
 
@@ -825,7 +871,8 @@ export function RicoDesktopApp() {
   };
 
   // Cmd/Ctrl + K quick search modal + Esc Esc emergency stop
-  const isSignupGateOpen = authChecked && (!authUser || forceSignupView);
+  const isSignupGateOpen =
+    authChecked && ((REQUIRE_GOOGLE_AUTH && !authUser) || forceSignupView);
 
   useEffect(() => {
     if (isOnboardingOpen || isSignupGateOpen) return;
@@ -853,7 +900,13 @@ export function RicoDesktopApp() {
         if (now - lastEsc < 450) {
           setIsTakenOver(true);
           setIsCallActive(false);
+          disconnectVoice();
           setIsLiveControlActive(false);
+          void fetch("/api/desktop/live", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ action: "stop" }),
+          }).catch(() => {});
           showToast("Emergency stop (Esc Esc) — Rico paused all active tasks");
         }
         lastEsc = now;
@@ -867,12 +920,16 @@ export function RicoDesktopApp() {
     isCallModalOpen,
     isOnboardingOpen,
     isSignupGateOpen,
+    disconnectVoice,
     showToast,
   ]);
 
   const handleSelectTab = (tab: DesktopTabId) => {
     setActiveTab(tab);
     setActiveSpaceId(null);
+    if (tab === "main-chat" && isLiveControlActive) {
+      setIsLiveControlActive(false);
+    }
   };
 
   const handleSelectSpace = (spaceId: string) => {
@@ -1193,12 +1250,13 @@ export function RicoDesktopApp() {
 
   const handleCallButtonClick = () => {
     if (isCallActive) {
+      liveVoice.disconnect();
       setIsCallActive(false);
       setActivities((cur) => [
         {
           id: `act-${Date.now()}`,
           title: "Ended voice session",
-          description: "Microphone muted and Live Voice closed",
+          description: "Microphone muted and Gemini 4 Live closed",
           time: nowTimeLabel(),
           kind: "check",
         },
@@ -1212,11 +1270,12 @@ export function RicoDesktopApp() {
   const handleConfirmStartCall = () => {
     setIsCallModalOpen(false);
     setIsCallActive(true);
+    void liveVoice.connect();
     setActivities((cur) => [
       {
         id: `act-${Date.now()}`,
-        title: "Started Live Voice call",
-        description: "Rico is listening · Mute or end anytime",
+        title: "Started Gemini 4 Live call",
+        description: "Streaming mic + change-gated tab vision to gemini-4-live",
         time: nowTimeLabel(),
         kind: "control",
       },
@@ -1228,18 +1287,25 @@ export function RicoDesktopApp() {
     const next = !isLiveControlActive;
     setIsLiveControlActive(next);
     if (next) {
+      setActiveTab("main-chat");
+      setActiveSpaceId(null);
       setIsTakenOver(false);
       setActivities((cur) => [
         {
           id: `act-${Date.now()}`,
           title: "Started Live Control",
-          description: "Connected to your Chrome browser in real-time mode",
+          description: "Fast Hands + Eyes active in real-time browser mode",
           time: nowTimeLabel(),
           kind: "control",
         },
         ...cur,
       ]);
     } else {
+      void fetch("/api/desktop/live", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "stop" }),
+      }).catch(() => {});
       setActivities((cur) => [
         {
           id: `act-${Date.now()}`,
@@ -1486,6 +1552,42 @@ export function RicoDesktopApp() {
               onOpenSidebar={() => setIsSidebarOpen(true)}
               isDrawerOpen={isDrawerOpen}
               onOpenDrawer={() => setIsDrawerOpen(true)}
+            />
+          );
+        }
+
+        if (isLiveControlActive) {
+          return (
+            <DesktopLiveControlView
+              memoryMd={settings.memoryMd}
+              isSidebarOpen={isSidebarOpen}
+              onOpenSidebar={() => setIsSidebarOpen(true)}
+              isDrawerOpen={isDrawerOpen}
+              onOpenDrawer={() => setIsDrawerOpen(true)}
+              isCallActive={isCallActive}
+              voiceStatus={liveVoice.status}
+              voiceMuted={liveVoice.isMuted}
+              voiceSpeakReplies={liveVoice.speakReplies}
+              voiceMicLevel={liveVoice.micLevel}
+              voiceTranscripts={liveVoice.transcripts}
+              onToggleCall={handleCallButtonClick}
+              onToggleVoiceMute={liveVoice.toggleMute}
+              onToggleVoiceSpeak={liveVoice.toggleSpeakReplies}
+              onFrameUpdated={handleLiveFrameUpdated}
+              onExitLiveControl={handleToggleLiveControl}
+              onActivityLogged={(title, description, isSafety) => {
+                setActivities((cur) => [
+                  {
+                    id: `act-live-${Date.now()}`,
+                    title,
+                    description,
+                    time: nowTimeLabel(),
+                    kind: isSafety ? "shield" : "control",
+                  },
+                  ...cur,
+                ]);
+              }}
+              onNotify={showToast}
             />
           );
         }
