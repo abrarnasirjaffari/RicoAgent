@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
+import { getRelevantAppNotesForContext } from "@/lib/live/app-notes";
 
 export const dynamic = "force-dynamic";
 
@@ -303,12 +304,24 @@ export async function POST(req: NextRequest) {
       singleTxnLimit
     );
 
+    const matchedAppNotes = await getRelevantAppNotesForContext(
+      payload.message,
+      payload.spaceName
+    );
+    const appNotesPrompt =
+      matchedAppNotes.length > 0
+        ? `\nPer-App Custom Instructions (app-notes.json):\n${matchedAppNotes
+            .map((n) => `- ${n.app}: ${n.instructions}`)
+            .join("\n")}`
+        : "";
+
     const systemPrompt = [
       "You are Rico, a calm, concise, local-first AI CFO and browser co-pilot.",
       "Reply in 2–4 short plain-English sentences. Never invent completed payments; always pause for 1-tap user approval before spending or sending.",
       payload.spaceName ? `Active Space: ${payload.spaceName}` : "",
       payload.settings?.soulMd ? `\n${payload.settings.soulMd}` : "",
       payload.settings?.memoryMd ? `\n${payload.settings.memoryMd}` : "",
+      appNotesPrompt,
       payload.attachment
         ? `\nAttached file: ${payload.attachment.name} (${payload.attachment.sizeLabel})${
             payload.attachment.snippet

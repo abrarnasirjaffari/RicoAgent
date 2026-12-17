@@ -8,3 +8,5 @@ export * from "./extension-bridge";
 export * from "./fast-hands-driver";
 export * from "./live-session-manager";
 export * from "./os-bridge-client";
+export * from "./app-notes";
+export * from "./streaming-planner";

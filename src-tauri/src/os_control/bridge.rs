@@ -121,6 +121,12 @@ fn handle_client<R: Runtime>(app: &AppHandle<R>, mut stream: TcpStream) {
             let res = launcher::launch_app(app_name, arg);
             ("200 OK", json!(res))
         }
+        ("POST", "/launch-chrome") => {
+            let ext_dir = body.get("extensionDir").and_then(|v| v.as_str());
+            let url = body.get("url").and_then(|v| v.as_str());
+            let res = launcher::launch_chrome_with_extension(ext_dir, url);
+            ("200 OK", json!(res))
+        }
         ("POST", "/focus") => {
             let hwnd = body.get("hwnd").and_then(|v| v.as_i64()).map(|n| n as isize);
             let title = body.get("title").and_then(|v| v.as_str());

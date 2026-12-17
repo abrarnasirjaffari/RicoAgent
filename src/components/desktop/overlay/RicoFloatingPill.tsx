@@ -88,6 +88,16 @@ function looksLikeBrowserOrActionGoal(text: string): boolean {
   );
 }
 
+function looksLikeMultiStepPlanGoal(text: string): boolean {
+  const clean = text.trim();
+  if (/\bwhats\s?app\b/i.test(clean) && /\b(message|write|send|text|say)\b/i.test(clean)) {
+    return true;
+  }
+  if (/\bcanva\b/i.test(clean)) return true;
+  if (/\b(open|launch|go to)\b.+\b(and|then|,)\b/i.test(clean)) return true;
+  return false;
+}
+
 export function RicoFloatingPill() {
   const [input, setInput] = useState("");
   const [mode, setMode] = useState<OverlayMode>("act");
@@ -101,12 +111,19 @@ export function RicoFloatingPill() {
   const [dock, setDock] = useState<OverlayDockPosition>("top-center");
   const [cursorSpeed, setCursorSpeed] = useState<OsCursorSpeed>("fast");
   const [showDockMenu, setShowDockMenu] = useState(false);
+  const [showAppNotes, setShowAppNotes] = useState(false);
+  const [appNotesMap, setAppNotesMap] = useState<
+    Record<string, { app: string; instructions: string }>
+  >({});
+  const [selectedNoteApp, setSelectedNoteApp] = useState("WhatsApp");
+  const [noteDraft, setNoteDraft] = useState("");
   const [inkActive, setInkActive] = useState(false);
   const [pendingApproval, setPendingApproval] =
     useState<OverlayPendingApproval | null>(null);
   const [pendingMessage, setPendingMessage] =
     useState<OverlayPendingMessage | null>(null);
   const [msgCountdown, setMsgCountdown] = useState<number>(0);
+  const [planRunning, setPlanRunning] = useState(false);
 
   const inputRef = useRef<HTMLInputElement | null>(null);
   const lastEscRef = useRef<number>(0);
@@ -190,14 +207,100 @@ export function RicoFloatingPill() {
     });
   }, []);
 
+  // Poll active Continuous 20–50 Step Streaming Planner while running
+  useEffect(() => {
+    if (!planRunning) return;
+    let cancelled = false;
+    const poll = async () => {
+      try {
+        const res = await fetch("/api/desktop/live/plan", { cache: "no-store" });
+        if (!res.ok || cancelled) return;
+        const data = (await res.json()) as {
+          ok?: boolean;
+          plan?: {
+            status: string;
+            currentStep: number;
+            maxSteps: number;
+            lastMessage: string;
+            totalCostUsd: number;
+            extensionConnected: boolean;
+            pendingMessage: OverlayPendingMessage | null;
+            pendingApproval: {
+              id: string;
+              title: string;
+              reason: string;
+              category: string;
+            } | null;
+          };
+        };
+        const p = data.plan;
+        if (!p || cancelled) return;
+
+        setExtensionConnected(p.extensionConnected);
+        if (p.totalCostUsd > 0) {
+          setCostLabel(`$${p.totalCostUsd.toFixed(4)} est.`);
+        }
+
+        if (p.status === "running") {
+          setStatus("acting");
+          setStepSummary(
+            `Step ${p.currentStep}/${p.maxSteps} · ${p.lastMessage} (type here to steer live)`
+          );
+        } else if (p.status === "paused_message" && p.pendingMessage) {
+          setPlanRunning(false);
+          setPendingMessage(p.pendingMessage);
+          setMsgCountdown(p.pendingMessage.totalSeconds || 3);
+          setStatus("idle");
+          setStepSummary(null);
+          void emitOverlayDraw({ type: "drive_status", active: false });
+        } else if (p.status === "paused_safety" && p.pendingApproval) {
+          setPlanRunning(false);
+          setPendingApproval({
+            id: p.pendingApproval.id,
+            title: p.pendingApproval.title,
+            detail: p.pendingApproval.reason,
+            riskLevel:
+              p.pendingApproval.category === "sensitive_credential"
+                ? "credential"
+                : p.pendingApproval.category === "destructive_action"
+                  ? "destructive"
+                  : "financial",
+          });
+          setStatus("approval");
+          setStepSummary(null);
+        } else {
+          setPlanRunning(false);
+          setStatus(p.status === "error" ? "error" : "idle");
+          setStepSummary(null);
+          setAnswerText(p.lastMessage);
+          void emitOverlayDraw({ type: "drive_status", active: false });
+        }
+      } catch {
+        // ignore poll blip
+      }
+    };
+    const timer = window.setInterval(() => void poll(), 350);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [planRunning]);
+
   // 3-second reversible message countdown tick
   useEffect(() => {
     if (!pendingMessage) return;
     if (msgCountdown <= 0) {
       const doneId = pendingMessage.id;
+      const recipient = pendingMessage.recipient;
+      const app = pendingMessage.app;
       setPendingMessage(null);
       void emitOverlayCommand({ action: "send_message_now", id: doneId });
-      setAnswerText(`Sent to ${pendingMessage.recipient} on ${pendingMessage.app}.`);
+      void fetch("/api/desktop/live/plan", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "confirm_message", id: doneId }),
+      }).catch(() => {});
+      setAnswerText(`Sent to ${recipient} on ${app}.`);
       setStatus("idle");
       return;
     }
@@ -207,6 +310,24 @@ export function RicoFloatingPill() {
     return () => window.clearTimeout(timer);
   }, [pendingMessage, msgCountdown]);
 
+  // Load per-app custom instructions (app-notes.json) when panel opens
+  useEffect(() => {
+    if (!showAppNotes) return;
+    let cancelled = false;
+    void fetch("/api/desktop/app-notes", { cache: "no-store" })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data: { notes?: Record<string, { app: string; instructions: string }> } | null) => {
+        if (cancelled || !data?.notes) return;
+        setAppNotesMap(data.notes);
+        const key = selectedNoteApp.toLowerCase().replace(/[^a-z0-9]+/g, "");
+        setNoteDraft(data.notes[key]?.instructions ?? "");
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [showAppNotes, selectedNoteApp]);
+
   // Dynamically resize the native Tauri pill window so transparent areas never block apps below
   useEffect(() => {
     let targetHeight = PILL_COMPACT_HEIGHT;
@@ -214,6 +335,8 @@ export function RicoFloatingPill() {
       targetHeight = 228;
     } else if (pendingMessage) {
       targetHeight = 204;
+    } else if (showAppNotes) {
+      targetHeight = 250;
     } else if (answerText) {
       const lines = Math.min(5, Math.ceil(answerText.length / 72));
       targetHeight = 148 + lines * 18;
@@ -227,12 +350,14 @@ export function RicoFloatingPill() {
     answerText,
     pendingApproval,
     pendingMessage,
+    showAppNotes,
     showDockMenu,
     stepSummary,
     status,
   ]);
 
   const handleEmergencyStop = useCallback(() => {
+    setPlanRunning(false);
     setStatus("idle");
     setStepSummary(null);
     setPendingApproval(null);
@@ -242,6 +367,11 @@ export function RicoFloatingPill() {
     void osTriggerEmergencyStop("Pill Stop");
     void emitOverlayDraw({ type: "clear_all" });
     void emitOverlayCommand({ action: "emergency_stop" });
+    void fetch("/api/desktop/live/plan", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ action: "stop" }),
+    }).catch(() => {});
     void fetch("/api/desktop/live", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -441,6 +571,68 @@ export function RicoFloatingPill() {
         setStepSummary(null);
         return;
       }
+    }
+
+    // Live Mid-Task Steering ("Keep Focus in Rico"): redirect an active plan without restarting!
+    if (planRunning || pendingMessage) {
+      setStepSummary(`Steering live: "${text}"…`);
+      try {
+        const res = await fetch("/api/desktop/live/plan", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ action: "steer", instruction: text }),
+        });
+        const data = (await res.json()) as {
+          plan?: {
+            lastMessage?: string;
+            pendingMessage?: OverlayPendingMessage | null;
+          };
+        };
+        if (data.plan?.pendingMessage) {
+          setPendingMessage(data.plan.pendingMessage);
+          setMsgCountdown(data.plan.pendingMessage.totalSeconds || 3);
+        }
+        if (data.plan?.lastMessage) {
+          setStepSummary(data.plan.lastMessage);
+        }
+      } catch {
+        // ignore steer error
+      }
+      return;
+    }
+
+    // Multi-step Whole-PC + Real Chrome Streaming Planner (WhatsApp, Canva, compound tasks)
+    if (looksLikeMultiStepPlanGoal(text)) {
+      setStatus("acting");
+      setAnswerText(null);
+      setStepSummary(`Starting continuous plan: "${text}"…`);
+      void emitOverlayDraw({
+        type: "drive_status",
+        active: true,
+        mode: extensionConnected ? "background" : "drive",
+        label: "Rico Multi-Step Planner · Type in pill to steer live · Esc Esc to stop",
+      });
+      try {
+        const res = await fetch("/api/desktop/live/plan", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            action: "start",
+            goal: text,
+            maxSteps: 25,
+          }),
+        });
+        if (res.ok) {
+          setPlanRunning(true);
+        } else {
+          setStatus("error");
+          setAnswerText("Could not start multi-step plan.");
+        }
+      } catch {
+        setStatus("error");
+        setAnswerText("Could not connect to local streaming planner.");
+      }
+      return;
     }
 
     // Route browser/action instructions straight to Live Control Fast Hands,
@@ -898,6 +1090,93 @@ export function RicoFloatingPill() {
               {sp.label}
             </button>
           ))}
+          <span className="w-[1px] h-[14px] bg-white/15 mx-[2px]" />
+          <button
+            type="button"
+            onClick={() => {
+              setShowAppNotes((v) => !v);
+              setShowDockMenu(false);
+            }}
+            className="h-[24px] px-[9px] rounded-full text-[11px] font-medium bg-white/10 text-white hover:bg-white/20 transition-colors cursor-pointer"
+          >
+            App Notes
+          </button>
+        </div>
+      )}
+
+      {/* Per-App Custom Instructions Quick Editor (app-notes.json) */}
+      {showAppNotes && (
+        <div className="mt-[8px] w-full max-w-[656px] rounded-[18px] bg-[#111318]/96 backdrop-blur-2xl border border-white/14 px-[14px] py-[11px] text-white shadow-[0_16px_38px_rgba(0,0,0,0.44)]">
+          <div className="flex items-center justify-between gap-[8px] mb-[8px]">
+            <div className="flex items-center gap-[5px] flex-wrap">
+              <span className="text-[11px] font-semibold text-white/60 mr-[3px]">
+                Per-App Rules:
+              </span>
+              {["WhatsApp", "Canva", "Gmail", "Chrome", "OpenCode"].map((appLabel) => {
+                const active = selectedNoteApp === appLabel;
+                return (
+                  <button
+                    key={appLabel}
+                    type="button"
+                    onClick={() => {
+                      setSelectedNoteApp(appLabel);
+                      const key = appLabel.toLowerCase().replace(/[^a-z0-9]+/g, "");
+                      setNoteDraft(appNotesMap[key]?.instructions ?? "");
+                    }}
+                    className={`h-[22px] px-[8px] rounded-full text-[11px] font-medium cursor-pointer transition-colors ${
+                      active
+                        ? "bg-[#38BDF8] text-[#09121F] font-semibold"
+                        : "bg-white/10 text-white/75 hover:bg-white/18"
+                    }`}
+                  >
+                    {appLabel}
+                  </button>
+                );
+              })}
+            </div>
+            <button
+              type="button"
+              onClick={() => setShowAppNotes(false)}
+              className="text-white/60 hover:text-white p-[2px] cursor-pointer"
+              aria-label="Close app notes"
+            >
+              <X className="w-[13.5px] h-[13.5px]" />
+            </button>
+          </div>
+          <div className="flex items-center gap-[8px]">
+            <input
+              type="text"
+              value={noteDraft}
+              onChange={(e) => setNoteDraft(e.target.value)}
+              placeholder={`Custom instruction loaded only when ${selectedNoteApp} is active…`}
+              className="flex-1 h-[34px] rounded-[10px] bg-white/[0.07] border border-white/12 px-[10px] text-[12.5px] text-white placeholder:text-white/40 focus:outline-none focus:border-[#38BDF8]"
+            />
+            <button
+              type="button"
+              onClick={() => {
+                void fetch("/api/desktop/app-notes", {
+                  method: "PUT",
+                  headers: { "Content-Type": "application/json" },
+                  body: JSON.stringify({
+                    app: selectedNoteApp,
+                    instructions: noteDraft,
+                  }),
+                })
+                  .then((r) => (r.ok ? r.json() : null))
+                  .then(
+                    (data: { notes?: Record<string, { app: string; instructions: string }> } | null) => {
+                      if (data?.notes) setAppNotesMap(data.notes);
+                      setShowAppNotes(false);
+                      setAnswerText(`Saved custom rule for ${selectedNoteApp} (app-notes.json).`);
+                    }
+                  )
+                  .catch(() => {});
+              }}
+              className="h-[34px] px-[12px] rounded-[10px] bg-[#38BDF8] hover:bg-[#0EA5E9] text-[#09121F] text-[12px] font-semibold cursor-pointer shrink-0"
+            >
+              Save
+            </button>
+          </div>
         </div>
       )}
 
@@ -977,7 +1256,12 @@ export function RicoFloatingPill() {
                   const cancelId = pendingMessage.id;
                   setPendingMessage(null);
                   void emitOverlayCommand({ action: "cancel_message", id: cancelId });
-                  setAnswerText("Message cancelled.");
+                  void fetch("/api/desktop/live/plan", {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({ action: "cancel_message", id: cancelId }),
+                  }).catch(() => {});
+                  setAnswerText("Message cancelled (draft left unsent).");
                 }}
                 className="h-[28px] px-[11px] rounded-full bg-white/10 hover:bg-white/18 text-white text-[11.5px] font-medium cursor-pointer"
               >
@@ -991,6 +1275,11 @@ export function RicoFloatingPill() {
                   const app = pendingMessage.app;
                   setPendingMessage(null);
                   void emitOverlayCommand({ action: "send_message_now", id: sendId });
+                  void fetch("/api/desktop/live/plan", {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({ action: "confirm_message", id: sendId }),
+                  }).catch(() => {});
                   setAnswerText(`Sent to ${recipient} on ${app}.`);
                 }}
                 className="h-[28px] px-[12px] rounded-full bg-[#38BDF8] hover:bg-[#0EA5E9] text-[#09121F] text-[11.5px] font-semibold cursor-pointer"

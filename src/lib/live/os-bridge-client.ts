@@ -130,6 +130,16 @@ export async function launchOsAppViaBridge(
   return requestOsBridge<OsBridgeLaunchResult>("/launch", "POST", { app, arg });
 }
 
+export async function launchChromeWithExtensionViaBridge(opts?: {
+  extensionDir?: string;
+  url?: string;
+}): Promise<OsBridgeLaunchResult | null> {
+  return requestOsBridge<OsBridgeLaunchResult>("/launch-chrome", "POST", {
+    extensionDir: opts?.extensionDir,
+    url: opts?.url,
+  });
+}
+
 export async function listOsWindowsViaBridge(): Promise<OsBridgeWindowInfo[]> {
   const data = await requestOsBridge<{ windows?: OsBridgeWindowInfo[] }>(
     "/windows",

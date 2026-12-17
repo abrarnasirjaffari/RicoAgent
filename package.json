@@ -34,6 +34,7 @@
     "test:browser-v2": "tsx src/lib/browser/semantic-v2.test.ts",
     "test:live": "tsx src/lib/live/test.ts",
     "test:live-extension": "tsx src/lib/live/test-extension-bridge.ts",
+    "test:planner": "tsx --env-file=.env.local src/lib/live/test-planner.ts",
     "test:gemini4-live": "tsx --env-file=.env.local src/lib/live/test-gemini4-live.ts",
     "bench:live": "tsx --env-file=.env.local src/lib/live/benchmark-real-world.ts",
     "test:safety": "tsx src/lib/safety/test.ts",

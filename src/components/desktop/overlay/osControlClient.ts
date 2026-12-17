@@ -313,21 +313,54 @@ export async function osTriggerEmergencyStop(reason = "User Stop"): Promise<void
   await postBridge("/stop", { reason });
 }
 
+const WEB_DESTINATIONS = new Set([
+  "canva",
+  "gmail",
+  "youtube",
+  "github",
+  "stripe",
+  "aws",
+  "vercel",
+  "google",
+  "twitter",
+  "x",
+  "linkedin",
+  "reddit",
+  "chatgpt",
+  "claude",
+  "linear",
+  "jira",
+  "salesforce",
+  "quickbooks",
+  "hackernews",
+  "hn",
+]);
+
 /**
- * Parses a quick 0 ms native app launch command like:
- * - "open chrome"
- * - "open whatsapp"
- * - "open excel"
- * - "open downloads"
- * - "launch vscode"
+ * Parses a quick 0 ms native app launch command for ANY desktop app on your PC:
+ * - "open whatsapp", "open chrome", "open opencode", "open figma", "open cursor", "open downloads"
+ * Leaves web destinations ("open canva", "open github.com") and compound multi-step
+ * instructions ("open whatsapp, write message...") for Chrome Fast Lane / Streaming Planner.
  */
 export function parseDirectOsAppCommand(
   input: string
 ): { app: string; arg?: string } | null {
   const clean = input.trim();
+  // Compound multi-step commands belong to the Streaming Planner
+  if (/[,;]|(?:\s+(?:and|then|to|with|saying)\s+)/i.test(clean)) {
+    return null;
+  }
+
   const match = clean.match(
-    /^(?:open|launch|start|focus|switch to)\s+(google chrome|chrome|whatsapp(?:\s+desktop)?|microsoft excel|excel|microsoft word|word|powerpoint|ppt|vs\s?code|visual studio code|downloads(?:\s+folder)?|documents|desktop(?:\s+folder)?|file explorer|explorer|files|notepad|calculator|calc|slack|discord|notion|spotify|windows terminal|terminal|powershell|edge|brave|firefox|settings)$/i
+    /^(?:open|launch|start|focus|switch to)\s+([A-Za-z0-9 ._+-]{2,40})$/i
   );
   if (!match) return null;
-  return { app: match[1].trim() };
+
+  const target = match[1].trim();
+  const lower = target.toLowerCase();
+  // Websites / domains stay in Chrome Fast Lane
+  if (lower.includes(".") || WEB_DESTINATIONS.has(lower)) {
+    return null;
+  }
+  return { app: target };
 }

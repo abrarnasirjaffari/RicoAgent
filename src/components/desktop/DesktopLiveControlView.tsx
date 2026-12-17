@@ -517,13 +517,28 @@ export function DesktopLiveControlView({
               <code>{session?.extensionWsUrl || "ws://127.0.0.1:3010/ws/extension"}</code>.
             </span>
           </div>
-          <button
-            type="button"
-            onClick={() => setShowChromeSetup(false)}
-            className="h-[28px] px-[10px] rounded-full bg-white border border-[#CBD5E1] text-[11.5px] font-medium text-[#334155] cursor-pointer"
-          >
-            Got it
-          </button>
+          <div className="flex items-center gap-[6px] shrink-0">
+            <button
+              type="button"
+              onClick={() => {
+                void fetch("/api/desktop/live/plan", {
+                  method: "POST",
+                  headers: { "Content-Type": "application/json" },
+                  body: JSON.stringify({ action: "pair_chrome" }),
+                }).catch(() => {});
+              }}
+              className="h-[28px] px-[11px] rounded-full bg-[#0082FB] hover:bg-[#0071DB] text-white text-[11.5px] font-semibold cursor-pointer transition-colors"
+            >
+              Auto-Pair Chrome
+            </button>
+            <button
+              type="button"
+              onClick={() => setShowChromeSetup(false)}
+              className="h-[28px] px-[10px] rounded-full bg-white border border-[#CBD5E1] text-[11.5px] font-medium text-[#334155] cursor-pointer"
+            >
+              Got it
+            </button>
+          </div>
         </div>
       )}
 

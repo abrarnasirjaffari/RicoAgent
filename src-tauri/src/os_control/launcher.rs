@@ -67,6 +67,96 @@ fn user_folder(subfolder: &str) -> Option<String> {
         .map(|home| PathBuf::from(home).join(subfolder).to_string_lossy().to_string())
 }
 
+#[cfg(target_os = "windows")]
+fn walk_for_app_match(
+    dir: &std::path::Path,
+    query_norm: &str,
+    depth: u8,
+    best: &mut Option<(u8, PathBuf)>,
+) {
+    if depth == 0 {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            walk_for_app_match(&path, query_norm, depth - 1, best);
+            continue;
+        }
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+            .unwrap_or_default();
+        if ext != "lnk" && ext != "exe" && ext != "appref-ms" {
+            continue;
+        }
+        let stem = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let compact_stem: String = stem.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+        if stem.contains("uninstall") || stem.contains("updater") || stem.contains("setup") {
+            continue;
+        }
+        let score = if stem == query_norm || compact_stem == query_norm {
+            3
+        } else if stem.starts_with(query_norm) || compact_stem.starts_with(query_norm) {
+            2
+        } else if stem.contains(query_norm) || compact_stem.contains(query_norm) {
+            1
+        } else {
+            0
+        };
+        if score > 0 {
+            let bonus = if ext == "lnk" { 1 } else { 0 };
+            let total = score * 2 + bonus;
+            if best.as_ref().map(|(s, _)| total > *s).unwrap_or(true) {
+                *best = Some((total, path));
+            }
+        }
+    }
+}
+
+/// Scans Windows Start Menu shortcuts (.lnk) and LocalAppData\Programs so ANY installed
+/// desktop app ("opencode", "figma", "cursor", "postman", "obsidian", "telegram", etc.)
+/// launches automatically in <15 ms without needing hardcoded skills.
+#[cfg(target_os = "windows")]
+fn find_installed_windows_app(query: &str) -> Option<PathBuf> {
+    let query_norm: String = query
+        .trim()
+        .to_ascii_lowercase()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect();
+    if query_norm.len() < 2 {
+        return None;
+    }
+
+    let mut roots = Vec::new();
+    if let Ok(appdata) = std::env::var("APPDATA") {
+        roots.push(PathBuf::from(appdata).join("Microsoft\\Windows\\Start Menu\\Programs"));
+    }
+    if let Ok(progdata) = std::env::var("PROGRAMDATA") {
+        roots.push(PathBuf::from(progdata).join("Microsoft\\Windows\\Start Menu\\Programs"));
+    }
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        roots.push(PathBuf::from(&local).join("Programs"));
+    }
+
+    let mut best: Option<(u8, PathBuf)> = None;
+    for root in roots {
+        if root.exists() {
+            walk_for_app_match(&root, &query_norm, 3, &mut best);
+        }
+    }
+    best.map(|(_, path)| path)
+}
+
 /// Launches or focuses a native app, folder, or URL cleanly on Windows (or Linux).
 /// Supports everyday commands like `chrome`, `whatsapp`, `excel`, `vscode`, `downloads`,
 /// `notepad`, `explorer`, `slack`, `discord`, `notion`, `edge`, `settings`, etc.
@@ -299,7 +389,7 @@ pub fn launch_app(app_query: &str, arg: Option<&str>) -> AppLaunchResult {
             }
         }
 
-        // 6. Generic: try focusing any open window matching query first, then ShellExecuteW
+        // 6. Universal installed-app discovery: focus open window -> Start Menu .lnk / Programs -> ShellExecuteW
         if !raw.is_empty() && uia::focus_window_by_title(raw).is_ok() {
             return AppLaunchResult {
                 ok: true,
@@ -309,6 +399,20 @@ pub fn launch_app(app_query: &str, arg: Option<&str>) -> AppLaunchResult {
                 already_open: true,
                 message: format!("Focused open window matching '{raw}'."),
             };
+        }
+
+        if let Some(found_shortcut) = find_installed_windows_app(raw) {
+            let target_str = found_shortcut.to_string_lossy().to_string();
+            if shell_open_target(&target_str).is_ok() {
+                return AppLaunchResult {
+                    ok: true,
+                    app: raw.to_string(),
+                    resolved_target: target_str,
+                    method: "start_menu_discovery".into(),
+                    already_open: false,
+                    message: format!("Opened {raw}."),
+                };
+            }
         }
 
         match shell_open_target(raw) {
@@ -422,5 +526,77 @@ pub fn launch_url(url: &str) -> AppLaunchResult {
                 message: err.to_string(),
             },
         }
+    }
+}
+
+/// Launches the user's real Google Chrome (optionally loading Rico's unpacked extension/dist
+/// for zero-friction pairing and opening a target URL right away).
+pub fn launch_chrome_with_extension(
+    extension_dir: Option<&str>,
+    url: Option<&str>,
+) -> AppLaunchResult {
+    let clean_ext = extension_dir
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty() && PathBuf::from(s).exists());
+    let clean_url = url.map(|s| s.trim()).filter(|s| !s.is_empty());
+
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(chrome) = find_chrome_exe() {
+            let mut cmd = Command::new(&chrome);
+            if let Some(ext) = clean_ext {
+                cmd.arg(format!("--load-extension={ext}"));
+            }
+            if let Some(u) = clean_url {
+                cmd.arg(u);
+            }
+            if cmd.spawn().is_ok() {
+                return AppLaunchResult {
+                    ok: true,
+                    app: "Google Chrome".into(),
+                    resolved_target: clean_url
+                        .unwrap_or("chrome.exe")
+                        .to_string(),
+                    method: if clean_ext.is_some() {
+                        "chrome_with_extension"
+                    } else {
+                        "chrome_real"
+                    }
+                    .into(),
+                    already_open: false,
+                    message: match (clean_ext, clean_url) {
+                        (Some(_), Some(u)) => {
+                            format!("Opened {u} in your real Chrome with Rico Extension.")
+                        }
+                        (Some(_), None) => "Opened your real Chrome with Rico Extension.".into(),
+                        (None, Some(u)) => format!("Opened {u} in your real Chrome."),
+                        (None, None) => "Opened your real Chrome.".into(),
+                    },
+                };
+            }
+        }
+        launch_app("chrome", clean_url)
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let mut cmd = Command::new("google-chrome");
+        if let Some(ext) = clean_ext {
+            cmd.arg(format!("--load-extension={ext}"));
+        }
+        if let Some(u) = clean_url {
+            cmd.arg(u);
+        }
+        if cmd.spawn().is_ok() {
+            return AppLaunchResult {
+                ok: true,
+                app: "Google Chrome".into(),
+                resolved_target: clean_url.unwrap_or("google-chrome").to_string(),
+                method: "chrome_with_extension".into(),
+                already_open: false,
+                message: "Opened Google Chrome.".into(),
+            };
+        }
+        launch_app("chrome", clean_url)
     }
 }

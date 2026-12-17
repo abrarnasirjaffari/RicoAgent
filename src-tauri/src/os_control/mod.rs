@@ -63,6 +63,15 @@ pub fn os_launch_app(app_name: String, arg: Option<String>) -> launcher::AppLaun
 }
 
 #[tauri::command]
+pub fn os_launch_chrome_with_extension(
+    extension_dir: Option<String>,
+    url: Option<String>,
+) -> launcher::AppLaunchResult {
+    safety::clear_emergency_stop();
+    launcher::launch_chrome_with_extension(extension_dir.as_deref(), url.as_deref())
+}
+
+#[tauri::command]
 pub fn os_list_windows() -> Vec<uia::DesktopWindowInfo> {
     uia::list_windows()
 }
