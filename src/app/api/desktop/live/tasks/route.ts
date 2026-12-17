@@ -1,0 +1,132 @@
+import { NextRequest, NextResponse } from "next/server";
+import { getMultiTaskHub, type ManagedTaskKind } from "@/lib/live/task-hub";
+
+export const dynamic = "force-dynamic";
+
+export async function GET(req: NextRequest) {
+  const hub = getMultiTaskHub();
+
+  if (req.nextUrl.searchParams.get("stream") === "1") {
+    const encoder = new TextEncoder();
+    let unsubscribe: (() => void) | null = null;
+    let keepalive: ReturnType<typeof setInterval> | null = null;
+
+    const stream = new ReadableStream({
+      start(controller) {
+        const push = (snap: ReturnType<typeof hub.getSnapshot>) => {
+          try {
+            controller.enqueue(encoder.encode(`data: ${JSON.stringify(snap)}\n\n`));
+          } catch {
+            // stream closed
+          }
+        };
+        push(hub.getSnapshot());
+        unsubscribe = hub.subscribe(push);
+        keepalive = setInterval(() => {
+          try {
+            controller.enqueue(encoder.encode(": keepalive\n\n"));
+          } catch {
+            // ignore
+          }
+        }, 15000);
+      },
+      cancel() {
+        if (unsubscribe) {
+          unsubscribe();
+          unsubscribe = null;
+        }
+        if (keepalive) {
+          clearInterval(keepalive);
+          keepalive = null;
+        }
+      },
+    });
+
+    return new Response(stream, {
+      headers: {
+        "Content-Type": "text/event-stream; charset=utf-8",
+        "Cache-Control": "no-cache, no-transform",
+        Connection: "keep-alive",
+      },
+    });
+  }
+
+  return NextResponse.json({
+    ok: true,
+    ...hub.getSnapshot(),
+  });
+}
+
+interface TaskActionPayload {
+  action: "start" | "steer" | "stop" | "dismiss";
+  kind?: ManagedTaskKind;
+  goal?: string;
+  instruction?: string;
+  taskId?: string;
+  windowTitle?: string;
+  maxSteps?: number;
+}
+
+export async function POST(req: NextRequest) {
+  try {
+    const body = (await req.json()) as TaskActionPayload;
+    const hub = getMultiTaskHub();
+
+    switch (body.action) {
+      case "start": {
+        if (!body.goal?.trim()) {
+          return NextResponse.json(
+            { ok: false, error: "goal is required." },
+            { status: 400 }
+          );
+        }
+        const task = hub.startTask({
+          kind: body.kind ?? "visual",
+          goal: body.goal.trim(),
+          windowTitle: body.windowTitle,
+          maxSteps: body.maxSteps,
+        });
+        return NextResponse.json({
+          ok: true,
+          task,
+          ...hub.getSnapshot(),
+        });
+      }
+      case "steer": {
+        if (!body.instruction?.trim()) {
+          return NextResponse.json(
+            { ok: false, error: "instruction is required." },
+            { status: 400 }
+          );
+        }
+        const task = hub.steerTask(body.instruction.trim(), body.taskId);
+        return NextResponse.json({
+          ok: Boolean(task),
+          task,
+          ...hub.getSnapshot(),
+        });
+      }
+      case "stop": {
+        const snap = hub.stopTask(body.taskId);
+        return NextResponse.json({ ok: true, ...snap });
+      }
+      case "dismiss": {
+        const snap = body.taskId ? hub.dismissTask(body.taskId) : hub.getSnapshot();
+        return NextResponse.json({ ok: true, ...snap });
+      }
+      default:
+        return NextResponse.json(
+          { ok: false, error: `Unknown task action: ${String(body.action)}` },
+          { status: 400 }
+        );
+    }
+  } catch (err) {
+    return NextResponse.json(
+      {
+        ok: false,
+        error: err instanceof Error ? err.message : "Task hub request failed",
+      },
+      { status: 500 }
+    );
+  }
+}

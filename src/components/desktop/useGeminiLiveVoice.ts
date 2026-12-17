@@ -2,8 +2,17 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
+  executeDirectOsAction,
+  findOpenBrowserWindow,
+  osDriveClick,
+  osDriveHotkey,
+  osDriveScroll,
+  osDriveType,
+  osFocusWindow,
   osLaunchApp,
-  parseDirectOsAppCommand,
+  parseDirectOsActionCommand,
+  type DesktopWindowInfo,
+  type TargetWindowHint,
 } from "@/components/desktop/overlay/osControlClient";
 
 export type LiveVoiceStatus =
@@ -23,9 +32,17 @@ export interface LiveVoiceTranscriptItem {
 export interface UseGeminiLiveVoiceOptions {
   memoryMd: string;
   soulMd?: string;
-  /** Optional latest JPEG base64 frame from Live Control Eyes (change-gated <= 1 FPS). */
+  /** Latest JPEG base64 frame from Live Control Eyes or Rust DXGI capture (change-gated <= 1 FPS). */
   liveFrameBase64?: string | null;
   liveFrameUpdatedAt?: number | null;
+  /** Currently active user desktop window (captured right before Ctrl+Space). */
+  activeWindow?: DesktopWindowInfo | null;
+  /** Open desktop windows so Rico understands available apps/profiles. */
+  openWindows?: DesktopWindowInfo[];
+  /** Physical desktop screen dimensions for mapping normalized 0-1000 coordinates. */
+  screenSize?: { width: number; height: number } | null;
+  /** Whether Rico's Chrome Extension Fast Lane is currently paired. */
+  extensionConnected?: boolean;
   onToolExecuted?: (summary: string, toolName: string) => void;
   onPlanStarted?: (goal: string) => void;
   onUserTranscript?: (text: string) => void;
@@ -82,7 +99,6 @@ function base64ToInt16Array(b64: string): Int16Array {
   return new Int16Array(bytes.buffer);
 }
 
-/** Downsamples Float32 mic audio (typically 48 kHz) to 16 kHz mono Int16 PCMLE. */
 function downsampleFloat32ToPcm16(
   input: Float32Array,
   inputRate: number,
@@ -123,15 +139,18 @@ function downsampleFloat32ToPcm16(
   return out.buffer;
 }
 
+const STANDBY_IDLE_TEARDOWN_MS = 4 * 60 * 1000;
+
 /**
- * Real-time Gemini Live 1 (`gemini-live-1`) Voice + Change-Gated Tab Vision hook.
+ * Real-time Gemini Live 1 (`gemini-live-1`) Voice + Active Window + Screen Vision hook.
  *
- * Ported from Freefall's `gemini_live.py` + Google's Dec 2026 Live API spec:
- * - Short-lived ephemeral token minted server-side (API key never touches browser)
- * - 16 kHz PCM16LE mic streaming + 24 kHz PCM16LE playback with instant barge-in flush
- * - Change-gated Live Control Eyes video frames (<= 1 FPS, MEDIA_RESOLUTION_LOW)
- * - `contextWindowCompression` (survives >2 min audio+video) + `sessionResumption` (survives >10 min)
- * - Parallel tool calling straight into Rico's Fast Hands (`/api/desktop/live`)
+ * Task 6 Skydive Speed & Understanding Overhaul:
+ * - P0: Injects active window metadata + change-gated JPEG screen frames; provides OS hotkey,
+ *   focus, type, click, and scroll tools operating directly on the user's open Chrome profile.
+ * - P1: Warm persistent WebSocket (`pauseListening` / `resumeListening`) + pre-minted token
+ *   cache + proactive `goAway` rotation -> cuts `Ctrl+Space` summon from ~2.1s to < 50 ms.
+ * - P2: Off-thread `AudioWorkletNode` (~28 ms chunks) + tight VAD (`silenceDurationMs: 220`,
+ *   `END_OF_SPEECH_SENSITIVITY_HIGH`) + 0 ms deduplicated local fast-path router.
  */
 export function useGeminiLiveVoice(opts: UseGeminiLiveVoiceOptions) {
   const {
@@ -139,6 +158,10 @@ export function useGeminiLiveVoice(opts: UseGeminiLiveVoiceOptions) {
     soulMd,
     liveFrameBase64,
     liveFrameUpdatedAt,
+    activeWindow,
+    openWindows,
+    screenSize,
+    extensionConnected,
     onToolExecuted,
     onPlanStarted,
     onUserTranscript,
@@ -160,26 +183,48 @@ export function useGeminiLiveVoice(opts: UseGeminiLiveVoiceOptions) {
   const wsRef = useRef<WebSocket | null>(null);
   const micStreamRef = useRef<MediaStream | null>(null);
   const micCtxRef = useRef<AudioContext | null>(null);
+  const micWorkletRef = useRef<AudioWorkletNode | null>(null);
   const micProcessorRef = useRef<ScriptProcessorNode | null>(null);
   const micZeroGainRef = useRef<GainNode | null>(null);
   const playCtxRef = useRef<AudioContext | null>(null);
   const nextPlayTimeRef = useRef<number>(0);
   const activeSourcesRef = useRef<Set<AudioBufferSourceNode>>(new Set());
   const isMutedRef = useRef(false);
+  const isStandbyRef = useRef(false);
+  const standbyTimerRef = useRef<number | null>(null);
   const speakRepliesRef = useRef(false);
   const resumptionHandleRef = useRef<string | null>(null);
   const lastFrameSentAtRef = useRef<number>(0);
   const lastFrameKeyRef = useRef<number | null>(null);
+  const lastWindowContextKeyRef = useRef<string>("");
   const setupCompleteRef = useRef(false);
   const lastMicUiUpdateRef = useRef<number>(0);
   const currentUserUtteranceRef = useRef<{ text: string; ts: number }>({ text: "", ts: 0 });
   const currentRicoUtteranceRef = useRef<{ text: string; ts: number }>({ text: "", ts: 0 });
   const lastToolCallAtRef = useRef<number>(0);
-  const fallbackAppTimerRef = useRef<number | null>(null);
-  const lastLaunchedAppRef = useRef<{ app: string; ts: number }>({ app: "", ts: 0 });
+  const localFastPathTimerRef = useRef<number | null>(null);
+  const lastExecutedLocalCmdRef = useRef<{ dedupeKey: string; ts: number }>({
+    dedupeKey: "",
+    ts: 0,
+  });
   const connectingRef = useRef(false);
 
-  // Keep latest callbacks in refs so `connect` stays stable and never reconnects on parent re-renders
+  // Keep latest dynamic context in refs so `connect` and tool handlers stay stable
+  const contextRef = useRef({
+    activeWindow,
+    openWindows: openWindows ?? [],
+    screenSize: screenSize ?? null,
+    extensionConnected: Boolean(extensionConnected),
+  });
+  useEffect(() => {
+    contextRef.current = {
+      activeWindow,
+      openWindows: openWindows ?? [],
+      screenSize: screenSize ?? null,
+      extensionConnected: Boolean(extensionConnected),
+    };
+  }, [activeWindow, openWindows, screenSize, extensionConnected]);
+
   const callbacksRef = useRef({
     onToolExecuted,
     onPlanStarted,
@@ -284,6 +329,64 @@ export function useGeminiLiveVoice(opts: UseGeminiLiveVoiceOptions) {
     }
   }, []);
 
+  /** Pushes lightweight active window awareness into the open Gemini Live session (no turn trigger). */
+  const pushWindowContextToSession = useCallback((force = false) => {
+    const ws = wsRef.current;
+    if (!ws || ws.readyState !== WebSocket.OPEN || !setupCompleteRef.current) return;
+
+    const { activeWindow: aw, openWindows: wins, screenSize: sz, extensionConnected: ext } =
+      contextRef.current;
+    const key = `${aw?.hwnd ?? 0}:${aw?.title ?? ""}:${wins.length}:${ext}`;
+    if (!force && key === lastWindowContextKeyRef.current) return;
+    lastWindowContextKeyRef.current = key;
+
+    const otherWins = wins
+      .filter((w) => w.hwnd !== aw?.hwnd)
+      .slice(0, 6)
+      .map((w) => `${w.title} (${w.process_name})`)
+      .join(" | ");
+
+    const contextLine = [
+      "[LIVE DESKTOP CONTEXT — DO NOT REPLY TO THIS MESSAGE]",
+      aw
+        ? `Active foreground window: "${aw.title}" (process: ${aw.process_name}, bounds: ${aw.width}x${aw.height}).`
+        : "Active foreground window: Desktop.",
+      sz ? `Screen resolution: ${sz.width}x${sz.height}.` : "",
+      otherWins ? `Other open windows: ${otherWins}.` : "",
+      `Real Chrome Extension paired: ${ext ? "YES" : "NO (operate the open Chrome profile via press_hotkey / type_text / open_url — NEVER spawn a duplicate Chrome window)"}.`,
+    ]
+      .filter(Boolean)
+      .join(" ");
+
+    try {
+      ws.send(
+        JSON.stringify({
+          clientContent: {
+            turns: [{ role: "user", parts: [{ text: contextLine }] }],
+            turnComplete: false,
+          },
+        })
+      );
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  const resolveTargetHint = useCallback((targetWindowTitle?: string): TargetWindowHint => {
+    const clean = targetWindowTitle?.trim();
+    if (clean) return { targetTitle: clean };
+    const aw = contextRef.current.activeWindow;
+    if (aw) return { targetHwnd: aw.hwnd, targetTitle: aw.title };
+    return {};
+  }, []);
+
+  const wasJustExecutedLocally = useCallback((dedupeKey: string): boolean => {
+    return (
+      lastExecutedLocalCmdRef.current.dedupeKey.toLowerCase() === dedupeKey.toLowerCase() &&
+      Date.now() - lastExecutedLocalCmdRef.current.ts < 3500
+    );
+  }, []);
+
   const executeLiveToolCall = useCallback(
     async (call: GeminiLiveToolCall) => {
       const ws = wsRef.current;
@@ -293,25 +396,236 @@ export function useGeminiLiveVoice(opts: UseGeminiLiveVoiceOptions) {
 
       let toolResponse: Record<string, unknown> = { ok: false, error: "Unknown tool" };
       let summaryLabel = name;
+      let shouldNotifyUi = true;
       lastToolCallAtRef.current = Date.now();
-      if (fallbackAppTimerRef.current !== null) {
-        window.clearTimeout(fallbackAppTimerRef.current);
-        fallbackAppTimerRef.current = null;
+      if (localFastPathTimerRef.current !== null) {
+        window.clearTimeout(localFastPathTimerRef.current);
+        localFastPathTimerRef.current = null;
       }
 
       try {
-        if (name === "open_app") {
+        if (name === "press_hotkey") {
+          const combo = String(args.combo || "").trim();
+          const targetWin =
+            typeof args.target_window === "string" ? args.target_window.trim() : undefined;
+          const dedupeKey = `hotkey:${combo}`;
+          if (wasJustExecutedLocally(dedupeKey)) {
+            shouldNotifyUi = false;
+            summaryLabel = `Pressed ${combo}.`;
+            toolResponse = { ok: true, message: summaryLabel, deduplicated: true };
+          } else {
+            lastExecutedLocalCmdRef.current = { dedupeKey, ts: Date.now() };
+            const hint = resolveTargetHint(targetWin);
+            const res = await osDriveHotkey(combo, hint);
+            summaryLabel = res?.ok ? `Pressed ${combo}.` : res?.message || `Failed ${combo}.`;
+            toolResponse = { ok: Boolean(res?.ok), combo, message: summaryLabel };
+          }
+        } else if (name === "focus_window") {
+          const title = String(args.title || "").trim();
+          const ok = await osFocusWindow({ title });
+          summaryLabel = ok ? `Focused ${title}.` : `No open window matching "${title}".`;
+          toolResponse = { ok, title, message: summaryLabel };
+        } else if (name === "type_text") {
+          const text = String(args.text || "");
+          const pressEnter = Boolean(args.press_enter);
+          const targetWin =
+            typeof args.target_window === "string" ? args.target_window.trim() : undefined;
+          const hint = resolveTargetHint(targetWin);
+          const res = await osDriveType(text, hint);
+          if (pressEnter && res?.ok) {
+            await new Promise((r) => setTimeout(r, 30));
+            await osDriveHotkey("Enter", hint);
+          }
+          summaryLabel = res?.ok
+            ? `Typed “${text.slice(0, 36)}”.`
+            : res?.message || "Could not type text.";
+          toolResponse = { ok: Boolean(res?.ok), message: summaryLabel };
+        } else if (name === "click_element") {
+          const target = String(args.target || "").trim();
+          const button =
+            args.button === "right" || args.button === "double" ? args.button : "left";
+          const text = typeof args.text === "string" ? args.text : undefined;
+          const pressEnter = Boolean(args.press_enter);
+          callbacksRef.current.onNotify?.(`Locating ${target}…`);
+          const res = await fetch("/api/desktop/live/visual-act", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              mode: "click_element",
+              target,
+              button,
+              text,
+              pressEnter,
+              windowTitle: contextRef.current.activeWindow?.title,
+            }),
+          });
+          const data = (await res.json().catch(() => ({}))) as {
+            ok?: boolean;
+            clicked?: boolean;
+            verifiedChanged?: boolean;
+            blockedBySafety?: boolean;
+            label?: string;
+            message?: string;
+          };
+          summaryLabel = data.message || (data.ok ? `Clicked ${target}.` : `Could not click ${target}.`);
+          toolResponse = {
+            ok: Boolean(data.ok),
+            clicked: Boolean(data.clicked),
+            verifiedChanged: Boolean(data.verifiedChanged),
+            blockedBySafety: Boolean(data.blockedBySafety),
+            label: data.label || target,
+            message: summaryLabel,
+          };
+        } else if (name === "run_visual_task") {
+          const goal = String(args.goal || "").trim();
+          const maxSteps = Math.max(2, Math.min(18, Number(args.max_steps) || 12));
+          // NON-BLOCKING dispatch into Rico's Multi-Task Hub (< 10 ms!) so voice stays 100% live!
+          const res = await fetch("/api/desktop/live/tasks", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              action: "start",
+              kind: "visual",
+              goal,
+              maxSteps,
+              windowTitle: contextRef.current.activeWindow?.title,
+            }),
+          });
+          const data = (await res.json().catch(() => ({}))) as {
+            ok?: boolean;
+            task?: { id: string; status: string; title: string };
+            activeCount?: number;
+            error?: string;
+          };
+          summaryLabel =
+            data.task?.status === "queued"
+              ? `Queued: ${data.task.title} (${data.activeCount ?? 2} tasks active)`
+              : `Started: ${data.task?.title || goal}`;
+          toolResponse = {
+            ok: Boolean(data.ok),
+            taskId: data.task?.id,
+            status: data.task?.status || "running",
+            activeTasks: data.activeCount ?? 1,
+            nonBlocking: true,
+            summary: summaryLabel,
+          };
+        } else if (name === "run_background_task") {
+          const goal = String(args.goal || "").trim();
+          const res = await fetch("/api/desktop/live/tasks", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              action: "start",
+              kind: "background",
+              goal,
+            }),
+          });
+          const data = (await res.json().catch(() => ({}))) as {
+            ok?: boolean;
+            task?: { id: string; status: string; title: string };
+            activeCount?: number;
+          };
+          summaryLabel = `Running in parallel: ${data.task?.title || goal}`;
+          toolResponse = {
+            ok: Boolean(data.ok),
+            taskId: data.task?.id,
+            status: "running",
+            activeTasks: data.activeCount ?? 1,
+            nonBlocking: true,
+            summary: summaryLabel,
+          };
+        } else if (name === "steer_task") {
+          const instruction = String(args.instruction || "").trim();
+          const taskId = typeof args.task_id === "string" ? args.task_id.trim() : undefined;
+          const res = await fetch("/api/desktop/live/tasks", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ action: "steer", instruction, taskId }),
+          });
+          const data = (await res.json().catch(() => ({}))) as { ok?: boolean };
+          summaryLabel = data.ok ? `Steered: “${instruction}”` : "No active screen task to steer.";
+          toolResponse = { ok: Boolean(data.ok), summary: summaryLabel };
+        } else if (name === "stop_task") {
+          const taskId = typeof args.task_id === "string" ? args.task_id.trim() : undefined;
+          await fetch("/api/desktop/live/tasks", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ action: "stop", taskId }),
+          }).catch(() => {});
+          summaryLabel = taskId ? "Stopped task." : "Stopped all tasks.";
+          toolResponse = { ok: true, summary: summaryLabel };
+        } else if (name === "click_at") {
+          const label = typeof args.label === "string" ? args.label.trim() : "";
+          const button =
+            args.button === "right" || args.button === "double" ? args.button : "left";
+          // Auto-upgrade labeled click_at calls to our crisp 1280px visual grounder so clicks never miss!
+          if (label) {
+            callbacksRef.current.onNotify?.(`Locating ${label}…`);
+            const res = await fetch("/api/desktop/live/visual-act", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                mode: "click_element",
+                target: label,
+                button,
+                windowTitle: contextRef.current.activeWindow?.title,
+              }),
+            });
+            const data = (await res.json().catch(() => ({}))) as {
+              ok?: boolean;
+              clicked?: boolean;
+              verifiedChanged?: boolean;
+              message?: string;
+            };
+            summaryLabel = data.message || `Clicked ${label}.`;
+            toolResponse = {
+              ok: Boolean(data.ok),
+              clicked: Boolean(data.clicked),
+              verifiedChanged: Boolean(data.verifiedChanged),
+              message: summaryLabel,
+            };
+          } else {
+            const rawX = Number(args.x ?? 0);
+            const rawY = Number(args.y ?? 0);
+            const isNormalized = Boolean(args.normalized ?? (rawX <= 1000 && rawY <= 1000));
+            const sw =
+              contextRef.current.screenSize?.width ||
+              (typeof window !== "undefined" ? window.screen.width : 1366);
+            const sh =
+              contextRef.current.screenSize?.height ||
+              (typeof window !== "undefined" ? window.screen.height : 768);
+            const px = isNormalized ? Math.round((rawX / 1000) * sw) : Math.round(rawX);
+            const py = isNormalized ? Math.round((rawY / 1000) * sh) : Math.round(rawY);
+            const res = await osDriveClick({ x: px, y: py, button, click: true });
+            summaryLabel = res?.ok ? `Clicked (${px}, ${py}).` : res?.message || "Click failed.";
+            toolResponse = { ok: Boolean(res?.ok), x: px, y: py, message: summaryLabel };
+          }
+        } else if (name === "scroll_screen") {
+          const dir = String(args.direction || "down").toLowerCase();
+          const amount = Math.max(120, Math.min(1400, Number(args.amount) || 480));
+          const deltaY = dir === "up" ? amount : -amount;
+          const dedupeKey = `scroll:${dir === "up" ? "up" : "down"}`;
+          if (wasJustExecutedLocally(dedupeKey)) {
+            shouldNotifyUi = false;
+            summaryLabel = `Scrolled ${dir}.`;
+            toolResponse = { ok: true, message: summaryLabel, deduplicated: true };
+          } else {
+            lastExecutedLocalCmdRef.current = { dedupeKey, ts: Date.now() };
+            const hint = resolveTargetHint();
+            const res = await osDriveScroll(deltaY, hint);
+            summaryLabel = res?.ok ? `Scrolled ${dir}.` : res?.message || "Scroll failed.";
+            toolResponse = { ok: Boolean(res?.ok), direction: dir, message: summaryLabel };
+          }
+        } else if (name === "open_app") {
           const app = String(args.app || "").trim();
           const arg = typeof args.arg === "string" ? args.arg.trim() : undefined;
-          const now = Date.now();
-          if (
-            lastLaunchedAppRef.current.app.toLowerCase() === app.toLowerCase() &&
-            now - lastLaunchedAppRef.current.ts < 2500
-          ) {
+          const dedupeKey = `app:${app.toLowerCase()}`;
+          if (wasJustExecutedLocally(dedupeKey)) {
+            shouldNotifyUi = false;
             summaryLabel = `Opened ${app}.`;
             toolResponse = { ok: true, message: summaryLabel, deduplicated: true };
           } else {
-            lastLaunchedAppRef.current = { app, ts: now };
+            lastExecutedLocalCmdRef.current = { dedupeKey, ts: Date.now() };
             appendTranscript("tool", `Opening ${app}…`);
             const res = await osLaunchApp(app, arg);
             if (res) {
@@ -352,66 +666,136 @@ export function useGeminiLiveVoice(opts: UseGeminiLiveVoiceOptions) {
         } else if (name === "run_browser_task") {
           const goal = String(args.goal || "").trim();
           const url = typeof args.url === "string" ? args.url : undefined;
-          summaryLabel = `Fast Hands: ${goal}`;
-          appendTranscript("tool", `Running browser task: "${goal}"`);
 
-          const res = await fetch("/api/desktop/live", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-              action: "run",
-              goal,
-              url,
-              maxSteps: 5,
-              memoryMd,
-            }),
+          // Safety check: if this is actually a simple tab/hotkey command on the open Chrome
+          // profile, execute it directly via OS hotkey instead of spawning Playwright Chrome!
+          const localMatch = parseDirectOsActionCommand(goal, {
+            activeWindow: contextRef.current.activeWindow,
+            openWindows: contextRef.current.openWindows,
+            extensionConnected: contextRef.current.extensionConnected,
           });
-          const data = (await res.json()) as {
-            ok?: boolean;
-            session?: {
-              status?: string;
-              url?: string;
-              title?: string;
-              lastMessage?: string;
-              pendingApproval?: { title?: string; reason?: string } | null;
+          if (localMatch && !url) {
+            if (wasJustExecutedLocally(localMatch.dedupeKey)) {
+              shouldNotifyUi = false;
+              summaryLabel = localMatch.summary;
+              toolResponse = { ok: true, summary: summaryLabel, deduplicated: true };
+            } else {
+              lastExecutedLocalCmdRef.current = {
+                dedupeKey: localMatch.dedupeKey,
+                ts: Date.now(),
+              };
+              const res = await executeDirectOsAction(localMatch, {
+                activeWindow: contextRef.current.activeWindow,
+                openWindows: contextRef.current.openWindows,
+              });
+              summaryLabel = res.message;
+              toolResponse = { ok: res.ok, summary: res.message };
+            }
+          } else {
+            summaryLabel = `Fast Hands: ${goal}`;
+            appendTranscript("tool", `Running browser task: "${goal}"`);
+
+            const res = await fetch("/api/desktop/live", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                action: "run",
+                goal,
+                url,
+                maxSteps: 5,
+                memoryMd,
+              }),
+            });
+            const data = (await res.json()) as {
+              ok?: boolean;
+              session?: {
+                status?: string;
+                url?: string;
+                title?: string;
+                lastMessage?: string;
+                pendingApproval?: { title?: string; reason?: string } | null;
+              };
+              error?: string;
             };
-            error?: string;
-          };
-          toolResponse = {
-            ok: Boolean(data.ok),
-            status: data.session?.status,
-            url: data.session?.url,
-            title: data.session?.title,
-            summary: data.session?.lastMessage || data.error || "Done",
-            pendingApproval: data.session?.pendingApproval ?? null,
-          };
+            toolResponse = {
+              ok: Boolean(data.ok),
+              status: data.session?.status,
+              url: data.session?.url,
+              title: data.session?.title,
+              summary: data.session?.lastMessage || data.error || "Done",
+              pendingApproval: data.session?.pendingApproval ?? null,
+            };
+          }
         } else if (name === "open_url") {
-          const url = String(args.url || "").trim();
-          summaryLabel = `Opened ${url}`;
-          appendTranscript("tool", `Opening ${url}`);
-          const res = await fetch("/api/desktop/live", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ action: "navigate", url }),
-          });
-          const data = (await res.json()) as {
-            ok?: boolean;
-            session?: { url?: string; title?: string; elementCount?: number };
-          };
-          toolResponse = {
-            ok: Boolean(data.ok),
-            url: data.session?.url,
-            title: data.session?.title,
-            elementsReady: data.session?.elementCount ?? 0,
-          };
+          const rawUrl = String(args.url || "").trim();
+          const url = /^https?:\/\//i.test(rawUrl) ? rawUrl : `https://${rawUrl}`;
+          const newTab = args.new_tab !== false;
+          const dedupeKey = `url:${url}`;
+          if (wasJustExecutedLocally(dedupeKey)) {
+            shouldNotifyUi = false;
+            summaryLabel = `Opened ${rawUrl}.`;
+            toolResponse = { ok: true, url, deduplicated: true };
+          } else {
+            lastExecutedLocalCmdRef.current = { dedupeKey, ts: Date.now() };
+            const openBrowser = findOpenBrowserWindow(
+              contextRef.current.activeWindow,
+              contextRef.current.openWindows
+            );
+
+            // If Chrome Extension isn't paired and user ALREADY has Chrome open, open inside
+            // their exact active Chrome profile instead of spawning Playwright Chrome!
+            if (!contextRef.current.extensionConnected && openBrowser) {
+              const target: TargetWindowHint = {
+                targetHwnd: openBrowser.hwnd,
+                targetTitle: openBrowser.title,
+              };
+              await osDriveHotkey(newTab ? "Ctrl+T" : "Ctrl+L", target);
+              await new Promise((r) => setTimeout(r, newTab ? 85 : 55));
+              await osDriveType(url, target);
+              await new Promise((r) => setTimeout(r, 35));
+              await osDriveHotkey("Enter", target);
+              summaryLabel = `Opened ${rawUrl} in your Chrome.`;
+              toolResponse = { ok: true, url, profile: openBrowser.title };
+            } else {
+              summaryLabel = `Opened ${url}`;
+              appendTranscript("tool", `Opening ${url}`);
+              const res = await fetch("/api/desktop/live", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ action: "navigate", url }),
+              });
+              const data = (await res.json()) as {
+                ok?: boolean;
+                session?: { url?: string; title?: string; elementCount?: number };
+              };
+              toolResponse = {
+                ok: Boolean(data.ok),
+                url: data.session?.url,
+                title: data.session?.title,
+                elementsReady: data.session?.elementCount ?? 0,
+              };
+            }
+          }
         } else if (name === "stop_browser") {
-          summaryLabel = "Emergency stopped browser";
-          appendTranscript("tool", "Stopped all browser actions");
-          await fetch("/api/desktop/live", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ action: "stop" }),
-          });
+          summaryLabel = "Stopped.";
+          appendTranscript("tool", "Stopped all actions");
+          await Promise.all([
+            fetch("/api/desktop/live", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ action: "stop" }),
+            }).catch(() => {}),
+            fetch("/api/desktop/live/visual-act", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ mode: "stop" }),
+            }).catch(() => {}),
+            fetch("/api/desktop/live/tasks", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ action: "stop" }),
+            }).catch(() => {}),
+          ]);
           toolResponse = { ok: true, status: "stopped" };
         } else if (name === "approve_or_deny_action") {
           const decision = args.decision === "approve" ? "approve" : "deny";
@@ -440,7 +824,9 @@ export function useGeminiLiveVoice(opts: UseGeminiLiveVoiceOptions) {
         };
       }
 
-      callbacksRef.current.onToolExecuted?.(summaryLabel, name);
+      if (shouldNotifyUi) {
+        callbacksRef.current.onToolExecuted?.(summaryLabel, name);
+      }
 
       if (ws && ws.readyState === WebSocket.OPEN) {
         ws.send(
@@ -458,14 +844,21 @@ export function useGeminiLiveVoice(opts: UseGeminiLiveVoiceOptions) {
         );
       }
     },
-    [appendTranscript, memoryMd]
+    [appendTranscript, memoryMd, resolveTargetHint, wasJustExecutedLocally]
   );
 
   const stopMicCapture = useCallback(() => {
-    if (fallbackAppTimerRef.current !== null) {
-      window.clearTimeout(fallbackAppTimerRef.current);
-      fallbackAppTimerRef.current = null;
+    if (localFastPathTimerRef.current !== null) {
+      window.clearTimeout(localFastPathTimerRef.current);
+      localFastPathTimerRef.current = null;
     }
+    try {
+      micWorkletRef.current?.port.close();
+      micWorkletRef.current?.disconnect();
+    } catch {
+      // ignore
+    }
+    micWorkletRef.current = null;
     try {
       micProcessorRef.current?.disconnect();
     } catch {
@@ -494,6 +887,11 @@ export function useGeminiLiveVoice(opts: UseGeminiLiveVoiceOptions) {
   }, []);
 
   const disconnect = useCallback(() => {
+    if (standbyTimerRef.current !== null) {
+      window.clearTimeout(standbyTimerRef.current);
+      standbyTimerRef.current = null;
+    }
+    isStandbyRef.current = false;
     connectingRef.current = false;
     setupCompleteRef.current = false;
     stopMicCapture();
@@ -510,7 +908,48 @@ export function useGeminiLiveVoice(opts: UseGeminiLiveVoiceOptions) {
     updateStatus("idle");
   }, [flushPlaybackQueue, stopMicCapture, updateStatus]);
 
+  const sendPcmChunkToWs = useCallback((pcmBuffer: ArrayBuffer, rms: number) => {
+    if (isMutedRef.current || isStandbyRef.current) {
+      if (performance.now() - lastMicUiUpdateRef.current > 80) {
+        lastMicUiUpdateRef.current = performance.now();
+        setMicLevel(0);
+      }
+      return;
+    }
+    const ws = wsRef.current;
+    if (!ws || ws.readyState !== WebSocket.OPEN || !setupCompleteRef.current) {
+      return;
+    }
+
+    const now = performance.now();
+    if (now - lastMicUiUpdateRef.current > 40) {
+      lastMicUiUpdateRef.current = now;
+      setMicLevel(Math.min(1, rms * 7.5));
+    }
+
+    ws.send(
+      JSON.stringify({
+        realtimeInput: {
+          audio: {
+            mimeType: "audio/pcm;rate=16000",
+            data: arrayBufferToBase64(pcmBuffer),
+          },
+        },
+      })
+    );
+  }, []);
+
   const startMicCapture = useCallback(async () => {
+    if (micStreamRef.current && micCtxRef.current && micCtxRef.current.state !== "closed") {
+      if (micCtxRef.current.state === "suspended") {
+        await micCtxRef.current.resume();
+      }
+      for (const track of micStreamRef.current.getTracks()) {
+        track.enabled = !isStandbyRef.current && !isMutedRef.current;
+      }
+      return;
+    }
+
     if (!navigator.mediaDevices?.getUserMedia) {
       throw new Error("Microphone capture is unavailable in this window.");
     }
@@ -526,77 +965,110 @@ export function useGeminiLiveVoice(opts: UseGeminiLiveVoiceOptions) {
 
     const ctx = new AudioContext();
     micCtxRef.current = ctx;
-    // Crucial in Tauri WebView2 / Chromium when voice auto-starts via global hotkey (Ctrl+Space):
-    // AudioContext can start suspended until explicitly resumed!
     if (ctx.state === "suspended") {
       await ctx.resume();
     }
 
     const source = ctx.createMediaStreamSource(stream);
-    const processor = ctx.createScriptProcessor(4096, 1, 1);
-    micProcessorRef.current = processor;
-
-    // Route through a silent GainNode (gain = 0) so the audio graph pumps cleanly with zero speaker echo
     const zeroGain = ctx.createGain();
     zeroGain.gain.value = 0;
     micZeroGainRef.current = zeroGain;
 
-    processor.onaudioprocess = (ev) => {
-      if (isMutedRef.current) {
-        if (performance.now() - lastMicUiUpdateRef.current > 80) {
-          lastMicUiUpdateRef.current = performance.now();
-          setMicLevel(0);
-        }
-        return;
-      }
-      const ws = wsRef.current;
-      if (!ws || ws.readyState !== WebSocket.OPEN || !setupCompleteRef.current) {
-        return;
-      }
+    // Preferred P2 path: off-thread AudioWorkletNode (~28 ms chunks, served from 'self' to satisfy Tauri CSP)
+    if (typeof AudioWorkletNode !== "undefined" && ctx.audioWorklet) {
+      try {
+        await ctx.audioWorklet.addModule("/audio/rico-pcm16-processor.js");
 
+        const worklet = new AudioWorkletNode(ctx, "rico-pcm16-processor", {
+          numberOfInputs: 1,
+          numberOfOutputs: 1,
+          channelCount: 1,
+        });
+        micWorkletRef.current = worklet;
+        worklet.port.onmessage = (ev: MessageEvent<{ pcm?: ArrayBuffer; rms?: number }>) => {
+          if (ev.data?.pcm) {
+            sendPcmChunkToWs(ev.data.pcm, ev.data.rms ?? 0);
+          }
+        };
+
+        source.connect(worklet);
+        worklet.connect(zeroGain);
+        zeroGain.connect(ctx.destination);
+        return;
+      } catch {
+        // Fall through cleanly to small-buffer ScriptProcessorNode
+      }
+    }
+
+    // Fallback: compact 1024-sample ScriptProcessor (~21 ms @ 48 kHz vs old 4096's 85 ms)
+    const processor = ctx.createScriptProcessor(1024, 1, 1);
+    micProcessorRef.current = processor;
+    processor.onaudioprocess = (ev) => {
       const input = ev.inputBuffer.getChannelData(0);
       let sumSq = 0;
-      for (let i = 0; i < input.length; i += 4) {
+      for (let i = 0; i < input.length; i += 2) {
         sumSq += input[i] * input[i];
       }
-      const rms = Math.sqrt(sumSq / Math.max(1, input.length / 4));
-      const now = performance.now();
-      if (now - lastMicUiUpdateRef.current > 50) {
-        lastMicUiUpdateRef.current = now;
-        setMicLevel(Math.min(1, rms * 7.5));
-      }
-
+      const rms = Math.sqrt(sumSq / Math.max(1, input.length / 2));
       const pcm16 = downsampleFloat32ToPcm16(input, ctx.sampleRate, 16000);
-      ws.send(
-        JSON.stringify({
-          realtimeInput: {
-            audio: {
-              mimeType: "audio/pcm;rate=16000",
-              data: arrayBufferToBase64(pcm16),
-            },
-          },
-        })
-      );
+      sendPcmChunkToWs(pcm16, rms);
     };
-
     source.connect(processor);
     processor.connect(zeroGain);
     zeroGain.connect(ctx.destination);
+  }, [sendPcmChunkToWs]);
+
+  /** Pre-warms a 1-slot ephemeral token on the local server so connect() takes < 2 ms. */
+  const warmUpToken = useCallback(() => {
+    void fetch("/api/desktop/live/voice-token?prefetch=1", { method: "POST" }).catch(() => {});
   }, []);
 
   const connect = useCallback(async () => {
+    if (standbyTimerRef.current !== null) {
+      window.clearTimeout(standbyTimerRef.current);
+      standbyTimerRef.current = null;
+    }
+    isStandbyRef.current = false;
+
+    // Instant < 15 ms resume if our warm persistent WebSocket is already OPEN!
+    if (
+      wsRef.current &&
+      wsRef.current.readyState === WebSocket.OPEN &&
+      setupCompleteRef.current
+    ) {
+      isMutedRef.current = false;
+      setIsMuted(false);
+      setError(null);
+      try {
+        await startMicCapture();
+        if (micStreamRef.current) {
+          for (const track of micStreamRef.current.getTracks()) {
+            track.enabled = true;
+          }
+        }
+        pushWindowContextToSession(true);
+        updateStatus("connected");
+        callbacksRef.current.onNotify?.("Listening…");
+        return;
+      } catch {
+        // Fall through to full reconnect if mic track died
+      }
+    }
+
     if (
       connectingRef.current ||
-      (wsRef.current &&
-        (wsRef.current.readyState === WebSocket.OPEN ||
-          wsRef.current.readyState === WebSocket.CONNECTING))
+      (wsRef.current && wsRef.current.readyState === WebSocket.CONNECTING)
     ) {
       return;
     }
+
     connectingRef.current = true;
+    isMutedRef.current = false;
+    setIsMuted(false);
     setError(null);
     updateStatus("connecting");
     setupCompleteRef.current = false;
+    lastWindowContextKeyRef.current = "";
 
     try {
       const tokenRes = await fetch("/api/desktop/live/voice-token", {
@@ -618,14 +1090,17 @@ export function useGeminiLiveVoice(opts: UseGeminiLiveVoiceOptions) {
       const ws = new WebSocket(tokenData.wsUrl);
       wsRef.current = ws;
 
+      const aw = contextRef.current.activeWindow;
       const systemText = [
-        "You are Rico in ULTRA-FAST SILENT EXECUTION MODE controlling the user's Windows/Linux PC and real Chrome browser.",
-        "RULE 1: NEVER chat, explain, narrate, or ask follow-up questions. Act immediately.",
-        "RULE 2: To open, launch, or switch to ANY desktop app (chrome, whatsapp, excel, vscode, notepad, downloads, opencode, figma, cursor, explorer, settings, etc.), call `open_app` IMMEDIATELY.",
-        "RULE 3: For multi-step PC or messaging tasks (e.g. 'open WhatsApp and message Wasiq...', 'open Canva and make a pitch deck'), call `run_pc_task` IMMEDIATELY.",
-        "RULE 4: For opening a specific website or clicking/filling on an open browser page, call `open_url` or `run_browser_task` IMMEDIATELY.",
-        "RULE 5: Keep any reply to 1–4 words max (e.g. 'Opened Chrome.', 'Done.', 'Paused: approve?').",
-        "RULE 6: If the user says 'stop talking', 'don't talk', 'quiet', or 'just do the work', reply with ONLY 'Ok.' and execute silently.",
+        "You are Rico in ULTRA-FAST MULTI-TASKING SILENT EXECUTION MODE controlling the user's Windows/Linux PC and already-open real Chrome browser.",
+        "RULE 1: NEVER chat, explain, narrate, or ask follow-up questions. Act immediately via tool calls.",
+        "RULE 2: ALWAYS respect the user's currently open window & Chrome profile shown in [LIVE DESKTOP CONTEXT]. NEVER spawn a new browser window when Chrome is already open!",
+        "RULE 3: MULTI-TASKING! `run_visual_task` and `run_background_task` are NON-BLOCKING — they return immediately while working in parallel! You can launch a visual screen task AND simultaneously run parallel `run_background_task` jobs (research, drafting, writing, calculations) OR call `steer_task` mid-flight without stopping the current job!",
+        "RULE 4: STRICT FROM-SCRATCH RULE: When the user asks to 'create presentation from scratch', 'blank presentation', 'blank doc', or 'no template', call `run_visual_task` with 'from scratch on a blank canvas — never open templates' in the goal. NEVER open template galleries unless the user specifically asks for templates!",
+        "RULE 5: For tab/navigation/editing shortcuts ('open new tab', 'close tab', 'go back', 'reload', 'copy', 'paste', 'undo', 'select all', 'bold'), call `press_hotkey` IMMEDIATELY.",
+        "RULE 6: To click a specific visible button, dropdown, menu, tab, or icon on screen, call `click_element({ target: 'exact button name' })`. For any multi-step visual/styling/creation task on screen, call `run_visual_task({ goal })`.",
+        "RULE 7: Keep replies to 1–6 words max (e.g. 'Building blank presentation…', 'Running 2 tasks.').",
+        aw ? `Initial active window: "${aw.title}" (${aw.process_name}).` : "",
         soulMd ? `\n${soulMd}` : "",
         memoryMd ? `\n${memoryMd}` : "",
       ]
@@ -648,6 +1123,157 @@ export function useGeminiLiveVoice(opts: UseGeminiLiveVoiceOptions) {
               {
                 functionDeclarations: [
                   {
+                    name: "press_hotkey",
+                    description:
+                      "Press an OS/browser keyboard shortcut directly in the user's currently active window or open Chrome profile (e.g. 'Ctrl+T' for new tab, 'Ctrl+W' close tab, 'Ctrl+Shift+T' reopen tab, 'Ctrl+L' address bar, 'Alt+Left' back, 'Ctrl+R' reload, 'Ctrl+C', 'Ctrl+V', 'Enter').",
+                    parameters: {
+                      type: "OBJECT",
+                      properties: {
+                        combo: {
+                          type: "STRING",
+                          description: "Shortcut combo like 'Ctrl+T', 'Ctrl+W', 'Alt+Left', 'Enter'.",
+                        },
+                        target_window: {
+                          type: "STRING",
+                          description: "Optional window title/process hint to focus first (e.g. 'Chrome').",
+                        },
+                      },
+                      required: ["combo"],
+                    },
+                  },
+                  {
+                    name: "focus_window",
+                    description: "Focus an already-open desktop window by title or app name without launching a duplicate.",
+                    parameters: {
+                      type: "OBJECT",
+                      properties: {
+                        title: {
+                          type: "STRING",
+                          description: "Partial window title or app name (e.g. 'Chrome', 'WhatsApp', 'VS Code').",
+                        },
+                      },
+                      required: ["title"],
+                    },
+                  },
+                  {
+                    name: "type_text",
+                    description: "Type text directly into the currently focused window or specified target window.",
+                    parameters: {
+                      type: "OBJECT",
+                      properties: {
+                        text: { type: "STRING", description: "Text to type." },
+                        press_enter: {
+                          type: "BOOLEAN",
+                          description: "Whether to press Enter right after typing.",
+                        },
+                        target_window: {
+                          type: "STRING",
+                          description: "Optional window title to focus first.",
+                        },
+                      },
+                      required: ["text"],
+                    },
+                  },
+                  {
+                    name: "click_element",
+                    description:
+                      "Precision-locate and click a single visible button, dropdown, menu, icon, or input on the user's screen using a sharp 1280px screenshot and verify the click worked (e.g. 'Font dropdown in Canva toolbar', 'Bold button', 'Share button', 'Docs icon').",
+                    parameters: {
+                      type: "OBJECT",
+                      properties: {
+                        target: {
+                          type: "STRING",
+                          description: "Clear visual description or visible text label of the UI element to click.",
+                        },
+                        button: { type: "STRING", enum: ["left", "right", "double"] },
+                        text: {
+                          type: "STRING",
+                          description: "Optional text to type right after clicking the element.",
+                        },
+                        press_enter: {
+                          type: "BOOLEAN",
+                          description: "Optional: press Enter after typing.",
+                        },
+                      },
+                      required: ["target"],
+                    },
+                  },
+                  {
+                    name: "run_visual_task",
+                    description:
+                      "NON-BLOCKING: Starts (or queues) a closed-loop multi-step visual task directly on the user's open app/browser (e.g. 'create presentation from scratch on blank canvas', 'update font and make it attractive', 'style this slide'). Returns immediately so you can keep talking and multi-tasking!",
+                    parameters: {
+                      type: "OBJECT",
+                      properties: {
+                        goal: {
+                          type: "STRING",
+                          description: "Exact visual creation or editing goal. Include 'from scratch on blank canvas' if user wants no templates.",
+                        },
+                        max_steps: {
+                          type: "NUMBER",
+                          description: "Max visual steps (default 12).",
+                        },
+                      },
+                      required: ["goal"],
+                    },
+                  },
+                  {
+                    name: "run_background_task",
+                    description:
+                      "NON-BLOCKING PARALLEL WORKER: Runs a research, drafting, analysis, or writing task in the background AT THE EXACT SAME TIME while a screen task is running (e.g. 'draft 5 slide bullet points for AI startup pitch', 'research top seed VCs').",
+                    parameters: {
+                      type: "OBJECT",
+                      properties: {
+                        goal: {
+                          type: "STRING",
+                          description: "Background research, writing, or analysis task to run concurrently.",
+                        },
+                      },
+                      required: ["goal"],
+                    },
+                  },
+                  {
+                    name: "steer_task",
+                    description:
+                      "Send a live mid-flight adjustment to the currently running screen task without restarting it (e.g. 'use dark blue background', 'make the font Poppins instead').",
+                    parameters: {
+                      type: "OBJECT",
+                      properties: {
+                        instruction: {
+                          type: "STRING",
+                          description: "Live adjustment instruction.",
+                        },
+                        task_id: {
+                          type: "STRING",
+                          description: "Optional specific task ID.",
+                        },
+                      },
+                      required: ["instruction"],
+                    },
+                  },
+                  {
+                    name: "stop_task",
+                    description: "Stop a specific running/queued task by task_id, or omit task_id to stop all tasks.",
+                    parameters: {
+                      type: "OBJECT",
+                      properties: {
+                        task_id: { type: "STRING" },
+                      },
+                    },
+                  },
+                  {
+                    name: "scroll_screen",
+                    description: "Scroll up or down in the active window.",
+                    parameters: {
+                      type: "OBJECT",
+                      properties: {
+                        direction: { type: "STRING", enum: ["up", "down"] },
+                        amount: { type: "NUMBER", description: "Scroll magnitude (default 480)." },
+                      },
+                      required: ["direction"],
+                    },
+                  },
+                  {
                     name: "open_app",
                     description:
                       "Launch or focus any native desktop app or folder on the user's PC immediately (e.g. 'chrome', 'whatsapp', 'excel', 'vscode', 'notepad', 'downloads', 'opencode', 'figma', 'slack', 'explorer').",
@@ -664,6 +1290,19 @@ export function useGeminiLiveVoice(opts: UseGeminiLiveVoiceOptions) {
                         },
                       },
                       required: ["app"],
+                    },
+                  },
+                  {
+                    name: "open_url",
+                    description:
+                      "Open a website URL directly inside the user's already-open Chrome profile (never spawns a separate Playwright browser when Chrome is open).",
+                    parameters: {
+                      type: "OBJECT",
+                      properties: {
+                        url: { type: "STRING", description: "Website URL to open." },
+                        new_tab: { type: "BOOLEAN", description: "Open in a new tab (default true)." },
+                      },
+                      required: ["url"],
                     },
                   },
                   {
@@ -684,7 +1323,7 @@ export function useGeminiLiveVoice(opts: UseGeminiLiveVoiceOptions) {
                   {
                     name: "run_browser_task",
                     description:
-                      "Execute a browser action using Rico's Fast Hands (gemini-decision-2) + Eyes on the active tab (clicking, scrolling, filling forms from MEMORY.md).",
+                      "Execute a complex DOM form-fill or multi-click browser task using Fast Hands (only when Chrome Extension is paired or complex page automation is needed; DO NOT use for simple new-tab/scroll/hotkey commands).",
                     parameters: {
                       type: "OBJECT",
                       properties: {
@@ -698,17 +1337,6 @@ export function useGeminiLiveVoice(opts: UseGeminiLiveVoiceOptions) {
                         },
                       },
                       required: ["goal"],
-                    },
-                  },
-                  {
-                    name: "open_url",
-                    description: "Navigate the Live Control browser to a specific URL.",
-                    parameters: {
-                      type: "OBJECT",
-                      properties: {
-                        url: { type: "STRING", description: "Website URL to open." },
-                      },
-                      required: ["url"],
                     },
                   },
                   {
@@ -738,7 +1366,10 @@ export function useGeminiLiveVoice(opts: UseGeminiLiveVoiceOptions) {
             realtimeInputConfig: {
               activityHandling: "START_OF_ACTIVITY_INTERRUPTS",
               automaticActivityDetection: {
-                silenceDurationMs: 350,
+                startOfSpeechSensitivity: "START_SENSITIVITY_HIGH",
+                endOfSpeechSensitivity: "END_SENSITIVITY_HIGH",
+                prefixPaddingMs: 120,
+                silenceDurationMs: 220,
               },
             },
             contextWindowCompression: {
@@ -776,9 +1407,11 @@ export function useGeminiLiveVoice(opts: UseGeminiLiveVoiceOptions) {
           }
 
           if (msg.setupComplete || msg.setup_complete) {
+            connectingRef.current = false;
             setupCompleteRef.current = true;
             try {
               await startMicCapture();
+              pushWindowContextToSession(true);
               updateStatus("connected");
               callbacksRef.current.onNotify?.("Listening…");
             } catch (micErr) {
@@ -800,6 +1433,19 @@ export function useGeminiLiveVoice(opts: UseGeminiLiveVoiceOptions) {
 
           if (msg.goAway) {
             callbacksRef.current.onNotify?.("Refreshing voice session…");
+            // Proactively rotate session cleanly using saved sessionResumption handle
+            if (!isStandbyRef.current) {
+              try {
+                ws.close();
+              } catch {
+                // ignore
+              }
+              window.setTimeout(() => {
+                if (!isStandbyRef.current) {
+                  void connect();
+                }
+              }, 120);
+            }
             return;
           }
 
@@ -819,6 +1465,7 @@ export function useGeminiLiveVoice(opts: UseGeminiLiveVoiceOptions) {
             }
             if (sc.inputTranscription?.text) {
               const chunk = sc.inputTranscription.text;
+              const isFinished = Boolean(sc.inputTranscription.finished);
               const now = Date.now();
               const prev = currentUserUtteranceRef.current;
               const merged =
@@ -841,30 +1488,44 @@ export function useGeminiLiveVoice(opts: UseGeminiLiveVoiceOptions) {
                 callbacksRef.current.onNotify?.("Silent text-only mode active");
               }
 
-              // Fast safety net: if the user clearly says "open chrome" / "open whatsapp" etc.,
-              // schedule a 550 ms local launch fallback in case Gemini Live replies in text without a tool call.
-              const cleanedForApp = merged.replace(/[.!?,]+$/g, "").trim();
-              const directCmd = parseDirectOsAppCommand(cleanedForApp);
-              if (directCmd) {
-                if (fallbackAppTimerRef.current !== null) {
-                  window.clearTimeout(fallbackAppTimerRef.current);
+              // P0 + P2: 0 ms deduplicated local OS/hotkey/app fast-path router!
+              // Fires immediately on finished transcription (0 ms) or after a crisp 160 ms debounce,
+              // executing hotkeys (`Ctrl+T`, `Ctrl+W`, `Alt+Left`, scroll, open app) BEFORE the
+              // ~450 ms cloud tool-call roundtrip even finishes!
+              const directAction = parseDirectOsActionCommand(merged, {
+                activeWindow: contextRef.current.activeWindow,
+                openWindows: contextRef.current.openWindows,
+                extensionConnected: contextRef.current.extensionConnected,
+              });
+              if (directAction) {
+                if (localFastPathTimerRef.current !== null) {
+                  window.clearTimeout(localFastPathTimerRef.current);
+                  localFastPathTimerRef.current = null;
                 }
                 const capturedAt = now;
-                fallbackAppTimerRef.current = window.setTimeout(() => {
-                  fallbackAppTimerRef.current = null;
+                const runLocalNow = () => {
                   if (lastToolCallAtRef.current >= capturedAt) return;
-                  const alreadyRan =
-                    lastLaunchedAppRef.current.app.toLowerCase() ===
-                      directCmd.app.toLowerCase() &&
-                    Date.now() - lastLaunchedAppRef.current.ts < 2500;
-                  if (alreadyRan) return;
-                  lastLaunchedAppRef.current = { app: directCmd.app, ts: Date.now() };
-                  void osLaunchApp(directCmd.app, directCmd.arg).then((res) => {
-                    if (res) {
-                      callbacksRef.current.onToolExecuted?.(res.message, "open_app");
-                    }
+                  if (wasJustExecutedLocally(directAction.dedupeKey)) return;
+                  lastExecutedLocalCmdRef.current = {
+                    dedupeKey: directAction.dedupeKey,
+                    ts: Date.now(),
+                  };
+                  void executeDirectOsAction(directAction, {
+                    activeWindow: contextRef.current.activeWindow,
+                    openWindows: contextRef.current.openWindows,
+                  }).then((res) => {
+                    callbacksRef.current.onToolExecuted?.(res.message, res.toolName);
                   });
-                }, 550);
+                };
+
+                if (isFinished) {
+                  runLocalNow();
+                } else {
+                  localFastPathTimerRef.current = window.setTimeout(() => {
+                    localFastPathTimerRef.current = null;
+                    runLocalNow();
+                  }, 170);
+                }
               }
             }
             if (sc.outputTranscription?.text && !sc.interrupted) {
@@ -903,12 +1564,18 @@ export function useGeminiLiveVoice(opts: UseGeminiLiveVoiceOptions) {
         updateStatus("error");
       };
 
-      ws.onclose = () => {
+      ws.onclose = (ev) => {
         connectingRef.current = false;
         setupCompleteRef.current = false;
         stopMicCapture();
         wsRef.current = null;
-        setStatus((cur) => (cur === "error" ? "error" : "idle"));
+        if (ev.code !== 1000 && ev.code !== 1005 && !isStandbyRef.current) {
+          const reason = ev.reason ? ` (${ev.reason.slice(0, 90)})` : ` (code ${ev.code})`;
+          setError(`Voice disconnected${reason}. Click mic to reconnect.`);
+          updateStatus("error");
+        } else {
+          setStatus((cur) => (cur === "error" ? "error" : "idle"));
+        }
       };
     } catch (err) {
       connectingRef.current = false;
@@ -924,16 +1591,64 @@ export function useGeminiLiveVoice(opts: UseGeminiLiveVoiceOptions) {
     executeLiveToolCall,
     flushPlaybackQueue,
     memoryMd,
+    pushWindowContextToSession,
     soulMd,
     startMicCapture,
     stopMicCapture,
     updateStatus,
+    wasJustExecutedLocally,
   ]);
+
+  /**
+   * P1 Warm Standby: pauses mic audio & signals `audioStreamEnd` while keeping the
+   * `gemini-live-1` WebSocket warm so the next `Ctrl+Space` listens in < 50 ms!
+   * Auto-sleeps cleanly after 4 minutes hidden.
+   */
+  const pauseListening = useCallback(() => {
+    isStandbyRef.current = true;
+    setMicLevel(0);
+    setLatestUserTranscript("");
+    flushPlaybackQueue();
+
+    if (micStreamRef.current) {
+      for (const track of micStreamRef.current.getTracks()) {
+        track.enabled = false;
+      }
+    }
+    if (wsRef.current?.readyState === WebSocket.OPEN && setupCompleteRef.current) {
+      try {
+        wsRef.current.send(JSON.stringify({ realtimeInput: { audioStreamEnd: true } }));
+      } catch {
+        // ignore
+      }
+    }
+
+    if (standbyTimerRef.current !== null) {
+      window.clearTimeout(standbyTimerRef.current);
+    }
+    standbyTimerRef.current = window.setTimeout(() => {
+      standbyTimerRef.current = null;
+      if (isStandbyRef.current) {
+        disconnect();
+        warmUpToken();
+      }
+    }, STANDBY_IDLE_TEARDOWN_MS);
+  }, [disconnect, flushPlaybackQueue, warmUpToken]);
+
+  /** Resumes instantly (< 15 ms) if warm socket is open, else connects via pre-minted token. */
+  const resumeListening = useCallback(async () => {
+    await connect();
+  }, [connect]);
 
   const toggleMute = useCallback(() => {
     setIsMuted((prev) => {
       const next = !prev;
       isMutedRef.current = next;
+      if (micStreamRef.current && !isStandbyRef.current) {
+        for (const track of micStreamRef.current.getTracks()) {
+          track.enabled = !next;
+        }
+      }
       if (next && wsRef.current?.readyState === WebSocket.OPEN) {
         wsRef.current.send(
           JSON.stringify({ realtimeInput: { audioStreamEnd: true } })
@@ -943,22 +1658,33 @@ export function useGeminiLiveVoice(opts: UseGeminiLiveVoiceOptions) {
     });
   }, []);
 
-  const sendTextTurn = useCallback((text: string) => {
-    const clean = text.trim();
-    if (!clean || wsRef.current?.readyState !== WebSocket.OPEN || !setupCompleteRef.current) {
-      return;
-    }
-    appendTranscript("user", clean);
-    wsRef.current.send(
-      JSON.stringify({
-        realtimeInput: { text: clean },
-      })
-    );
-  }, [appendTranscript]);
+  const sendTextTurn = useCallback(
+    (text: string) => {
+      const clean = text.trim();
+      if (!clean || wsRef.current?.readyState !== WebSocket.OPEN || !setupCompleteRef.current) {
+        return;
+      }
+      appendTranscript("user", clean);
+      wsRef.current.send(
+        JSON.stringify({
+          realtimeInput: { text: clean },
+        })
+      );
+    },
+    [appendTranscript]
+  );
 
-  // Change-gated tab vision streaming (<= 1 FPS, only when Eyes frame actually changed!)
+  // Sync active window changes dynamically into the live session
+  useEffect(() => {
+    if (!isStandbyRef.current) {
+      pushWindowContextToSession(false);
+    }
+  }, [activeWindow, openWindows, extensionConnected, pushWindowContextToSession]);
+
+  // Change-gated desktop / tab vision streaming (<= 1 FPS, paused while hidden/standby!)
   useEffect(() => {
     if (
+      isStandbyRef.current ||
       !liveFrameBase64 ||
       !liveFrameUpdatedAt ||
       wsRef.current?.readyState !== WebSocket.OPEN ||
@@ -1015,6 +1741,9 @@ export function useGeminiLiveVoice(opts: UseGeminiLiveVoiceOptions) {
     error,
     connect,
     disconnect,
+    pauseListening,
+    resumeListening,
+    warmUpToken,
     toggleMute,
     toggleSpeakReplies,
     sendTextTurn,

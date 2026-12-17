@@ -148,6 +148,14 @@ export async function listOsWindowsViaBridge(): Promise<OsBridgeWindowInfo[]> {
   return data?.windows ?? [];
 }
 
+export async function getActiveOsWindowViaBridge(): Promise<OsBridgeWindowInfo | null> {
+  const data = await requestOsBridge<{
+    activeWindow?: OsBridgeWindowInfo | null;
+    windows?: OsBridgeWindowInfo[];
+  }>("/windows", "GET", undefined, 800);
+  return data?.activeWindow ?? data?.windows?.[0] ?? null;
+}
+
 export async function focusOsWindowViaBridge(opts: {
   hwnd?: number;
   title?: string;
@@ -188,23 +196,48 @@ export async function backgroundTypeOsViaBridge(opts: {
 export async function driveClickOsViaBridge(opts: {
   x: number;
   y: number;
+  normalized?: boolean;
   button?: "left" | "right" | "double";
   click?: boolean;
   label?: string;
+  targetHwnd?: number;
+  targetTitle?: string;
 }): Promise<OsBridgeDriveResult | null> {
   return requestOsBridge<OsBridgeDriveResult>("/drive/click", "POST", opts);
 }
 
+export async function resumeOsEngineViaBridge(): Promise<void> {
+  await requestOsBridge("/resume", "POST", {});
+}
+
 export async function driveTypeOsViaBridge(
-  text: string
+  text: string,
+  target?: { targetHwnd?: number; targetTitle?: string }
 ): Promise<OsBridgeDriveResult | null> {
-  return requestOsBridge<OsBridgeDriveResult>("/drive/type", "POST", { text });
+  return requestOsBridge<OsBridgeDriveResult>("/drive/type", "POST", {
+    text,
+    ...target,
+  });
 }
 
 export async function driveHotkeyOsViaBridge(
-  combo: string
+  combo: string,
+  target?: { targetHwnd?: number; targetTitle?: string }
 ): Promise<OsBridgeDriveResult | null> {
-  return requestOsBridge<OsBridgeDriveResult>("/drive/hotkey", "POST", { combo });
+  return requestOsBridge<OsBridgeDriveResult>("/drive/hotkey", "POST", {
+    combo,
+    ...target,
+  });
+}
+
+export async function driveScrollOsViaBridge(
+  deltaY: number,
+  target?: { targetHwnd?: number; targetTitle?: string }
+): Promise<OsBridgeDriveResult | null> {
+  return requestOsBridge<OsBridgeDriveResult>("/drive/scroll", "POST", {
+    deltaY,
+    ...target,
+  });
 }
 
 export async function captureOsScreenViaBridge(opts?: {
@@ -212,7 +245,7 @@ export async function captureOsScreenViaBridge(opts?: {
   force?: boolean;
 }): Promise<OsBridgeCaptureResult | null> {
   return requestOsBridge<OsBridgeCaptureResult>("/capture", "POST", {
-    maxWidth: opts?.maxWidth ?? 1280,
+    maxWidth: opts?.maxWidth ?? 1024,
     force: opts?.force ?? false,
   });
 }

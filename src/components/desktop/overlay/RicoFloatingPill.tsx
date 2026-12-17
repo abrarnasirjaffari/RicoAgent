@@ -20,14 +20,19 @@ import {
   X,
 } from "lucide-react";
 import type { LiveControlSessionSnapshot } from "@/lib/live/types";
+import type { ManagedTaskSnapshot } from "@/lib/live/task-hub";
 import { useGeminiLiveVoice } from "@/components/desktop/useGeminiLiveVoice";
 import { isTauriDesktopRuntime } from "@/components/desktop/vaultClient";
 import {
+  executeDirectOsAction,
+  osCaptureScreen,
+  osGetActiveWindow,
   osGetStatus,
-  osLaunchApp,
+  osListWindows,
   osSetCursorSpeed,
   osTriggerEmergencyStop,
-  parseDirectOsAppCommand,
+  parseDirectOsActionCommand,
+  type DesktopWindowInfo,
   type OsCursorSpeed,
 } from "./osControlClient";
 import {
@@ -86,7 +91,13 @@ const ANSWER_THEME_STYLES: Record<
 const WAVE_WEIGHTS = [0.42, 0.78, 1.0, 0.72, 0.45];
 
 function looksLikeBrowserOrActionGoal(text: string): boolean {
-  return /\b(open|go to|visit|navigate|click|scroll|search|fill|apply|type|press|message|whatsapp|canva|stripe|aws|gmail|tab|reload|back|submit|buy|checkout)\b/i.test(
+  return /\b(open|go to|visit|navigate|click|scroll|search|fill|apply|type|press|message|whatsapp|canva|stripe|aws|gmail|tab|reload|back|submit|buy|checkout|update|change|style|format|font|bold|italic|color|colour|size|align|center|heading|attractive|prettier|design|export|download|insert|delete|select|write|paragraph)\b/i.test(
+    text
+  );
+}
+
+function looksLikeVisualScreenEditGoal(text: string): boolean {
+  return /\b(font|bold|italic|underline|color|colour|style|format|attractive|prettier|heading|size|align|center|spacing|bullet|highlight|export|download|share|click|button|dropdown|menu|toolbar|slide|slides|presentation|deck|doc|paragraph|select|rename|from\s+scratch|blank)\b/i.test(
     text
   );
 }
@@ -96,7 +107,12 @@ function looksLikeMultiStepPlanGoal(text: string): boolean {
   if (/\bwhats\s?app\b/i.test(clean) && /\b(message|write|send|text|say)\b/i.test(clean)) {
     return true;
   }
-  if (/\bcanva\b/i.test(clean)) return true;
+  if (
+    /\bcanva\b/i.test(clean) &&
+    !/\b(from\s+scratch|blank|empty|no\s+template|without\s+template)\b/i.test(clean)
+  ) {
+    return true;
+  }
   if (/\b(open|launch|go to)\b.+\b(and|then|,)\b/i.test(clean)) return true;
   return false;
 }
@@ -129,12 +145,50 @@ export function RicoFloatingPill() {
     useState<OverlayPendingMessage | null>(null);
   const [msgCountdown, setMsgCountdown] = useState<number>(0);
   const [planRunning, setPlanRunning] = useState(false);
+  const [managedTasks, setManagedTasks] = useState<ManagedTaskSnapshot[]>([]);
+  const [pillVisible, setPillVisible] = useState(false);
+  const [activeWindow, setActiveWindow] = useState<DesktopWindowInfo | null>(null);
+  const [openWindows, setOpenWindows] = useState<DesktopWindowInfo[]>([]);
+  const [liveDesktopFrame, setLiveDesktopFrame] = useState<{
+    base64: string;
+    updatedAt: number;
+    screenWidth: number;
+    screenHeight: number;
+  } | null>(null);
 
   const inputRef = useRef<HTMLInputElement | null>(null);
   const lastEscRef = useRef<number>(0);
   const autoConnectedOnceRef = useRef(false);
   const lastToolResultAtRef = useRef<number>(0);
   const [answerHovered, setAnswerHovered] = useState(false);
+
+  const refreshDesktopContext = useCallback(
+    async (opts?: { forceFrame?: boolean; knownActive?: DesktopWindowInfo | null }) => {
+      if (opts?.knownActive) {
+        setActiveWindow(opts.knownActive);
+      }
+      const [wins, aw, shot] = await Promise.all([
+        osListWindows().catch(() => [] as DesktopWindowInfo[]),
+        opts?.knownActive ? Promise.resolve(opts.knownActive) : osGetActiveWindow().catch(() => null),
+        osCaptureScreen({ maxWidth: 960, force: Boolean(opts?.forceFrame) }).catch(() => null),
+      ]);
+      if (wins.length > 0) setOpenWindows(wins);
+      if (aw) {
+        setActiveWindow(aw);
+      } else if (wins.length > 0) {
+        setActiveWindow(wins.find((w) => w.is_foreground) ?? wins[0]);
+      }
+      if (shot?.ok && shot.base64) {
+        setLiveDesktopFrame({
+          base64: shot.base64,
+          updatedAt: Date.now(),
+          screenWidth: shot.screen_width || 1920,
+          screenHeight: shot.screen_height || 1080,
+        });
+      }
+    },
+    []
+  );
 
   useEffect(() => {
     document.documentElement.classList.add("rico-overlay-transparent");
@@ -174,10 +228,18 @@ export function RicoFloatingPill() {
     };
   }, []);
 
-  // Live voice hook (gemini-live-1, real mic level + live heard transcript + OS open_app & PC planner tools)
+  // Live voice hook (gemini-live-1, warm standby, AudioWorklet, active window + change-gated Eyes)
   const liveVoice = useGeminiLiveVoice({
     memoryMd: "",
     soulMd: "",
+    liveFrameBase64: liveDesktopFrame?.base64 ?? null,
+    liveFrameUpdatedAt: liveDesktopFrame?.updatedAt ?? null,
+    activeWindow,
+    openWindows,
+    screenSize: liveDesktopFrame
+      ? { width: liveDesktopFrame.screenWidth, height: liveDesktopFrame.screenHeight }
+      : null,
+    extensionConnected,
     onUserTranscript: (spoken) => {
       setHeardText(spoken);
       setAnswerText(null);
@@ -199,7 +261,14 @@ export function RicoFloatingPill() {
       setAnswerText(summary);
       setStepSummary(null);
       setLatencyMs(null);
-      if (toolName === "open_app") {
+      if (
+        toolName === "open_app" ||
+        toolName === "press_hotkey" ||
+        toolName === "scroll_screen" ||
+        toolName === "focus_window" ||
+        toolName === "type_text" ||
+        toolName === "click_at"
+      ) {
         setCostLabel("Local OS");
       }
       setStatus("idle");
@@ -211,12 +280,30 @@ export function RicoFloatingPill() {
     },
   });
 
-  const { connect: connectVoice, disconnect: disconnectVoice } = liveVoice;
+  const {
+    disconnect: disconnectVoice,
+    pauseListening,
+    resumeListening,
+    warmUpToken,
+  } = liveVoice;
 
-  // Auto-start listening immediately when summoned via Ctrl+Space inside Tauri,
-  // and cleanly disconnect the microphone whenever the pill is hidden!
+  // Pre-warm a 1-slot ephemeral token on mount so first Ctrl+Space connects in < 2 ms!
   useEffect(() => {
-    if (!isTauriDesktopRuntime()) return;
+    warmUpToken();
+  }, [warmUpToken]);
+
+  // Auto-start / instant warm-resume listening on Ctrl+Space inside Tauri,
+  // and enter warm standby (muted mic, open socket) when hidden!
+  useEffect(() => {
+    if (!isTauriDesktopRuntime()) {
+      setPillVisible(true);
+      if (!autoConnectedOnceRef.current) {
+        autoConnectedOnceRef.current = true;
+        void refreshDesktopContext({ forceFrame: true });
+        void resumeListening();
+      }
+      return;
+    }
 
     let disposed = false;
     const unlisteners: Array<() => void> = [];
@@ -232,26 +319,34 @@ export function RicoFloatingPill() {
         const visibleNow = await getCurrentWindow().isVisible().catch(() => false);
         if (!disposed && visibleNow && !autoConnectedOnceRef.current) {
           autoConnectedOnceRef.current = true;
-          void connectVoice();
+          setPillVisible(true);
+          void refreshDesktopContext({ forceFrame: true });
+          void resumeListening();
         }
 
-        const uVis = await listen<{ visible?: boolean }>(
-          "rico://overlay-visibility",
-          (ev) => {
-            if (ev.payload?.visible) {
-              autoConnectedOnceRef.current = true;
-              setShowMoreMenu(false);
-              setShowAppNotes(false);
-              setTypingMode(false);
-              setHeardText(null);
-              void connectVoice();
-            } else {
-              disconnectVoice();
-              setShowMoreMenu(false);
-              setShowAppNotes(false);
-            }
+        const uVis = await listen<{
+          visible?: boolean;
+          activeWindow?: DesktopWindowInfo | null;
+        }>("rico://overlay-visibility", (ev) => {
+          if (ev.payload?.visible) {
+            autoConnectedOnceRef.current = true;
+            setPillVisible(true);
+            setShowMoreMenu(false);
+            setShowAppNotes(false);
+            setTypingMode(false);
+            setHeardText(null);
+            void refreshDesktopContext({
+              forceFrame: true,
+              knownActive: ev.payload.activeWindow ?? null,
+            });
+            void resumeListening();
+          } else {
+            setPillVisible(false);
+            pauseListening();
+            setShowMoreMenu(false);
+            setShowAppNotes(false);
           }
-        );
+        });
 
         const uStop = await listen("rico://emergency-stop", () => {
           setPlanRunning(false);
@@ -290,7 +385,23 @@ export function RicoFloatingPill() {
         }
       }
     };
-  }, [connectVoice, disconnectVoice]);
+  }, [disconnectVoice, pauseListening, refreshDesktopContext, resumeListening]);
+
+  // Change-gated <= 1 FPS live desktop frame + active window sync ONLY while pill is visible & active
+  useEffect(() => {
+    if (!pillVisible) return;
+    if (liveVoice.status !== "connected" && liveVoice.status !== "speaking") return;
+    let cancelled = false;
+    const tick = async () => {
+      if (cancelled) return;
+      await refreshDesktopContext({ forceFrame: false });
+    };
+    const timer = window.setInterval(() => void tick(), 1150);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [liveVoice.status, pillVisible, refreshDesktopContext]);
 
   // Focus text input automatically whenever typing mode opens
   useEffect(() => {
@@ -326,80 +437,86 @@ export function RicoFloatingPill() {
     });
   }, []);
 
-  // Poll active Continuous 20–50 Step Streaming Planner while running
+  // Stream live updates from Continuous 20–50 Step Streaming Planner via SSE (0 ms lag!)
   useEffect(() => {
     if (!planRunning) return;
-    let cancelled = false;
-    const poll = async () => {
-      try {
-        const res = await fetch("/api/desktop/live/plan", { cache: "no-store" });
-        if (!res.ok || cancelled) return;
-        const data = (await res.json()) as {
-          ok?: boolean;
-          plan?: {
-            status: string;
-            currentStep: number;
-            maxSteps: number;
-            lastMessage: string;
-            totalCostUsd: number;
-            extensionConnected: boolean;
-            pendingMessage: OverlayPendingMessage | null;
-            pendingApproval: {
-              id: string;
-              title: string;
-              reason: string;
-              category: string;
-            } | null;
-          };
-        };
-        const p = data.plan;
-        if (!p || cancelled) return;
+    let closed = false;
 
-        setExtensionConnected(p.extensionConnected);
-        if (p.totalCostUsd > 0) {
-          setCostLabel(`$${p.totalCostUsd.toFixed(4)} est.`);
-        }
+    const applyPlanSnapshot = (p: {
+      status: string;
+      currentStep: number;
+      maxSteps: number;
+      lastMessage: string;
+      totalCostUsd: number;
+      extensionConnected: boolean;
+      pendingMessage: OverlayPendingMessage | null;
+      pendingApproval: {
+        id: string;
+        title: string;
+        reason: string;
+        category: string;
+      } | null;
+    }) => {
+      if (closed) return;
+      setExtensionConnected(p.extensionConnected);
+      if (p.totalCostUsd > 0) {
+        setCostLabel(`$${p.totalCostUsd.toFixed(4)} est.`);
+      }
 
-        if (p.status === "running") {
-          setStatus("acting");
-          setStepSummary(`Step ${p.currentStep}/${p.maxSteps} · ${p.lastMessage}`);
-        } else if (p.status === "paused_message" && p.pendingMessage) {
-          setPlanRunning(false);
-          setPendingMessage(p.pendingMessage);
-          setMsgCountdown(p.pendingMessage.totalSeconds || 3);
-          setStatus("idle");
-          setStepSummary(null);
-          void emitOverlayDraw({ type: "drive_status", active: false });
-        } else if (p.status === "paused_safety" && p.pendingApproval) {
-          setPlanRunning(false);
-          setPendingApproval({
-            id: p.pendingApproval.id,
-            title: p.pendingApproval.title,
-            detail: p.pendingApproval.reason,
-            riskLevel:
-              p.pendingApproval.category === "sensitive_credential"
-                ? "credential"
-                : p.pendingApproval.category === "destructive_action"
-                  ? "destructive"
-                  : "financial",
-          });
-          setStatus("approval");
-          setStepSummary(null);
-        } else {
-          setPlanRunning(false);
-          setStatus(p.status === "error" ? "error" : "idle");
-          setStepSummary(null);
-          setAnswerText(p.lastMessage);
-          void emitOverlayDraw({ type: "drive_status", active: false });
-        }
-      } catch {
-        // ignore poll blip
+      if (p.status === "running") {
+        setStatus("acting");
+        setStepSummary(`Step ${p.currentStep}/${p.maxSteps} · ${p.lastMessage}`);
+      } else if (p.status === "paused_message" && p.pendingMessage) {
+        setPlanRunning(false);
+        setPendingMessage(p.pendingMessage);
+        setMsgCountdown(p.pendingMessage.totalSeconds || 3);
+        setStatus("idle");
+        setStepSummary(null);
+        void emitOverlayDraw({ type: "drive_status", active: false });
+      } else if (p.status === "paused_safety" && p.pendingApproval) {
+        setPlanRunning(false);
+        setPendingApproval({
+          id: p.pendingApproval.id,
+          title: p.pendingApproval.title,
+          detail: p.pendingApproval.reason,
+          riskLevel:
+            p.pendingApproval.category === "sensitive_credential"
+              ? "credential"
+              : p.pendingApproval.category === "destructive_action"
+                ? "destructive"
+                : "financial",
+        });
+        setStatus("approval");
+        setStepSummary(null);
+      } else {
+        setPlanRunning(false);
+        setStatus(p.status === "error" ? "error" : "idle");
+        setStepSummary(null);
+        setAnswerText(p.lastMessage);
+        void emitOverlayDraw({ type: "drive_status", active: false });
       }
     };
-    const timer = window.setInterval(() => void poll(), 350);
+
+    const es = new EventSource("/api/desktop/live/plan?stream=1");
+    es.onmessage = (ev) => {
+      try {
+        const data = JSON.parse(ev.data) as {
+          plan?: Parameters<typeof applyPlanSnapshot>[0];
+        };
+        if (data.plan) {
+          applyPlanSnapshot(data.plan);
+        }
+      } catch {
+        // ignore malformed chunk
+      }
+    };
+    es.onerror = () => {
+      es.close();
+    };
+
     return () => {
-      cancelled = true;
-      window.clearInterval(timer);
+      closed = true;
+      es.close();
     };
   }, [planRunning]);
 
@@ -457,12 +574,54 @@ export function RicoFloatingPill() {
     return () => window.clearTimeout(timer);
   }, [answerText, answerHovered, status]);
 
+  // Subscribe to Rico's Real-Time Parallel Multi-Task Hub via SSE (0 ms lag!)
+  const prevTaskStatusRef = useRef<Record<string, string>>({});
+  useEffect(() => {
+    const es = new EventSource("/api/desktop/live/tasks?stream=1");
+    es.onmessage = (ev) => {
+      try {
+        const snap = JSON.parse(ev.data) as {
+          tasks?: ManagedTaskSnapshot[];
+          runningCount?: number;
+          queuedCount?: number;
+        };
+        const list = snap.tasks ?? [];
+        setManagedTasks(list);
+
+        // Surface freshly completed/errored task summaries automatically
+        for (const t of list) {
+          const prev = prevTaskStatusRef.current[t.id];
+          if (
+            (prev === "running" || prev === "queued") &&
+            (t.status === "completed" || t.status === "error") &&
+            t.resultSummary
+          ) {
+            setAnswerText(t.resultSummary);
+            setStatus(t.status === "error" ? "error" : "idle");
+          }
+          prevTaskStatusRef.current[t.id] = t.status;
+        }
+      } catch {
+        // ignore malformed chunk
+      }
+    };
+    return () => {
+      es.close();
+    };
+  }, []);
+
+  const activeManagedTasks = managedTasks.filter(
+    (t) => t.status === "running" || t.status === "queued"
+  );
+
   // Dynamically size & keep the native Tauri pill window compact and centered
   useEffect(() => {
+    const hasTaskStack = activeManagedTasks.length > 0;
     const needsWide =
       typingMode ||
       showMoreMenu ||
       showAppNotes ||
+      hasTaskStack ||
       Boolean(pendingApproval) ||
       Boolean(pendingMessage) ||
       Boolean(answerText);
@@ -480,7 +639,9 @@ export function RicoFloatingPill() {
       targetHeight = 226;
     } else if (answerText) {
       const lines = Math.min(5, Math.ceil(answerText.length / 60));
-      targetHeight = 148 + lines * 18;
+      targetHeight = 148 + lines * 18 + (hasTaskStack ? Math.min(3, activeManagedTasks.length) * 38 + 20 : 0);
+    } else if (hasTaskStack) {
+      targetHeight = 96 + Math.min(4, activeManagedTasks.length) * 38;
     } else if (liveVoice.error && !typingMode) {
       targetHeight = 122;
     } else if (stepSummary && status !== "idle") {
@@ -489,6 +650,7 @@ export function RicoFloatingPill() {
 
     void resizeOverlayPill(targetWidth, targetHeight);
   }, [
+    activeManagedTasks.length,
     answerText,
     liveVoice.error,
     pendingApproval,
@@ -521,6 +683,16 @@ export function RicoFloatingPill() {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ action: "stop" }),
     }).catch(() => {});
+    void fetch("/api/desktop/live/visual-act", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ mode: "stop" }),
+    }).catch(() => {});
+    void fetch("/api/desktop/live/tasks", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ action: "stop" }),
+    }).catch(() => {});
     setAnswerText("Stopped.");
   }, [liveVoice]);
 
@@ -539,11 +711,12 @@ export function RicoFloatingPill() {
   }, [liveVoice]);
 
   const handleHide = useCallback(() => {
-    liveVoice.disconnect();
+    setPillVisible(false);
+    pauseListening();
     setShowMoreMenu(false);
     setShowAppNotes(false);
     void hideLiveOverlay();
-  }, [liveVoice]);
+  }, [pauseListening]);
 
   // Keyboard shortcuts:
   // - Ctrl+D toggles Voice/Mute
@@ -629,13 +802,11 @@ export function RicoFloatingPill() {
 
     if (mode === "guide") {
       setStatus("guiding");
-      setStepSummary("Finding where to point…");
+      setStepSummary("Locating exact button on screen…");
       setInkActive(true);
 
-      const screenW = typeof window !== "undefined" ? window.screen.availWidth || 1440 : 1440;
-      const screenH = typeof window !== "undefined" ? window.screen.availHeight || 900 : 900;
-      const targetX = Math.round(screenW * 0.56);
-      const targetY = Math.round(screenH * 0.34);
+      const screenW = typeof window !== "undefined" ? window.screen.availWidth || 1366 : 1366;
+      const screenH = typeof window !== "undefined" ? window.screen.availHeight || 768 : 768;
 
       void emitOverlayDraw({
         type: "drive_status",
@@ -643,24 +814,58 @@ export function RicoFloatingPill() {
         mode: "guide",
         label: "Rico Guide Mode · Visual hints only",
       });
-      void emitOverlayDraw({
-        type: "guide_circle",
-        x: targetX,
-        y: targetY,
-        radius: 44,
-        color: "amber",
-        label: "Step 1",
-        durationMs: 12000,
-      });
-      void emitOverlayDraw({
-        type: "guide_arrow",
-        fromX: targetX - 135,
-        fromY: targetY - 82,
-        toX: targetX - 46,
-        toY: targetY - 22,
-        color: "amber",
-        durationMs: 12000,
-      });
+
+      // Run pixel-accurate 1280px button grounding in parallel with short text tip!
+      const locatePromise = fetch("/api/desktop/live/visual-act", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          mode: "locate_only",
+          target: text,
+          windowTitle: activeWindow?.title,
+        }),
+      })
+        .then((r) => (r.ok ? r.json() : null))
+        .then(
+          (loc: {
+            found?: boolean;
+            label?: string;
+            box?: { cxNorm: number; cyNorm: number };
+          } | null) => {
+            const targetX =
+              loc?.found && loc.box
+                ? Math.round((loc.box.cxNorm / 1000) * screenW)
+                : Math.round(screenW * 0.52);
+            const targetY =
+              loc?.found && loc.box
+                ? Math.round((loc.box.cyNorm / 1000) * screenH)
+                : Math.round(screenH * 0.34);
+
+            void emitOverlayDraw({
+              type: "guide_circle",
+              x: targetX,
+              y: targetY,
+              radius: 36,
+              color: "amber",
+              label: loc?.found && loc.label ? loc.label : "Click here",
+              durationMs: 12000,
+            });
+            void emitOverlayDraw({
+              type: "guide_arrow",
+              fromX: Math.max(24, targetX - 115),
+              fromY: Math.max(84, targetY + (targetY < 160 ? 85 : -75)),
+              toX: targetX - 38,
+              toY: targetY + (targetY < 160 ? 22 : -18),
+              color: "amber",
+              durationMs: 12000,
+            });
+            return { targetX, targetY };
+          }
+        )
+        .catch(() => ({
+          targetX: Math.round(screenW * 0.52),
+          targetY: Math.round(screenH * 0.34),
+        }));
 
       try {
         const res = await fetch("/api/desktop/chat", {
@@ -669,22 +874,60 @@ export function RicoFloatingPill() {
           body: JSON.stringify({
             message: `[GUIDE MODE — Reply in 1–2 super short actionable sentences explaining where to click without doing it]: ${text}`,
             spaceName: "Live Guide",
-            settings: { mainModel: "Gemini 4 Hydrogen (Free Tier)" },
+            stream: true,
+            fastPill: true,
+            settings: { mainModel: "Gemini 3.5 Flash Lite" },
           }),
         });
-        const data = (await res.json()) as { reply?: string };
-        const reply =
-          data.reply?.trim() || "Follow the amber ring on screen.";
-        setLatencyMs(Math.round(performance.now() - t0));
-        setAnswerText(reply);
+        let reply = "";
+        if (res.ok && res.headers.get("content-type")?.includes("text/event-stream") && res.body) {
+          const reader = res.body.getReader();
+          const decoder = new TextDecoder();
+          let buf = "";
+          let firstTokenMarked = false;
+          while (true) {
+            const { value, done } = await reader.read();
+            if (done) break;
+            buf += decoder.decode(value, { stream: true });
+            const lines = buf.split("\n");
+            buf = lines.pop() ?? "";
+            for (const line of lines) {
+              const trimmed = line.trim();
+              if (!trimmed.startsWith("data:")) continue;
+              try {
+                const ev = JSON.parse(trimmed.slice(5).trim()) as { delta?: string; reply?: string };
+                if (ev.delta) {
+                  if (!firstTokenMarked) {
+                    firstTokenMarked = true;
+                    setLatencyMs(Math.round(performance.now() - t0));
+                    setStepSummary(null);
+                  }
+                  reply += ev.delta;
+                  setAnswerText(reply);
+                } else if (ev.reply) {
+                  reply = ev.reply;
+                }
+              } catch {
+                // ignore
+              }
+            }
+          }
+        } else {
+          const data = (await res.json()) as { reply?: string };
+          reply = data.reply?.trim() || "";
+        }
+        const finalReply = reply.trim() || "Follow the amber ring on screen.";
+        const { targetX, targetY } = await locatePromise;
+        if (!reply) setLatencyMs(Math.round(performance.now() - t0));
+        setAnswerText(finalReply);
         setStepSummary(null);
         setStatus("idle");
         void emitOverlayDraw({
           type: "guide_note",
-          x: Math.min(screenW - 350, targetX + 62),
-          y: Math.max(96, targetY - 28),
+          x: Math.min(screenW - 350, targetX + 54),
+          y: Math.max(96, targetY - 24),
           title: "Rico Guide",
-          text: reply,
+          text: finalReply,
           theme: answerTheme,
           durationMs: 12000,
         });
@@ -695,20 +938,27 @@ export function RicoFloatingPill() {
       return;
     }
 
-    // Act Mode: 0 ms native Whole-PC App Launcher ("open chrome", "open whatsapp", "open excel", etc.)
-    const directOsApp = parseDirectOsAppCommand(text);
-    if (directOsApp) {
+    // Act Mode: 0 ms Local OS & Active-Browser-Profile Router
+    // Handles "in this profile open new tab", "close tab", "go back", "scroll down",
+    // "open chrome", "open youtube.com" directly in < 25 ms — NEVER spawning Playwright Chrome!
+    const directAction = parseDirectOsActionCommand(text, {
+      activeWindow,
+      openWindows,
+      extensionConnected,
+    });
+    if (directAction) {
       setStatus("acting");
-      setStepSummary(`Opening ${directOsApp.app}…`);
-      const launchRes = await osLaunchApp(directOsApp.app, directOsApp.arg);
-      if (launchRes) {
-        setLatencyMs(Math.round(performance.now() - t0));
-        setCostLabel("Local OS");
-        setAnswerText(launchRes.message);
-        setStatus(launchRes.ok ? "idle" : "error");
-        setStepSummary(null);
-        return;
-      }
+      setStepSummary(directAction.summary);
+      const actRes = await executeDirectOsAction(directAction, {
+        activeWindow,
+        openWindows,
+      });
+      setLatencyMs(Math.round(performance.now() - t0));
+      setCostLabel("Local OS");
+      setAnswerText(actRes.message);
+      setStatus(actRes.ok ? "idle" : "error");
+      setStepSummary(null);
+      return;
     }
 
     // Live Mid-Task Steering
@@ -769,6 +1019,52 @@ export function RicoFloatingPill() {
       } catch {
         setStatus("error");
         setAnswerText("Could not connect to local streaming planner.");
+      }
+      return;
+    }
+
+    // Visual Desktop & Active-Window Closed-Loop Agent (NON-BLOCKING Multi-Task Dispatch!)
+    // Dispatches immediately (< 10 ms) so you can keep typing/talking/running parallel tasks!
+    const shouldUseVisualLoop =
+      looksLikeVisualScreenEditGoal(text) ||
+      (!extensionConnected && looksLikeBrowserOrActionGoal(text));
+
+    if (shouldUseVisualLoop) {
+      setStatus("acting");
+      setAnswerText(null);
+      try {
+        const res = await fetch("/api/desktop/live/tasks", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            action: "start",
+            kind: "visual",
+            goal: text,
+            maxSteps: 12,
+            windowTitle: activeWindow?.title,
+          }),
+        });
+        const data = (await res.json().catch(() => ({}))) as {
+          ok?: boolean;
+          task?: ManagedTaskSnapshot;
+          activeCount?: number;
+          error?: string;
+        };
+        setLatencyMs(Math.round(performance.now() - t0));
+        setCostLabel("Multi-Task");
+        if (!res.ok || !data.ok) {
+          setStatus("error");
+          setAnswerText(data.error || "Could not start visual task.");
+        } else {
+          setStatus("idle");
+          setStepSummary(null);
+        }
+      } catch (err) {
+        setStatus("error");
+        setStepSummary(null);
+        setAnswerText(
+          err instanceof Error ? err.message : "Could not dispatch visual task."
+        );
       }
       return;
     }
@@ -886,22 +1182,74 @@ export function RicoFloatingPill() {
       return;
     }
 
-    // Crisp Text-First Answer (Gemini 4 Hydrogen)
+    // Crisp Streaming Text-First Answer (SSE + MINIMAL thinking / Flash Lite -> ~250–400 ms TTFT)
     try {
       const res = await fetch("/api/desktop/chat", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           message: text,
-          spaceName: "Floating Pill",
-          settings: { mainModel: "Gemini 4 Hydrogen (Free Tier)" },
+          spaceName: activeWindow ? `Floating Pill · ${activeWindow.title}` : "Floating Pill",
+          stream: true,
+          fastPill: true,
+          settings: { mainModel: "Gemini 3.5 Flash Lite" },
         }),
       });
-      const data = (await res.json()) as { reply?: string };
-      setLatencyMs(Math.round(performance.now() - t0));
-      setAnswerText(data.reply?.trim() || "Ready.");
-      setStatus("idle");
-      setStepSummary(null);
+      if (res.ok && res.headers.get("content-type")?.includes("text/event-stream") && res.body) {
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let buf = "";
+        let acc = "";
+        let firstToken = false;
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buf += decoder.decode(value, { stream: true });
+          const lines = buf.split("\n");
+          buf = lines.pop() ?? "";
+          for (const line of lines) {
+            const trimmed = line.trim();
+            if (!trimmed.startsWith("data:")) continue;
+            try {
+              const ev = JSON.parse(trimmed.slice(5).trim()) as {
+                delta?: string;
+                reply?: string;
+                provider?: string;
+              };
+              if (ev.delta) {
+                if (!firstToken) {
+                  firstToken = true;
+                  setLatencyMs(Math.round(performance.now() - t0));
+                  setStepSummary(null);
+                }
+                acc += ev.delta;
+                setAnswerText(acc);
+              }
+              if (ev.reply) {
+                acc = ev.reply;
+                setAnswerText(acc);
+              }
+              if (ev.provider) {
+                setCostLabel(ev.provider);
+              }
+            } catch {
+              // ignore partial chunk
+            }
+          }
+        }
+        if (!firstToken) {
+          setLatencyMs(Math.round(performance.now() - t0));
+        }
+        setAnswerText(acc.trim() || "Ready.");
+        setStatus("idle");
+        setStepSummary(null);
+      } else {
+        const data = (await res.json()) as { reply?: string };
+        setLatencyMs(Math.round(performance.now() - t0));
+        setAnswerText(data.reply?.trim() || "Ready.");
+        setStatus("idle");
+        setStepSummary(null);
+      }
     } catch {
       setStatus("error");
       setStepSummary(null);
@@ -949,7 +1297,8 @@ export function RicoFloatingPill() {
     status === "thinking" ||
     status === "acting" ||
     status === "guiding" ||
-    planRunning;
+    planRunning ||
+    activeManagedTasks.length > 0;
 
   const statusRingClass =
     status === "approval"
@@ -967,6 +1316,12 @@ export function RicoFloatingPill() {
 
   // Clean center label in compact Voice Mode
   const voiceCenterLabel = (() => {
+    if (activeManagedTasks.length > 1) {
+      return `${activeManagedTasks.length} tasks running · speak anytime`;
+    }
+    if (activeManagedTasks.length === 1) {
+      return activeManagedTasks[0].stepSummary || activeManagedTasks[0].title;
+    }
     if (isActing && stepSummary) return stepSummary;
     if (liveVoice.status === "connecting") return "Connecting mic…";
     if (liveVoice.status === "error") return "Mic unavailable · click to retry or type";
@@ -983,7 +1338,13 @@ export function RicoFloatingPill() {
         onSubmit={(e) => void handleSubmit(e)}
         style={{ backgroundColor: "rgba(17, 19, 25, 0.96)" }}
         className={`w-full ${
-          typingMode || showMoreMenu || showAppNotes || answerText || pendingApproval || pendingMessage
+          typingMode ||
+          showMoreMenu ||
+          showAppNotes ||
+          activeManagedTasks.length > 0 ||
+          answerText ||
+          pendingApproval ||
+          pendingMessage
             ? "max-w-[524px]"
             : "max-w-[424px]"
         } h-[50px] rounded-full border border-white/15 px-[7px] flex items-center gap-[8px] transition-all duration-200 ${
@@ -1214,6 +1575,60 @@ export function RicoFloatingPill() {
           </button>
         </div>
       </form>
+
+      {/* Active Parallel Multi-Task Stack (Skydive-style non-blocking jobs) */}
+      {activeManagedTasks.length > 0 && !showMoreMenu && !showAppNotes && !pendingApproval && !pendingMessage && (
+        <div
+          style={{ backgroundColor: "rgba(17, 19, 25, 0.95)" }}
+          className="mt-[7px] w-full max-w-[524px] rounded-[14px] border border-white/15 px-[11px] py-[7px] text-white shadow-[0_10px_28px_rgba(0,0,0,0.42)] flex flex-col gap-[5px]"
+        >
+          {activeManagedTasks.slice(0, 4).map((task) => (
+            <div
+              key={task.id}
+              className="flex items-center justify-between gap-[8px] text-[12px]"
+            >
+              <div className="flex items-center gap-[7px] min-w-0">
+                <span
+                  className={`w-[7px] h-[7px] rounded-full shrink-0 ${
+                    task.status === "running"
+                      ? task.lane === "background"
+                        ? "bg-[#34D399] rico-live-dot"
+                        : "bg-[#38BDF8] rico-live-dot"
+                      : "bg-[#FBBF24]"
+                  }`}
+                />
+                <span className="font-semibold text-white/95 truncate max-w-[180px]">
+                  {task.title}
+                </span>
+                <span className="text-white/55 truncate">{task.stepSummary}</span>
+              </div>
+              <div className="flex items-center gap-[5px] shrink-0">
+                <span className="rounded-full bg-white/10 px-[6px] py-[1px] text-[10px] text-white/70">
+                  {task.status === "queued"
+                    ? "Queued"
+                    : task.lane === "background"
+                      ? "Parallel"
+                      : `${task.stepsDone}/${task.maxSteps}`}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    void fetch("/api/desktop/live/tasks", {
+                      method: "POST",
+                      headers: { "Content-Type": "application/json" },
+                      body: JSON.stringify({ action: "stop", taskId: task.id }),
+                    }).catch(() => {});
+                  }}
+                  title="Stop this task"
+                  className="text-white/50 hover:text-white p-[2px] rounded-full hover:bg-white/10 cursor-pointer"
+                >
+                  <X className="w-[12px] h-[12px]" />
+                </button>
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
 
       {/* Voice Error Recovery Strip (clear feedback if mic or API fails) */}
       {liveVoice.error && !typingMode && !showMoreMenu && !pendingApproval && !pendingMessage && !answerText && (

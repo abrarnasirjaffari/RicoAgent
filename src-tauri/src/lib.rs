@@ -107,6 +107,7 @@ pub fn run() {
             os_control::os_launch_app,
             os_control::os_launch_chrome_with_extension,
             os_control::os_list_windows,
+            os_control::os_get_active_window,
             os_control::os_focus_window,
             os_control::os_read_ui_tree,
             os_control::os_background_click,

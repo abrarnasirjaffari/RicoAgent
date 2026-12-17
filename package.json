@@ -35,6 +35,7 @@
     "test:live": "tsx src/lib/live/test.ts",
     "test:live-extension": "tsx src/lib/live/test-extension-bridge.ts",
     "test:planner": "tsx --env-file=.env.local src/lib/live/test-planner.ts",
+    "test:task6": "tsx --env-file=.env.local src/lib/live/test-task6.ts",
     "test:gemini4-live": "tsx --env-file=.env.local src/lib/live/test-gemini4-live.ts",
     "bench:live": "tsx --env-file=.env.local src/lib/live/benchmark-real-world.ts",
     "test:safety": "tsx src/lib/safety/test.ts",

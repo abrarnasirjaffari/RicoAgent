@@ -20,9 +20,79 @@ interface PlanRequestPayload {
   dryRun?: boolean;
 }
 
-export async function GET() {
+export async function GET(req: NextRequest) {
   try {
     const planner = getStreamingPlanner();
+
+    // Instant SSE push stream (?stream=1) — eliminates 350 ms HTTP polling lag!
+    if (req.nextUrl.searchParams.get("stream") === "1") {
+      const encoder = new TextEncoder();
+      let unsubscribe: (() => void) | null = null;
+      let heartbeat: ReturnType<typeof setInterval> | null = null;
+
+      const stream = new ReadableStream({
+        start(controller) {
+          const push = (snap: ReturnType<typeof planner.getSnapshot>) => {
+            try {
+              controller.enqueue(
+                encoder.encode(`data: ${JSON.stringify({ ok: true, plan: snap })}\n\n`)
+              );
+              if (
+                snap.status === "completed" ||
+                snap.status === "stopped" ||
+                snap.status === "error" ||
+                snap.status === "paused_message" ||
+                snap.status === "paused_safety"
+              ) {
+                if (unsubscribe) {
+                  unsubscribe();
+                  unsubscribe = null;
+                }
+                if (heartbeat) {
+                  clearInterval(heartbeat);
+                  heartbeat = null;
+                }
+                controller.close();
+              }
+            } catch {
+              // stream already closed
+            }
+          };
+
+          const initial = planner.getSnapshot();
+          push(initial);
+          if (initial.status === "running" || initial.status === "idle") {
+            unsubscribe = planner.subscribe(push);
+            heartbeat = setInterval(() => {
+              try {
+                controller.enqueue(encoder.encode(": keepalive\n\n"));
+              } catch {
+                // ignore
+              }
+            }, 15000);
+          }
+        },
+        cancel() {
+          if (unsubscribe) {
+            unsubscribe();
+            unsubscribe = null;
+          }
+          if (heartbeat) {
+            clearInterval(heartbeat);
+            heartbeat = null;
+          }
+        },
+      });
+
+      return new Response(stream, {
+        headers: {
+          "Content-Type": "text/event-stream; charset=utf-8",
+          "Cache-Control": "no-cache, no-transform",
+          Connection: "keep-alive",
+        },
+      });
+    }
+
     return NextResponse.json({
       ok: true,
       plan: planner.getSnapshot(),

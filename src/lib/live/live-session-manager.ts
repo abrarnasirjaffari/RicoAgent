@@ -14,6 +14,10 @@ import { captureEyesFrame, locateVisualTargetWithGemini } from "./eyes";
 import { getChromeExtensionBridge } from "./extension-bridge";
 import { decideNextBrowserStep } from "./fast-hands-driver";
 import { getConfiguredGeminiApiKey } from "./gemini-decision-client";
+import {
+  driveHotkeyOsViaBridge,
+  listOsWindowsViaBridge,
+} from "./os-bridge-client";
 import type {
   BrowserSpeedMode,
   BrowserTargetMode,
@@ -1030,6 +1034,76 @@ class LiveControlSessionManager {
     const maxSteps = Math.max(1, Math.min(15, opts.maxSteps ?? 6));
 
     try {
+      // P0 Safeguard: When Chrome Extension is not yet paired and browserTarget is "auto",
+      // handle direct tab/profile hotkey goals ("in this profile open new tab", "close tab",
+      // "reload", "go back") directly on the user's ALREADY-OPEN Chrome window via OS Engine
+      // instead of cold-spawning a separate Playwright Chrome window!
+      if (!this.shouldUseYourChrome() && this.browserTarget === "auto" && !opts.url?.trim()) {
+        const cleanGoal = this.goal
+          .replace(
+            /^(?:please\s+|hey\s+rico[,\s]+|in\s+(?:this|my|the|current)\s+(?:chrome\s+|browser\s+)?(?:profile|window|browser)[,\s]+)+/i,
+            ""
+          )
+          .replace(/\s+in\s+(?:this|my|the|current)\s+(?:chrome\s+|browser\s+)?(?:profile|window|browser)$/i, "")
+          .replace(/[.!?]+$/g, "")
+          .trim()
+          .toLowerCase();
+
+        const openBrowserShortcut: { combo: string; label: string } | null =
+          /^(?:open\s+)?(?:a\s+|another\s+)?new\s+tab$/i.test(cleanGoal)
+            ? { combo: "Ctrl+T", label: "Opened new tab in your open Chrome profile." }
+            : /^close\s+(?:this\s+|the\s+|current\s+)?tab$/i.test(cleanGoal)
+              ? { combo: "Ctrl+W", label: "Closed tab in your open Chrome profile." }
+              : /^(?:reopen|restore)\s+(?:the\s+|last\s+)?(?:closed\s+)?tab$/i.test(cleanGoal)
+                ? { combo: "Ctrl+Shift+T", label: "Reopened closed tab in your Chrome." }
+                : /^(?:reload|refresh)(?:\s+(?:the\s+|this\s+)?(?:page|tab))?$/i.test(cleanGoal)
+                  ? { combo: "Ctrl+R", label: "Reloaded tab in your open Chrome." }
+                  : /^(?:go\s+)?back(?:\s+(?:a\s+)?page)?$/i.test(cleanGoal)
+                    ? { combo: "Alt+Left", label: "Went back in your open Chrome." }
+                    : /^(?:go\s+)?forward(?:\s+(?:a\s+)?page)?$/i.test(cleanGoal)
+                      ? { combo: "Alt+Right", label: "Went forward in your open Chrome." }
+                      : null;
+
+        if (openBrowserShortcut) {
+          const osWindows = await listOsWindowsViaBridge();
+          const chromeWin =
+            osWindows.find((w) =>
+              `${w.process_name} ${w.title}`.toLowerCase().includes("chrome")
+            ) ??
+            osWindows.find((w) =>
+              /\b(msedge|edge|brave|firefox|arc)\b/i.test(`${w.process_name} ${w.title}`)
+            );
+          if (chromeWin) {
+            const t0 = performance.now();
+            const res = await driveHotkeyOsViaBridge(openBrowserShortcut.combo, {
+              targetHwnd: chromeWin.hwnd,
+              targetTitle: chromeWin.title,
+            });
+            if (res?.ok) {
+              const execMs = Math.round(performance.now() - t0);
+              this.status = "completed";
+              this.lastMessage = openBrowserShortcut.label;
+              this.steps.push({
+                stepNumber: this.steps.length + 1,
+                timestamp: nowLabel(),
+                operation: "press",
+                summary: `${openBrowserShortcut.label} (${openBrowserShortcut.combo})`,
+                provider: "instant-command",
+                usedEyes: false,
+                latencyMs: 0,
+                execMs,
+                confidence: 1,
+                inputTokens: 0,
+                estimatedCostUsd: 0,
+                safetyDecision: "allow",
+                wallType: "none",
+              });
+              return this.getSnapshot();
+            }
+          }
+        }
+      }
+
       if (this.shouldUseYourChrome()) {
         const bridge = getChromeExtensionBridge();
         bridge.setControlState("driving");

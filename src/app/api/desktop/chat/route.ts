@@ -6,6 +6,8 @@ export const dynamic = "force-dynamic";
 interface ChatRequestPayload {
   message: string;
   spaceName?: string;
+  stream?: boolean;
+  fastPill?: boolean;
   attachment?: {
     name: string;
     sizeLabel: string;
@@ -240,11 +242,83 @@ async function callGeminiGenerateContent(
   }
 }
 
+async function* streamGeminiTokens(
+  apiKey: string,
+  model: string,
+  thinkingLevel: "LOW" | "MINIMAL",
+  systemPrompt: string,
+  prompt: string,
+  maxOutputTokens: number
+): AsyncGenerator<string> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 15000);
+  try {
+    const res = await fetch(
+      `https://generativelanguage.googleapis.com/v1beta/models/${model}:streamGenerateContent?alt=sse`,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "x-goog-api-key": apiKey,
+        },
+        signal: controller.signal,
+        body: JSON.stringify({
+          systemInstruction: { parts: [{ text: systemPrompt }] },
+          contents: [{ role: "user", parts: [{ text: prompt }] }],
+          generationConfig: {
+            temperature: 0.35,
+            maxOutputTokens,
+            thinkingConfig: { thinkingLevel },
+          },
+        }),
+      }
+    );
+    if (!res.ok || !res.body) return;
+
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const lines = buffer.split("\n");
+      buffer = lines.pop() ?? "";
+      for (const line of lines) {
+        const trimmed = line.trim();
+        if (!trimmed.startsWith("data:")) continue;
+        const jsonText = trimmed.slice(5).trim();
+        if (!jsonText || jsonText === "[DONE]") continue;
+        try {
+          const parsed = JSON.parse(jsonText) as {
+            candidates?: Array<{
+              content?: { parts?: Array<{ text?: string; thought?: boolean }> };
+            }>;
+          };
+          const parts = parsed.candidates?.[0]?.content?.parts ?? [];
+          for (const part of parts) {
+            if (!part.thought && typeof part.text === "string" && part.text.length > 0) {
+              yield part.text;
+            }
+          }
+        } catch {
+          // ignore partial SSE chunk
+        }
+      }
+    }
+  } catch {
+    // aborted or network blip
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 async function tryGeminiReply(
   systemPrompt: string,
   history: Array<{ role: "user" | "assistant"; content: string }>,
   userMessage: string,
-  preferredModel?: string
+  preferredModel?: string,
+  fastPill?: boolean
 ): Promise<{ text: string; model: string } | null> {
   const apiKey = process.env.GEMINI_API_KEY;
   if (!apiKey) return null;
@@ -257,12 +331,12 @@ async function tryGeminiReply(
     ? `${transcript}\nUser: ${userMessage}\nRico:`
     : userMessage;
 
-  const useFlashLiteFirst = /flash-lite/i.test(preferredModel ?? "");
+  const useFlashLiteFirst = fastPill || /flash-lite/i.test(preferredModel ?? "");
   const primary = useFlashLiteFirst
     ? { model: FAST_GEMINI_FALLBACK_MODEL, thinkingLevel: "MINIMAL" as const }
     : { model: DEFAULT_GEMINI_CHAT_MODEL, thinkingLevel: "LOW" as const };
   const secondary = useFlashLiteFirst
-    ? { model: DEFAULT_GEMINI_CHAT_MODEL, thinkingLevel: "LOW" as const }
+    ? { model: DEFAULT_GEMINI_CHAT_MODEL, thinkingLevel: "MINIMAL" as const }
     : { model: FAST_GEMINI_FALLBACK_MODEL, thinkingLevel: "MINIMAL" as const };
 
   const primaryReply = await callGeminiGenerateContent(
@@ -317,7 +391,9 @@ export async function POST(req: NextRequest) {
 
     const systemPrompt = [
       "You are Rico, a calm, concise, local-first AI CFO and browser co-pilot.",
-      "Reply in 2–4 short plain-English sentences. Never invent completed payments; always pause for 1-tap user approval before spending or sending.",
+      payload.fastPill
+        ? "Reply in 1–2 crisp plain-English sentences max. Be instant, direct, and never ramble."
+        : "Reply in 2–4 short plain-English sentences. Never invent completed payments; always pause for 1-tap user approval before spending or sending.",
       payload.spaceName ? `Active Space: ${payload.spaceName}` : "",
       payload.settings?.soulMd ? `\n${payload.settings.soulMd}` : "",
       payload.settings?.memoryMd ? `\n${payload.settings.memoryMd}` : "",
@@ -335,6 +411,86 @@ export async function POST(req: NextRequest) {
 
     const history = Array.isArray(payload.history) ? payload.history : [];
     const mainModel = payload.settings?.mainModel ?? "";
+    const fallback = buildSmartLocalReply(payload, approval);
+
+    // Ultra-fast SSE token streaming path for Floating Pill Q&A (~250–400 ms TTFT)
+    if (payload.stream && !/ollama/i.test(mainModel) && process.env.GEMINI_API_KEY) {
+      const apiKey = process.env.GEMINI_API_KEY;
+      const transcript = history
+        .slice(-6)
+        .map((m) => `${m.role === "user" ? "User" : "Rico"}: ${m.content}`)
+        .join("\n");
+      const prompt = transcript
+        ? `${transcript}\nUser: ${payload.message}\nRico:`
+        : payload.message;
+      const maxTokens = payload.fastPill ? 280 : 1024;
+      const primaryModel = payload.fastPill
+        ? FAST_GEMINI_FALLBACK_MODEL
+        : DEFAULT_GEMINI_CHAT_MODEL;
+      const secondaryModel = payload.fastPill
+        ? DEFAULT_GEMINI_CHAT_MODEL
+        : FAST_GEMINI_FALLBACK_MODEL;
+      const encoder = new TextEncoder();
+
+      const stream = new ReadableStream({
+        async start(controller) {
+          let fullText = "";
+          let usedProvider = primaryModel;
+          const sendEvent = (obj: Record<string, unknown>) => {
+            controller.enqueue(encoder.encode(`data: ${JSON.stringify(obj)}\n\n`));
+          };
+
+          for await (const delta of streamGeminiTokens(
+            apiKey,
+            primaryModel,
+            "MINIMAL",
+            systemPrompt,
+            prompt,
+            maxTokens
+          )) {
+            fullText += delta;
+            sendEvent({ delta });
+          }
+
+          if (!fullText.trim()) {
+            usedProvider = secondaryModel;
+            for await (const delta of streamGeminiTokens(
+              apiKey,
+              secondaryModel,
+              "MINIMAL",
+              systemPrompt,
+              prompt,
+              maxTokens
+            )) {
+              fullText += delta;
+              sendEvent({ delta });
+            }
+          }
+
+          if (!fullText.trim()) {
+            usedProvider = "local-finops";
+            fullText = fallback.reply;
+            sendEvent({ delta: fullText });
+          }
+
+          sendEvent({
+            done: true,
+            reply: fullText.trim(),
+            provider: usedProvider,
+            approval,
+          });
+          controller.close();
+        },
+      });
+
+      return new Response(stream, {
+        headers: {
+          "Content-Type": "text/event-stream; charset=utf-8",
+          "Cache-Control": "no-cache, no-transform",
+          Connection: "keep-alive",
+        },
+      });
+    }
 
     let liveReply: string | null = null;
     let providerUsed = "local-finops";
@@ -347,15 +503,14 @@ export async function POST(req: NextRequest) {
         systemPrompt,
         history,
         payload.message,
-        mainModel
+        mainModel,
+        payload.fastPill
       );
       if (geminiResult) {
         liveReply = geminiResult.text;
         providerUsed = geminiResult.model;
       }
     }
-
-    const fallback = buildSmartLocalReply(payload, approval);
 
     return NextResponse.json({
       ok: true,

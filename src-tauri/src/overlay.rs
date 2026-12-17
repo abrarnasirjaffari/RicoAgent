@@ -216,6 +216,10 @@ pub fn ensure_pill_window<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Webvi
 /// Shows ONLY the sleek floating top pill — never covers the desktop with a
 /// full-screen overlay window unless Guide Mode or Drive Cursor explicitly draws ink!
 pub fn show_overlay<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
+    // Capture the user's active non-Rico foreground window BEFORE the pill takes focus,
+    // so hotkeys/typing/clicking immediately target the user's exact open Chrome profile or app!
+    let active_window = crate::os_control::uia::remember_foreground_target_window();
+
     // Keep full-screen canvas hidden until actual drawing is requested
     if let Some(canvas) = app.get_webview_window(CANVAS_WINDOW_LABEL) {
         let _ = canvas.hide();
@@ -226,7 +230,13 @@ pub fn show_overlay<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
     let _ = pill.set_always_on_top(true);
     let _ = pill.set_focus();
 
-    let _ = app.emit("rico://overlay-visibility", serde_json::json!({ "visible": true }));
+    let _ = app.emit(
+        "rico://overlay-visibility",
+        serde_json::json!({
+            "visible": true,
+            "activeWindow": active_window,
+        }),
+    );
     Ok(())
 }
 

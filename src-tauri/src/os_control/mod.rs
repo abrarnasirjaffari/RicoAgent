@@ -77,6 +77,11 @@ pub fn os_list_windows() -> Vec<uia::DesktopWindowInfo> {
 }
 
 #[tauri::command]
+pub fn os_get_active_window() -> Option<uia::DesktopWindowInfo> {
+    uia::get_active_target_window()
+}
+
+#[tauri::command]
 pub fn os_focus_window(
     hwnd: Option<isize>,
     title: Option<String>,
@@ -140,17 +145,39 @@ pub fn os_drive_click(
 }
 
 #[tauri::command]
-pub fn os_drive_type(app: AppHandle, text: String) -> input::DriveActionResult {
+pub fn os_drive_type(
+    app: AppHandle,
+    text: String,
+    target_hwnd: Option<isize>,
+    target_title: Option<String>,
+) -> input::DriveActionResult {
+    if uia::ensure_target_window_focused(target_hwnd, target_title.as_deref()).is_some() {
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
     input::drive_type_text(&app, &text)
 }
 
 #[tauri::command]
-pub fn os_drive_hotkey(combo: String) -> input::DriveActionResult {
+pub fn os_drive_hotkey(
+    combo: String,
+    target_hwnd: Option<isize>,
+    target_title: Option<String>,
+) -> input::DriveActionResult {
+    if uia::ensure_target_window_focused(target_hwnd, target_title.as_deref()).is_some() {
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
     input::drive_hotkey(&combo)
 }
 
 #[tauri::command]
-pub fn os_drive_scroll(delta_y: i32) -> input::DriveActionResult {
+pub fn os_drive_scroll(
+    delta_y: i32,
+    target_hwnd: Option<isize>,
+    target_title: Option<String>,
+) -> input::DriveActionResult {
+    if uia::ensure_target_window_focused(target_hwnd, target_title.as_deref()).is_some() {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
     input::drive_scroll(delta_y)
 }
 
@@ -159,7 +186,7 @@ pub fn os_capture_screen(
     max_width: Option<u32>,
     force: Option<bool>,
 ) -> capture::ScreenCaptureResult {
-    capture::capture_screen(max_width.unwrap_or(1280), force.unwrap_or(false))
+    capture::capture_screen(max_width.unwrap_or(1024), force.unwrap_or(false))
 }
 
 #[cfg(test)]
@@ -208,9 +235,17 @@ mod tests {
         let first = capture::capture_screen(960, true);
         assert!(first.ok, "Expected screen capture to succeed: {:?}", first.error);
         assert!(first.base64.is_some());
+        assert_eq!(first.mime_type, "image/jpeg");
         assert!(first.width > 0 && first.height > 0);
+
+        let second_gated = capture::capture_screen(960, false);
+        assert!(second_gated.ok);
+
+        let third_warm_jpeg = capture::capture_screen(960, true);
+        assert!(third_warm_jpeg.ok && third_warm_jpeg.base64.is_some());
+
         println!(
-            "[live-smoke] windows={} top='{}' uia_elements={} ({}ms) capture={} {}x{} ({}KB in {}ms)",
+            "[live-smoke] windows={} top='{}' uia_elements={} ({}ms) | capture cold={} {}x{} ({}KB JPEG in {}ms) | warm_gated={}ms (changed={}) | warm_jpeg={}ms ({}KB)",
             windows.len(),
             windows[0].title,
             tree.elements.len(),
@@ -219,7 +254,11 @@ mod tests {
             first.width,
             first.height,
             first.byte_size / 1024,
-            first.capture_ms
+            first.capture_ms,
+            second_gated.capture_ms,
+            second_gated.changed,
+            third_warm_jpeg.capture_ms,
+            third_warm_jpeg.byte_size / 1024
         );
     }
 }

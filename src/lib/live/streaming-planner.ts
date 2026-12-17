@@ -6,6 +6,7 @@ import { getLiveControlManager } from "./live-session-manager";
 import {
   backgroundClickOsViaBridge,
   backgroundTypeOsViaBridge,
+  captureOsScreenViaBridge,
   driveClickOsViaBridge,
   driveHotkeyOsViaBridge,
   driveTypeOsViaBridge,
@@ -83,6 +84,7 @@ export interface ParsedWhatsAppGoal {
 export interface ParsedCanvaGoal {
   searchQuery: string;
   openFirstTemplate: boolean;
+  fromScratch: boolean;
 }
 
 export interface StartPlanOptions {
@@ -168,14 +170,20 @@ export function parseCanvaGoal(goal: string): ParsedCanvaGoal | null {
   const clean = goal.trim();
   if (!/\bcanva\b/i.test(clean)) return null;
 
+  const fromScratch =
+    /\b(from\s+scratch|blank|empty|without\s+template|no\s+template|start\s+fresh)\b/i.test(
+      clean
+    );
   const searchMatch = clean.match(
     /(?:search(?:\s+for)?|find|create|make|design)\s+(?:a\s+|an\s+)?(.+?)(?:\s+on\s+canva)?$/i
   );
   const rawQuery = searchMatch?.[1]?.trim() || "pitch deck template";
-  const openFirstTemplate = /\b(open|make|create|design|slide|deck)\b/i.test(clean);
+  const openFirstTemplate =
+    !fromScratch && /\b(open|make|create|design|slide|deck|template)\b/i.test(clean);
   return {
     searchQuery: rawQuery.slice(0, 80),
     openFirstTemplate,
+    fromScratch,
   };
 }
 
@@ -435,6 +443,60 @@ class ContinuousStreamingPlanner {
   private updatedAt = Date.now();
   private error: string | null = null;
   private aborted = false;
+  private listeners = new Set<(snap: PlannerRunSnapshot) => void>();
+
+  public subscribe(listener: (snap: PlannerRunSnapshot) => void): () => void {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
+
+  private emitUpdate(): void {
+    this.updatedAt = Date.now();
+    if (this.listeners.size === 0) return;
+    const snap = this.getSnapshot();
+    this.listeners.forEach((cb) => {
+      try {
+        cb(snap);
+      } catch {
+        // ignore listener error
+      }
+    });
+  }
+
+  /**
+   * Smart 40 ms change-gated UI settle wait (inspired by voxl /wait).
+   * Replaces blind sleep(900/650/420) waits: polls the fast persistent DXGI frame hash
+   * every 40 ms and returns immediately once the UI paints a change and settles.
+   */
+  private async waitForUiSettle(maxMs: number, minMs = 45): Promise<void> {
+    if (!this.osBridgeAvailable) {
+      await sleep(Math.min(maxMs, Math.max(minMs, 140)));
+      return;
+    }
+    const deadline = Date.now() + maxMs;
+    await sleep(minMs);
+    let sawChange = false;
+    while (Date.now() < deadline) {
+      if (this.aborted || this.status === "stopped") return;
+      const probe = await captureOsScreenViaBridge({ maxWidth: 480, force: false });
+      if (!probe?.ok) {
+        await sleep(40);
+        continue;
+      }
+      if (probe.changed) {
+        sawChange = true;
+        await sleep(40);
+        continue;
+      }
+      if (sawChange) {
+        // Screen updated and has now settled for >= 40 ms!
+        return;
+      }
+      await sleep(40);
+    }
+  }
 
   public getSnapshot(): PlannerRunSnapshot {
     return {
@@ -468,7 +530,6 @@ class ContinuousStreamingPlanner {
     this.currentStep += 1;
     this.activeLane = lane;
     this.lastMessage = summary;
-    this.updatedAt = Date.now();
     this.steps.push({
       stepNumber: this.currentStep,
       timestamp: nowTime(),
@@ -478,6 +539,7 @@ class ContinuousStreamingPlanner {
       ok,
       latencyMs,
     });
+    this.emitUpdate();
   }
 
   private async checkAbortedOrOsStop(): Promise<boolean> {
@@ -488,14 +550,14 @@ class ContinuousStreamingPlanner {
         this.status = "stopped";
         this.lastMessage = "Halted by global Esc Esc Emergency Stop.";
         this.aborted = true;
-        this.updatedAt = Date.now();
+        this.emitUpdate();
         return true;
       }
       if (h?.userTookOver) {
         this.status = "stopped";
         this.lastMessage = "Paused — you took over mouse/keyboard control.";
         this.aborted = true;
-        this.updatedAt = Date.now();
+        this.emitUpdate();
         return true;
       }
     }
@@ -678,7 +740,7 @@ class ContinuousStreamingPlanner {
         Math.round(performance.now() - t0)
       );
       this.status = "completed";
-      this.updatedAt = Date.now();
+      this.emitUpdate();
       return this.getSnapshot();
     }
 
@@ -693,7 +755,9 @@ class ContinuousStreamingPlanner {
       }
       if (!sentViaBackground) {
         await focusOsWindowViaBridge({ title: pending.windowTitle || pending.app });
-        await driveHotkeyOsViaBridge("Enter");
+        await driveHotkeyOsViaBridge("Enter", {
+          targetTitle: pending.windowTitle || pending.app,
+        });
       }
       this.pushStep(
         sentViaBackground ? "os-background-uia" : "os-drive",
@@ -703,7 +767,7 @@ class ContinuousStreamingPlanner {
         Math.round(performance.now() - t0)
       );
       this.status = "completed";
-      this.updatedAt = Date.now();
+      this.emitUpdate();
       return this.getSnapshot();
     }
 
@@ -718,7 +782,7 @@ class ContinuousStreamingPlanner {
       Math.round(performance.now() - t0)
     );
     this.status = "completed";
-    this.updatedAt = Date.now();
+    this.emitUpdate();
     return this.getSnapshot();
   }
 
@@ -745,7 +809,7 @@ class ContinuousStreamingPlanner {
     this.pendingMessage = null;
     this.pendingApproval = null;
     this.lastMessage = "Stopped — multi-step planner halted cleanly.";
-    this.updatedAt = Date.now();
+    this.emitUpdate();
     void stopOsEngineViaBridge();
     try {
       getLiveControlManager().emergencyStop();
@@ -778,7 +842,7 @@ class ContinuousStreamingPlanner {
         this.status = "error";
         this.error = err instanceof Error ? err.message : "Planner execution failed";
         this.lastMessage = this.error;
-        this.updatedAt = Date.now();
+        this.emitUpdate();
       }
     }
   }
@@ -825,8 +889,8 @@ class ContinuousStreamingPlanner {
       if (await this.checkAbortedOrOsStop()) return;
       drainSteering();
 
-      // Wait briefly for WhatsApp window to surface and inspect via Windows UIA
-      await sleep(dryRun ? 180 : 900);
+      // Wait for WhatsApp window to surface using 40 ms change-gated settle instead of blind sleep
+      await (dryRun ? sleep(120) : this.waitForUiSettle(650, 80));
       const tUia = performance.now();
       const tree = await readOsUiaTreeViaBridge({
         title: "WhatsApp",
@@ -865,9 +929,9 @@ class ContinuousStreamingPlanner {
           }
           if (!searched) {
             await focusOsWindowViaBridge({ title: "WhatsApp" });
-            await driveHotkeyOsViaBridge("Ctrl+F");
-            await sleep(160);
-            await driveTypeOsViaBridge(target.recipient);
+            await driveHotkeyOsViaBridge("Ctrl+F", { targetTitle: "WhatsApp" });
+            await this.waitForUiSettle(160, 40);
+            await driveTypeOsViaBridge(target.recipient, { targetTitle: "WhatsApp" });
           }
           this.pushStep(
             searched ? "os-background-uia" : "os-drive",
@@ -877,7 +941,7 @@ class ContinuousStreamingPlanner {
             Math.round(performance.now() - tSearch)
           );
 
-          await sleep(650);
+          await this.waitForUiSettle(450, 60);
           if (await this.checkAbortedOrOsStop()) return;
           drainSteering();
 
@@ -912,9 +976,9 @@ class ContinuousStreamingPlanner {
               openedChat = true;
             }
           } else {
-            await driveHotkeyOsViaBridge("Down");
-            await sleep(120);
-            await driveHotkeyOsViaBridge("Enter");
+            await driveHotkeyOsViaBridge("Down", { targetTitle: "WhatsApp" });
+            await this.waitForUiSettle(100, 35);
+            await driveHotkeyOsViaBridge("Enter", { targetTitle: "WhatsApp" });
             openedChat = true;
           }
           this.pushStep(
@@ -925,7 +989,7 @@ class ContinuousStreamingPlanner {
             Math.round(performance.now() - tChat)
           );
 
-          await sleep(420);
+          await this.waitForUiSettle(300, 50);
           if (await this.checkAbortedOrOsStop()) return;
           drainSteering();
 
@@ -975,7 +1039,7 @@ class ContinuousStreamingPlanner {
           };
           this.status = "paused_message";
           this.lastMessage = `Draft ready for ${target.recipient} — 3s Send Now / Cancel countdown active.`;
-          this.updatedAt = Date.now();
+          this.emitUpdate();
           return;
         }
 
@@ -991,7 +1055,7 @@ class ContinuousStreamingPlanner {
         };
         this.status = "paused_message";
         this.lastMessage = `[Dry-Run] Draft prepared for ${target.recipient} — 3s countdown ready.`;
-        this.updatedAt = Date.now();
+        this.emitUpdate();
         return;
       }
     }
@@ -1015,7 +1079,7 @@ class ContinuousStreamingPlanner {
       };
       this.status = "paused_message";
       this.lastMessage = `Draft ready for ${target.recipient} on WhatsApp — 3s Send Now / Cancel active.`;
-      this.updatedAt = Date.now();
+      this.emitUpdate();
       return;
     }
 
@@ -1057,7 +1121,7 @@ class ContinuousStreamingPlanner {
     };
     this.status = "paused_message";
     this.lastMessage = `Draft ready for ${target.recipient} — 3s Send Now / Cancel countdown active.`;
-    this.updatedAt = Date.now();
+    this.emitUpdate();
   }
 
   private async runCanvaPipeline(
@@ -1066,6 +1130,35 @@ class ContinuousStreamingPlanner {
   ): Promise<void> {
     let query = initial.searchQuery;
     const t0 = performance.now();
+
+    // If user wants to create FROM SCRATCH (blank presentation/doc), NEVER open /templates/!
+    if (initial.fromScratch) {
+      const { runVisualDesktopTask } = await import("./visual-desktop-agent");
+      const lane = await this.ensureRealChromeLane("https://www.canva.com/");
+      this.pushStep(
+        "chrome-fast-lane",
+        "chrome_open",
+        `${lane.message} (Blank / From Scratch)`,
+        true,
+        Math.round(performance.now() - t0)
+      );
+      if (await this.checkAbortedOrOsStop()) return;
+
+      const vis = await runVisualDesktopTask({
+        goal: `${this.goal} (Create strictly from scratch on a blank canvas — NEVER click templates!)`,
+        maxSteps: Math.min(14, this.maxSteps),
+        shouldAbort: () => this.aborted,
+        getSteeringNotes: () => this.steeringNotes,
+        onStep: (st) => {
+          this.pushStep("os-drive", st.action, st.label, st.ok, st.latencyMs);
+        },
+      });
+      this.status = vis.ok ? "completed" : vis.status === "stopped" ? "stopped" : "error";
+      this.lastMessage = vis.summary;
+      this.emitUpdate();
+      return;
+    }
+
     const canvaSearchUrl = `https://www.canva.com/templates/?query=${encodeURIComponent(query)}`;
 
     const lane = await this.ensureRealChromeLane(canvaSearchUrl);
@@ -1137,7 +1230,7 @@ class ContinuousStreamingPlanner {
       Math.round(performance.now() - tRun)
     );
     this.status = "completed";
-    this.updatedAt = Date.now();
+    this.emitUpdate();
   }
 
   private async runGeneralMultiStepPipeline(opts: StartPlanOptions): Promise<void> {
@@ -1305,11 +1398,11 @@ class ContinuousStreamingPlanner {
             break;
           }
           case "wait_ms": {
-            await sleep(Math.min(2500, Math.max(100, act.ms ?? 350)));
+            await this.waitForUiSettle(Math.min(1800, Math.max(80, act.ms ?? 250)), 40);
             this.pushStep(
               this.activeLane,
               "wait_settle",
-              "Waited for UI to settle.",
+              "UI settled.",
               true,
               Math.round(performance.now() - tStep)
             );
@@ -1344,7 +1437,7 @@ class ContinuousStreamingPlanner {
           case "done": {
             this.status = "completed";
             this.lastMessage = act.reason || `Completed: "${this.goal}"`;
-            this.updatedAt = Date.now();
+            this.emitUpdate();
             return;
           }
         }
@@ -1358,7 +1451,7 @@ class ContinuousStreamingPlanner {
     if (this.status === "running") {
       this.status = "completed";
       this.lastMessage = `Completed ${this.currentStep} steps for "${this.goal}".`;
-      this.updatedAt = Date.now();
+      this.emitUpdate();
     }
   }
 }

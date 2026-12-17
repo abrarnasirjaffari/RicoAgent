@@ -1,6 +1,6 @@
 use serde::Serialize;
 use std::time::Duration;
-use tauri::{AppHandle, Emitter, Runtime};
+use tauri::{AppHandle, Emitter, Manager, Runtime};
 
 use crate::os_control::safety;
 
@@ -40,6 +40,23 @@ fn screen_virtual_metrics() -> (i32, i32, i32, i32) {
 }
 
 #[cfg(target_os = "windows")]
+pub fn resolve_normalized_primary_xy(norm_x: f64, norm_y: f64) -> (i32, i32) {
+    use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
+    unsafe {
+        let sw = GetSystemMetrics(SM_CXSCREEN).max(1) as f64;
+        let sh = GetSystemMetrics(SM_CYSCREEN).max(1) as f64;
+        let cx = ((norm_x.clamp(0.0, 1000.0) / 1000.0) * sw).round() as i32;
+        let cy = ((norm_y.clamp(0.0, 1000.0) / 1000.0) * sh).round() as i32;
+        (cx, cy)
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn resolve_normalized_primary_xy(norm_x: f64, norm_y: f64) -> (i32, i32) {
+    (norm_x.round() as i32, norm_y.round() as i32)
+}
+
+#[cfg(target_os = "windows")]
 fn send_mouse_abs_move(x: i32, y: i32) {
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_MOVE,
@@ -47,8 +64,12 @@ fn send_mouse_abs_move(x: i32, y: i32) {
     };
 
     let (vx, vy, vw, vh) = screen_virtual_metrics();
-    let nx = (((x - vx) as f64 / vw as f64) * 65535.0).round() as i32;
-    let ny = (((y - vy) as f64 / vh as f64) * 65535.0).round() as i32;
+    let nx = (((x - vx) as f64 / (vw - 1).max(1) as f64) * 65535.0)
+        .clamp(0.0, 65535.0)
+        .round() as i32;
+    let ny = (((y - vy) as f64 / (vh - 1).max(1) as f64) * 65535.0)
+        .clamp(0.0, 65535.0)
+        .round() as i32;
 
     let input = INPUT {
         r#type: INPUT_MOUSE,
@@ -145,6 +166,12 @@ pub fn drive_move_and_click<R: Runtime>(
         let steps = speed.move_steps().max(1);
         let total_ms = speed.move_duration_ms();
         let step_ms = (total_ms / steps as u64).max(6);
+        let overlay_scale = app
+            .primary_monitor()
+            .ok()
+            .flatten()
+            .map(|m| m.scale_factor().max(0.5))
+            .unwrap_or(1.0);
 
         let _ = app.emit(
             "rico://overlay-draw",
@@ -208,8 +235,8 @@ pub fn drive_move_and_click<R: Runtime>(
                 "rico://overlay-draw",
                 serde_json::json!({
                     "type": "cursor_move",
-                    "x": next_x,
-                    "y": next_y,
+                    "x": (next_x as f64 / overlay_scale).round() as i32,
+                    "y": (next_y as f64 / overlay_scale).round() as i32,
                     "label": label.unwrap_or("Rico"),
                     "state": "moving",
                     "speedMs": step_ms + 30
@@ -233,8 +260,8 @@ pub fn drive_move_and_click<R: Runtime>(
                 "rico://overlay-draw",
                 serde_json::json!({
                     "type": "click_ripple",
-                    "x": target_x,
-                    "y": target_y,
+                    "x": (target_x as f64 / overlay_scale).round() as i32,
+                    "y": (target_y as f64 / overlay_scale).round() as i32,
                     "button": button,
                     "color": "blue"
                 }),
@@ -431,8 +458,17 @@ fn parse_vk(token: &str) -> Option<u16> {
         "f4" => VK_F4.0,
         "f5" => VK_F5.0,
         "f6" => VK_F6.0,
+        "f7" => VK_F7.0,
+        "f8" => VK_F8.0,
+        "f9" => VK_F9.0,
+        "f10" => VK_F10.0,
         "f11" => VK_F11.0,
         "f12" => VK_F12.0,
+        "=" | "+" | "plus" | "equals" => VK_OEM_PLUS.0,
+        "-" | "minus" => VK_OEM_MINUS.0,
+        "/" | "slash" => VK_OEM_2.0,
+        "." | "period" => VK_OEM_PERIOD.0,
+        "," | "comma" => VK_OEM_COMMA.0,
         s if s.len() == 1 => {
             let b = s.as_bytes()[0];
             if b.is_ascii_alphanumeric() {

@@ -113,6 +113,7 @@ fn handle_client<R: Runtime>(app: &AppHandle<R>, mut stream: TcpStream) {
             "200 OK",
             json!({
                 "ok": true,
+                "activeWindow": uia::get_active_target_window(),
                 "windows": uia::list_windows(),
             }),
         ),
@@ -169,31 +170,60 @@ fn handle_client<R: Runtime>(app: &AppHandle<R>, mut stream: TcpStream) {
             ("200 OK", json!(res))
         }
         ("POST", "/drive/click") => {
-            let x = body.get("x").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
-            let y = body.get("y").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+            let normalized = body
+                .get("normalized")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let raw_x = body.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let raw_y = body.get("y").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let (x, y) = if normalized {
+                input::resolve_normalized_primary_xy(raw_x, raw_y)
+            } else {
+                (raw_x.round() as i32, raw_y.round() as i32)
+            };
             let button = body.get("button").and_then(|v| v.as_str()).unwrap_or("left");
             let click = body.get("click").and_then(|v| v.as_bool()).unwrap_or(true);
             let label = body.get("label").and_then(|v| v.as_str());
+            let target_hwnd = body.get("targetHwnd").and_then(|v| v.as_i64()).map(|n| n as isize);
+            let target_title = body.get("targetTitle").and_then(|v| v.as_str());
+            if uia::ensure_target_window_focused(target_hwnd, target_title).is_some() {
+                std::thread::sleep(Duration::from_millis(20));
+            }
             let res = input::drive_move_and_click(app, x, y, button, click, label);
             ("200 OK", json!(res))
         }
         ("POST", "/drive/type") => {
             let text = body.get("text").and_then(|v| v.as_str()).unwrap_or("");
+            let target_hwnd = body.get("targetHwnd").and_then(|v| v.as_i64()).map(|n| n as isize);
+            let target_title = body.get("targetTitle").and_then(|v| v.as_str());
+            if uia::ensure_target_window_focused(target_hwnd, target_title).is_some() {
+                std::thread::sleep(Duration::from_millis(25));
+            }
             let res = input::drive_type_text(app, text);
             ("200 OK", json!(res))
         }
         ("POST", "/drive/hotkey") => {
             let combo = body.get("combo").and_then(|v| v.as_str()).unwrap_or("");
+            let target_hwnd = body.get("targetHwnd").and_then(|v| v.as_i64()).map(|n| n as isize);
+            let target_title = body.get("targetTitle").and_then(|v| v.as_str());
+            if uia::ensure_target_window_focused(target_hwnd, target_title).is_some() {
+                std::thread::sleep(Duration::from_millis(25));
+            }
             let res = input::drive_hotkey(combo);
             ("200 OK", json!(res))
         }
         ("POST", "/drive/scroll") => {
             let delta = body.get("deltaY").and_then(|v| v.as_i64()).unwrap_or(-240) as i32;
+            let target_hwnd = body.get("targetHwnd").and_then(|v| v.as_i64()).map(|n| n as isize);
+            let target_title = body.get("targetTitle").and_then(|v| v.as_str());
+            if uia::ensure_target_window_focused(target_hwnd, target_title).is_some() {
+                std::thread::sleep(Duration::from_millis(20));
+            }
             let res = input::drive_scroll(delta);
             ("200 OK", json!(res))
         }
         ("POST", "/capture") => {
-            let max_w = body.get("maxWidth").and_then(|v| v.as_u64()).unwrap_or(1280) as u32;
+            let max_w = body.get("maxWidth").and_then(|v| v.as_u64()).unwrap_or(1024) as u32;
             let force = body.get("force").and_then(|v| v.as_bool()).unwrap_or(false);
             let res = capture::capture_screen(max_w, force);
             ("200 OK", json!(res))
