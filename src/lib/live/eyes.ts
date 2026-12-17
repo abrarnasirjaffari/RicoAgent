@@ -179,9 +179,6 @@ export async function locateVisualTargetWithGemini(opts: {
   if (!apiKey) return null;
 
   const start = performance.now();
-  const model = "gemini-2.5-flash";
-  const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`;
-
   const prompt = [
     "You are Rico's visual grounding Eyes for browser automation (including Canva, Figma, and custom web UIs).",
     `Goal: ${opts.goal}`,
@@ -191,85 +188,100 @@ export async function locateVisualTargetWithGemini(opts: {
     "x and y MUST be normalized integers from 0 to 1000 relative to the screenshot width and height.",
   ].join("\n");
 
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 10000);
+  const candidates: Array<{ model: string; thinkingLevel: "LOW" | "MINIMAL" }> = [
+    { model: "gemini-4-hydrogen", thinkingLevel: "LOW" },
+    { model: "gemini-3.5-flash-lite", thinkingLevel: "MINIMAL" },
+  ];
 
-  try {
-    const res = await fetch(endpoint, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "x-goog-api-key": apiKey,
-      },
-      signal: controller.signal,
-      body: JSON.stringify({
-        contents: [
-          {
-            role: "user",
-            parts: [
-              { text: prompt },
-              {
-                inline_data: {
-                  mime_type: "image/jpeg",
-                  data: opts.frameBase64,
-                },
-              },
-            ],
-          },
-        ],
-        generationConfig: {
-          temperature: 0.1,
-          maxOutputTokens: 120,
-          responseMimeType: "application/json",
-          thinkingConfig: { thinkingBudget: 0 },
+  for (const candidate of candidates) {
+    const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${candidate.model}:generateContent`;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 10000);
+
+    try {
+      const res = await fetch(endpoint, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "x-goog-api-key": apiKey,
         },
-      }),
-    });
+        signal: controller.signal,
+        body: JSON.stringify({
+          contents: [
+            {
+              role: "user",
+              parts: [
+                { text: prompt },
+                {
+                  inline_data: {
+                    mime_type: "image/jpeg",
+                    data: opts.frameBase64,
+                  },
+                },
+              ],
+            },
+          ],
+          generationConfig: {
+            temperature: 0.1,
+            maxOutputTokens: 1024,
+            responseMimeType: "application/json",
+            thinkingConfig: { thinkingLevel: candidate.thinkingLevel },
+          },
+        }),
+      });
 
-    if (!res.ok) return null;
-    const data = (await res.json()) as {
-      candidates?: Array<{
-        content?: { parts?: Array<{ text?: string }> };
-      }>;
-    };
-    const rawText = data.candidates?.[0]?.content?.parts?.[0]?.text?.trim();
-    if (!rawText) return null;
+      if (!res.ok) continue;
+      const data = (await res.json()) as {
+        candidates?: Array<{
+          content?: { parts?: Array<{ text?: string; thought?: boolean }> };
+        }>;
+      };
+      const parts = data.candidates?.[0]?.content?.parts ?? [];
+      const rawText = parts
+        .filter((p) => !p.thought && typeof p.text === "string")
+        .map((p) => p.text)
+        .join("")
+        .trim();
+      if (!rawText) continue;
 
-    const parsed = JSON.parse(rawText) as {
-      x?: number;
-      y?: number;
-      action?: "click" | "double_click" | "type";
-      text?: string;
-      label?: string;
-      confidence?: number;
-    };
+      const parsed = JSON.parse(rawText) as {
+        x?: number;
+        y?: number;
+        action?: "click" | "double_click" | "type";
+        text?: string;
+        label?: string;
+        confidence?: number;
+      };
 
-    if (typeof parsed.x !== "number" || typeof parsed.y !== "number") {
-      return null;
+      if (typeof parsed.x !== "number" || typeof parsed.y !== "number") {
+        continue;
+      }
+
+      const clampedX = Math.max(0, Math.min(1000, parsed.x));
+      const clampedY = Math.max(0, Math.min(1000, parsed.y));
+
+      return {
+        x: Math.round((clampedX / 1000) * opts.viewport.width),
+        y: Math.round((clampedY / 1000) * opts.viewport.height),
+        action:
+          parsed.action === "double_click" || parsed.action === "type"
+            ? parsed.action
+            : "click",
+        text: typeof parsed.text === "string" ? parsed.text : undefined,
+        label: parsed.label?.trim() || "Visual target",
+        confidence:
+          typeof parsed.confidence === "number"
+            ? Math.max(0, Math.min(1, parsed.confidence))
+            : 0.75,
+        latencyMs: Math.round(performance.now() - start),
+        provider: candidate.model,
+      };
+    } catch {
+      continue;
+    } finally {
+      clearTimeout(timer);
     }
-
-    const clampedX = Math.max(0, Math.min(1000, parsed.x));
-    const clampedY = Math.max(0, Math.min(1000, parsed.y));
-
-    return {
-      x: Math.round((clampedX / 1000) * opts.viewport.width),
-      y: Math.round((clampedY / 1000) * opts.viewport.height),
-      action:
-        parsed.action === "double_click" || parsed.action === "type"
-          ? parsed.action
-          : "click",
-      text: typeof parsed.text === "string" ? parsed.text : undefined,
-      label: parsed.label?.trim() || "Visual target",
-      confidence:
-        typeof parsed.confidence === "number"
-          ? Math.max(0, Math.min(1, parsed.confidence))
-          : 0.75,
-      latencyMs: Math.round(performance.now() - start),
-      provider: model,
-    };
-  } catch {
-    return null;
-  } finally {
-    clearTimeout(timer);
   }
+
+  return null;
 }

@@ -519,3 +519,74 @@
 .rico-desktop-dark [data-keep-white] {
   background-color: #ffffff !important;
 }
+
+/* Transparent Tauri v2 Floating Pill & Click-Through Screen Overlay */
+html.rico-overlay-transparent,
+html.rico-overlay-transparent body {
+  background: transparent !important;
+  background-color: transparent !important;
+  overflow: hidden !important;
+  margin: 0 !important;
+  padding: 0 !important;
+}
+
+@keyframes rico-pill-aura {
+  0%,
+  100% {
+    box-shadow:
+      0 10px 32px rgba(9, 13, 24, 0.34),
+      0 0 0 1px rgba(59, 130, 246, 0.38),
+      0 0 18px rgba(59, 130, 246, 0.22);
+  }
+  50% {
+    box-shadow:
+      0 12px 36px rgba(9, 13, 24, 0.42),
+      0 0 0 1px rgba(56, 189, 248, 0.72),
+      0 0 28px rgba(56, 189, 248, 0.42);
+  }
+}
+
+@keyframes rico-ripple-expand {
+  0% {
+    transform: translate(-50%, -50%) scale(0.25);
+    opacity: 0.95;
+  }
+  100% {
+    transform: translate(-50%, -50%) scale(2.4);
+    opacity: 0;
+  }
+}
+
+@keyframes rico-ink-draw {
+  from {
+    stroke-dashoffset: 1000;
+    opacity: 0.3;
+  }
+  to {
+    stroke-dashoffset: 0;
+    opacity: 1;
+  }
+}
+
+@keyframes rico-voice-bar {
+  0%,
+  100% {
+    transform: scaleY(0.35);
+  }
+  50% {
+    transform: scaleY(1);
+  }
+}
+
+.rico-pill-active-aura {
+  animation: rico-pill-aura 1.9s ease-in-out infinite;
+}
+
+.rico-ripple-ring {
+  animation: rico-ripple-expand 620ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+.rico-ink-stroke {
+  stroke-dasharray: 1000;
+  animation: rico-ink-draw 520ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}

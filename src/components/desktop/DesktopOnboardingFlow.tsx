@@ -118,10 +118,10 @@ function OnboardingSpaceIcon({
 
 const MODEL_OPTIONS = [
   {
-    id: "Gemini 2.5 (Free Tier)",
-    label: "Gemini 2.5",
+    id: "Gemini 4 Hydrogen (Free Tier)",
+    label: "Gemini 4 Hydrogen",
     badge: "Free Tier",
-    subtitle: "Fast, free Google AI Studio key",
+    subtitle: "Fast, smart Google AI Studio key",
     needsKey: true,
     vaultAlias: "gemini_key",
     domain: "generativelanguage.googleapis.com",

@@ -117,7 +117,7 @@ function downsampleFloat32ToPcm16(
 }
 
 /**
- * Real-time Gemini 4 Live (`gemini-4-live`) Voice + Change-Gated Tab Vision hook.
+ * Real-time Gemini Live 1 (`gemini-live-1`) Voice + Change-Gated Tab Vision hook.
  *
  * Ported from Freefall's `gemini_live.py` + Google's Dec 2026 Live API spec:
  * - Short-lived ephemeral token minted server-side (API key never touches browser)
@@ -482,7 +482,7 @@ export function useGeminiLiveVoice(opts: UseGeminiLiveVoiceOptions) {
         error?: string;
       };
       if (!tokenRes.ok || !tokenData.ok || !tokenData.wsUrl) {
-        throw new Error(tokenData.error || "Could not create Gemini 4 Live session.");
+        throw new Error(tokenData.error || "Could not create Gemini Live 1 session.");
       }
 
       const ws = new WebSocket(tokenData.wsUrl);
@@ -504,7 +504,7 @@ export function useGeminiLiveVoice(opts: UseGeminiLiveVoiceOptions) {
       ws.onopen = () => {
         const setupPayload = {
           setup: {
-            model: `models/${tokenData.model || "gemini-4-live"}`,
+            model: `models/${tokenData.model || "gemini-live-1"}`,
             generationConfig: {
               responseModalities: ["AUDIO"],
               mediaResolution: "MEDIA_RESOLUTION_LOW",
@@ -604,7 +604,7 @@ export function useGeminiLiveVoice(opts: UseGeminiLiveVoiceOptions) {
           }
 
           if (msg.error) {
-            const errMsg = msg.error.message || msg.error.status || "Gemini 4 Live error";
+            const errMsg = msg.error.message || msg.error.status || "Gemini Live 1 error";
             setError(errMsg);
             onNotify?.(errMsg);
             return;
@@ -614,12 +614,12 @@ export function useGeminiLiveVoice(opts: UseGeminiLiveVoiceOptions) {
             setupCompleteRef.current = true;
             updateStatus("connected");
             await startMicCapture();
-            onNotify?.("Gemini 4 Live connected — speak anytime");
+            onNotify?.("Gemini Live 1 connected — speak anytime");
             return;
           }
 
           if (msg.goAway) {
-            onNotify?.("Refreshing Gemini 4 Live session seamlessly...");
+            onNotify?.("Refreshing Gemini Live 1 session seamlessly...");
             return;
           }
 
@@ -672,7 +672,7 @@ export function useGeminiLiveVoice(opts: UseGeminiLiveVoiceOptions) {
       };
 
       ws.onerror = () => {
-        setError("Gemini 4 Live WebSocket connection failed.");
+        setError("Gemini Live 1 WebSocket connection failed.");
         updateStatus("error");
       };
 
@@ -683,7 +683,7 @@ export function useGeminiLiveVoice(opts: UseGeminiLiveVoiceOptions) {
         setStatus((cur) => (cur === "error" ? "error" : "idle"));
       };
     } catch (err) {
-      const msg = err instanceof Error ? err.message : "Failed to start Gemini 4 Live";
+      const msg = err instanceof Error ? err.message : "Failed to start Gemini Live 1";
       setError(msg);
       updateStatus("error");
       onNotify?.(msg);

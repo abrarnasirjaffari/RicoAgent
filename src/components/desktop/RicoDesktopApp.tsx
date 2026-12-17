@@ -20,6 +20,7 @@ import {
 } from "./DesktopOnboardingFlow";
 import { DesktopSpacePage } from "./DesktopSpacePage";
 import { DesktopStatusDrawer } from "./DesktopStatusDrawer";
+import { subscribeOverlayCommand } from "./overlay/overlayClient";
 import { useGeminiLiveVoice } from "./useGeminiLiveVoice";
 import { isTauriDesktopRuntime } from "./vaultClient";
 import { DesktopSettingsModal } from "./settings/DesktopSettingsModal";
@@ -250,7 +251,7 @@ const INITIAL_SETTINGS: DesktopSettingsState = {
   currency: "USD ($)",
   activeSpaceRole: "Company CFO",
   cfoEmail: "rico@yourcompany.com",
-  mainModel: "Gemini 2.5 (Free Tier)",
+  mainModel: "Gemini 4 Hydrogen (Free Tier)",
   decisionModel: "gemini-decision-2",
 
   browserSpeed: "turbo",
@@ -562,7 +563,7 @@ export function RicoDesktopApp() {
     []
   );
 
-  // Real-time Gemini 4 Live (`gemini-4-live`) Voice + Change-Gated Tab Vision
+  // Real-time Gemini Live 1 (`gemini-live-1`) Voice + Change-Gated Tab Vision
   const liveVoice = useGeminiLiveVoice({
     memoryMd: settings.memoryMd,
     soulMd: settings.soulMd,
@@ -983,6 +984,21 @@ export function RicoDesktopApp() {
     };
   }, [disconnectVoice, showToast]);
 
+  // Listen for commands sent from the Floating Top Rico Pill
+  useEffect(() => {
+    return subscribeOverlayCommand((cmd) => {
+      if (cmd.action === "emergency_stop") {
+        setIsTakenOver(true);
+        setIsCallActive(false);
+        disconnectVoice();
+        setIsLiveControlActive(false);
+        showToast("Stopped from Floating Rico Pill");
+      } else if (cmd.action === "open_workspace") {
+        setActiveTab("main-chat");
+      }
+    });
+  }, [disconnectVoice, showToast]);
+
   const handleSelectTab = (tab: DesktopTabId) => {
     setActiveTab(tab);
     setActiveSpaceId(null);
@@ -1315,7 +1331,7 @@ export function RicoDesktopApp() {
         {
           id: `act-${Date.now()}`,
           title: "Ended voice session",
-          description: "Microphone muted and Gemini 4 Live closed",
+          description: "Microphone muted and Gemini Live 1 closed",
           time: nowTimeLabel(),
           kind: "check",
         },
@@ -1333,8 +1349,8 @@ export function RicoDesktopApp() {
     setActivities((cur) => [
       {
         id: `act-${Date.now()}`,
-        title: "Started Gemini 4 Live call",
-        description: "Streaming mic + change-gated tab vision to gemini-4-live",
+        title: "Started Gemini Live 1 call",
+        description: "Streaming mic + change-gated tab vision to gemini-live-1",
         time: nowTimeLabel(),
         kind: "control",
       },

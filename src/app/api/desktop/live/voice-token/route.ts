@@ -6,7 +6,7 @@ export const dynamic = "force-dynamic";
 const AUTH_TOKENS_ENDPOINT =
   "https://generativelanguage.googleapis.com/v1beta/auth_tokens";
 
-const GEMINI_LIVE_MODEL = "gemini-4-live";
+const GEMINI_LIVE_MODEL = "gemini-live-1";
 const GEMINI_LIVE_WS_BASE =
   "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContentConstrained";
 
@@ -58,7 +58,7 @@ export async function POST() {
           ok: false,
           error:
             data?.error?.message ||
-            `Failed to mint Gemini 4 Live ephemeral token (HTTP ${res.status}).`,
+            `Failed to mint Gemini Live 1 ephemeral token (HTTP ${res.status}).`,
         },
         { status: res.status || 502 }
       );
@@ -77,7 +77,7 @@ export async function POST() {
         error:
           err instanceof Error
             ? err.message
-            : "Network error minting Gemini 4 Live token",
+            : "Network error minting Gemini Live 1 token",
       },
       { status: 500 }
     );

@@ -4,6 +4,8 @@ use tauri::{
     App, AppHandle, Emitter, Manager, Runtime,
 };
 
+use crate::overlay;
+
 pub const TRAY_ID: &str = "rico-tray";
 
 pub fn summon_or_focus_main<R: Runtime>(app: &AppHandle<R>) {
@@ -36,15 +38,41 @@ pub fn toggle_main_window<R: Runtime>(app: &AppHandle<R>) {
 }
 
 pub fn setup_tray(app: &App) -> tauri::Result<()> {
-    let show_item = MenuItem::with_id(app, "show_rico", "Open Rico (Ctrl+Space)", true, None::<&str>)?;
+    let pill_item = MenuItem::with_id(
+        app,
+        "toggle_pill",
+        "Floating Live Pill (Ctrl+Space)",
+        true,
+        None::<&str>,
+    )?;
+    let show_item = MenuItem::with_id(
+        app,
+        "show_rico",
+        "Open Rico Workspace (Ctrl+Shift+R)",
+        true,
+        None::<&str>,
+    )?;
     let live_item = MenuItem::with_id(app, "open_live", "Open Live Control", true, None::<&str>)?;
-    let stop_item = MenuItem::with_id(app, "emergency_stop", "Emergency Stop (Esc Esc)", true, None::<&str>)?;
+    let stop_item = MenuItem::with_id(
+        app,
+        "emergency_stop",
+        "Emergency Stop (Esc Esc)",
+        true,
+        None::<&str>,
+    )?;
     let separator = PredefinedMenuItem::separator(app)?;
     let quit_item = MenuItem::with_id(app, "quit_rico", "Quit Rico", true, None::<&str>)?;
 
     let menu = Menu::with_items(
         app,
-        &[&show_item, &live_item, &stop_item, &separator, &quit_item],
+        &[
+            &pill_item,
+            &show_item,
+            &live_item,
+            &stop_item,
+            &separator,
+            &quit_item,
+        ],
     )?;
 
     let mut builder = TrayIconBuilder::with_id(TRAY_ID)
@@ -52,14 +80,19 @@ pub fn setup_tray(app: &App) -> tauri::Result<()> {
         .menu(&menu)
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| match event.id.as_ref() {
+            "toggle_pill" => {
+                overlay::toggle_overlay(app);
+            }
             "show_rico" => {
                 summon_or_focus_main(app);
             }
             "open_live" => {
                 summon_or_focus_main(app);
+                let _ = overlay::show_overlay(app);
                 let _ = app.emit("rico://tray-live-mode", ());
             }
             "emergency_stop" => {
+                overlay::clear_canvas_ink(app);
                 let _ = app.emit("rico://emergency-stop", ());
             }
             "quit_rico" => {

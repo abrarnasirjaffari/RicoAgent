@@ -272,7 +272,14 @@ export function GeneralSettingsPage({
               onChange={(v) => onChange("mainModel", v)}
               isDark={isDark}
               options={[
-                { value: "Gemini 2.5 (Free Tier)", label: "Gemini 2.5 (Free Tier)" },
+                {
+                  value: "Gemini 4 Hydrogen (Free Tier)",
+                  label: "Gemini 4 Hydrogen (Free Tier)",
+                },
+                {
+                  value: "Gemini 3.5 Flash-Lite (Fastest)",
+                  label: "Gemini 3.5 Flash-Lite (Fastest)",
+                },
                 { value: "DeepSeek V3", label: "DeepSeek V3" },
                 { value: "Claude Sonnet", label: "Claude Sonnet" },
                 { value: "OpenAI GPT-4o", label: "OpenAI GPT-4o" },

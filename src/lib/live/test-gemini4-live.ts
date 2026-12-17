@@ -8,7 +8,7 @@ const WS_BASE =
 
 async function testGemini4Live() {
   console.log("==================================================");
-  console.log("🎙️  LIVE Gemini 4 Live (`gemini-4-live`) WebSocket Test");
+  console.log("🎙️  LIVE Gemini Live 1 (`gemini-live-1`) WebSocket Test");
   console.log("==================================================\n");
 
   const apiKey = getConfiguredGeminiApiKey();
@@ -39,7 +39,7 @@ async function testGemini4Live() {
   const tokenMs = Math.round(performance.now() - t0);
   console.log(`PASS  [Ephemeral Token] Minted short-lived token in ${tokenMs}ms`);
 
-  // 2. Open real WebSocket to gemini-4-live using Node 22 built-in WebSocket
+  // 2. Open real WebSocket to gemini-live-1 using Node 22 built-in WebSocket
   const wsUrl = `${WS_BASE}?access_token=${encodeURIComponent(tokenData.name)}`;
   const wsStart = performance.now();
   const ws = new WebSocket(wsUrl);
@@ -54,7 +54,7 @@ async function testGemini4Live() {
   }>((resolve, reject) => {
     const timer = setTimeout(() => {
       ws.close();
-      reject(new Error("Timed out waiting for gemini-4-live response"));
+      reject(new Error("Timed out waiting for gemini-live-1 response"));
     }, 15000);
 
     let setupMs = 0;
@@ -69,7 +69,7 @@ async function testGemini4Live() {
       ws.send(
         JSON.stringify({
           setup: {
-            model: "models/gemini-4-live",
+            model: "models/gemini-live-1",
             generationConfig: {
               responseModalities: ["AUDIO"],
               mediaResolution: "MEDIA_RESOLUTION_LOW",
@@ -117,7 +117,7 @@ async function testGemini4Live() {
         if (msg.error) {
           clearTimeout(timer);
           ws.close();
-          reject(new Error(`Gemini 4 Live error: ${msg.error.message}`));
+          reject(new Error(`Gemini Live 1 error: ${msg.error.message}`));
           return;
         }
 
@@ -178,7 +178,7 @@ async function testGemini4Live() {
 
     ws.onerror = () => {
       clearTimeout(timer);
-      reject(new Error("WebSocket error connecting to gemini-4-live"));
+      reject(new Error("WebSocket error connecting to gemini-live-1"));
     };
 
     ws.onclose = (ev) => {
@@ -190,18 +190,18 @@ async function testGemini4Live() {
   });
 
   assert.ok(result.setupMs > 0, "Expected setupComplete");
-  assert.ok(result.audioChunks > 0, "Expected real PCM audio chunks back from gemini-4-live");
+  assert.ok(result.audioChunks > 0, "Expected real PCM audio chunks back from gemini-live-1");
   console.log(
-    `PASS  [WebSocket Setup] gemini-4-live setupComplete in ${result.setupMs}ms (resumptionHandle=${result.hasResumptionHandle})`
+    `PASS  [WebSocket Setup] gemini-live-1 setupComplete in ${result.setupMs}ms (resumptionHandle=${result.hasResumptionHandle})`
   );
   console.log(
     `PASS  [LIVE Audio Out] Time-to-First-Audio=${result.firstAudioMs}ms · ${result.audioChunks} PCM chunks (${(result.audioBytes / 1024).toFixed(1)} KB)`
   );
   console.log(`PASS  [LIVE Transcript] "${result.transcript}"`);
-  console.log("\n🎉 Gemini 4 Live verified end-to-end!");
+  console.log("\n🎉 Gemini Live 1 verified end-to-end!");
 }
 
 testGemini4Live().catch((err) => {
-  console.error("❌ Gemini 4 Live test failed:", err);
+  console.error("❌ Gemini Live 1 test failed:", err);
   process.exit(1);
 });

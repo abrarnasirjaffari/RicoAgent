@@ -1,10 +1,16 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Least-privilege default capability for Rico main desktop window",
-  "windows": ["main"],
+  "description": "Least-privilege default capability for Rico desktop and live overlay windows",
+  "windows": ["main", "overlay-pill", "overlay-canvas"],
   "permissions": [
     "core:default",
+    "core:window:allow-start-dragging",
+    "core:window:allow-set-size",
+    "core:window:allow-set-position",
+    "core:window:allow-show",
+    "core:window:allow-hide",
+    "core:window:allow-set-focus",
     "notification:default",
     "global-shortcut:default",
     "shell:allow-open"

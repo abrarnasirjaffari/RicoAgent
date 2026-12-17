@@ -1,5 +1,4 @@
 import { NextRequest, NextResponse } from "next/server";
-import { GoogleGenAI } from "@google/genai";
 
 export const dynamic = "force-dynamic";
 
@@ -187,36 +186,103 @@ async function tryOllamaReply(
   }
 }
 
+const DEFAULT_GEMINI_CHAT_MODEL = "gemini-4-hydrogen";
+const FAST_GEMINI_FALLBACK_MODEL = "gemini-3.5-flash-lite";
+
+async function callGeminiGenerateContent(
+  apiKey: string,
+  model: string,
+  thinkingLevel: "LOW" | "MINIMAL",
+  systemPrompt: string,
+  prompt: string
+): Promise<string | null> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 15000);
+  try {
+    const res = await fetch(
+      `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "x-goog-api-key": apiKey,
+        },
+        signal: controller.signal,
+        body: JSON.stringify({
+          systemInstruction: { parts: [{ text: systemPrompt }] },
+          contents: [{ role: "user", parts: [{ text: prompt }] }],
+          generationConfig: {
+            temperature: 0.4,
+            maxOutputTokens: 2048,
+            thinkingConfig: { thinkingLevel },
+          },
+        }),
+      }
+    );
+    if (!res.ok) return null;
+    const data = (await res.json()) as {
+      candidates?: Array<{
+        content?: { parts?: Array<{ text?: string; thought?: boolean }> };
+      }>;
+    };
+    const parts = data.candidates?.[0]?.content?.parts ?? [];
+    const text = parts
+      .filter((p) => !p.thought && typeof p.text === "string")
+      .map((p) => p.text)
+      .join("")
+      .trim();
+    return text || null;
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 async function tryGeminiReply(
   systemPrompt: string,
   history: Array<{ role: "user" | "assistant"; content: string }>,
-  userMessage: string
-): Promise<string | null> {
+  userMessage: string,
+  preferredModel?: string
+): Promise<{ text: string; model: string } | null> {
   const apiKey = process.env.GEMINI_API_KEY;
   if (!apiKey) return null;
-  try {
-    const ai = new GoogleGenAI({ apiKey });
-    const transcript = history
-      .slice(-8)
-      .map((m) => `${m.role === "user" ? "User" : "Rico"}: ${m.content}`)
-      .join("\n");
-    const prompt = transcript
-      ? `${transcript}\nUser: ${userMessage}\nRico:`
-      : userMessage;
 
-    const response = await ai.models.generateContent({
-      model: "gemini-2.5-flash",
-      contents: prompt,
-      config: {
-        systemInstruction: systemPrompt,
-        maxOutputTokens: 320,
-        temperature: 0.4,
-      },
-    });
-    return response.text?.trim() || null;
-  } catch {
-    return null;
-  }
+  const transcript = history
+    .slice(-8)
+    .map((m) => `${m.role === "user" ? "User" : "Rico"}: ${m.content}`)
+    .join("\n");
+  const prompt = transcript
+    ? `${transcript}\nUser: ${userMessage}\nRico:`
+    : userMessage;
+
+  const useFlashLiteFirst = /flash-lite/i.test(preferredModel ?? "");
+  const primary = useFlashLiteFirst
+    ? { model: FAST_GEMINI_FALLBACK_MODEL, thinkingLevel: "MINIMAL" as const }
+    : { model: DEFAULT_GEMINI_CHAT_MODEL, thinkingLevel: "LOW" as const };
+  const secondary = useFlashLiteFirst
+    ? { model: DEFAULT_GEMINI_CHAT_MODEL, thinkingLevel: "LOW" as const }
+    : { model: FAST_GEMINI_FALLBACK_MODEL, thinkingLevel: "MINIMAL" as const };
+
+  const primaryReply = await callGeminiGenerateContent(
+    apiKey,
+    primary.model,
+    primary.thinkingLevel,
+    systemPrompt,
+    prompt
+  );
+  if (primaryReply) return { text: primaryReply, model: primary.model };
+
+  const fallbackReply = await callGeminiGenerateContent(
+    apiKey,
+    secondary.model,
+    secondary.thinkingLevel,
+    systemPrompt,
+    prompt
+  );
+  if (fallbackReply) return { text: fallbackReply, model: secondary.model };
+
+  return null;
 }
 
 export async function POST(req: NextRequest) {
@@ -264,8 +330,16 @@ export async function POST(req: NextRequest) {
       liveReply = await tryOllamaReply(systemPrompt, history, payload.message);
       if (liveReply) providerUsed = "ollama-local";
     } else if (process.env.GEMINI_API_KEY) {
-      liveReply = await tryGeminiReply(systemPrompt, history, payload.message);
-      if (liveReply) providerUsed = "gemini-2.5-flash";
+      const geminiResult = await tryGeminiReply(
+        systemPrompt,
+        history,
+        payload.message,
+        mainModel
+      );
+      if (geminiResult) {
+        liveReply = geminiResult.text;
+        providerUsed = geminiResult.model;
+      }
     }
 
     const fallback = buildSmartLocalReply(payload, approval);

@@ -17,6 +17,7 @@ import {
   PanelRight,
   Phone,
   PhoneOff,
+  PictureInPicture2,
   Play,
   RotateCw,
   ShieldAlert,
@@ -34,6 +35,11 @@ import type {
   LiveControlSessionSnapshot,
 } from "@/lib/live/types";
 import { LiveControlIcon } from "./BrandIcons";
+import {
+  emitOverlayState,
+  toggleLiveOverlay,
+} from "./overlay/overlayClient";
+import { isTauriDesktopRuntime } from "./vaultClient";
 import type {
   LiveVoiceStatus,
   LiveVoiceTranscriptItem,
@@ -192,10 +198,47 @@ export function DesktopLiveControlView({
     };
   }, [memoryMd, postLiveAction]);
 
-  // Forward latest Eyes frame to Gemini 4 Live voice session (change-gated <= 1 FPS)
+  // Forward latest Eyes frame to Gemini Live 1 voice session (change-gated <= 1 FPS)
   useEffect(() => {
     onFrameUpdated?.(session?.frameBase64 ?? null, session?.frameUpdatedAt ?? null);
   }, [session?.frameBase64, session?.frameUpdatedAt, onFrameUpdated]);
+
+  // Sync Live Control snapshot to Floating Rico Pill when active
+  useEffect(() => {
+    if (!session) return;
+    void emitOverlayState({
+      status:
+        session.status === "paused_safety"
+          ? "approval"
+          : session.status === "running"
+            ? "acting"
+            : session.status === "error"
+              ? "error"
+              : "idle",
+      extensionConnected: session.extensionConnected,
+      stepSummary: session.status === "running" ? session.lastMessage : null,
+      costLabel:
+        session.metrics.totalCostUsd > 0
+          ? `$${session.metrics.totalCostUsd.toFixed(4)} est.`
+          : "$0.00 Free Tier",
+      pendingApproval: session.pendingApproval
+        ? {
+            id: session.pendingApproval.id,
+            title:
+              session.pendingApproval.targetLabel ||
+              session.pendingApproval.operation ||
+              "Sensitive action",
+            detail: session.pendingApproval.reason,
+            riskLevel:
+              session.pendingApproval.category === "sensitive_credential"
+                ? "credential"
+                : session.pendingApproval.category === "destructive_action"
+                  ? "destructive"
+                  : "financial",
+          }
+        : null,
+    });
+  }, [session]);
 
   // Poll live Eyes frame & steps while Fast Hands is running or Voice Call is live
   useEffect(() => {
@@ -402,6 +445,24 @@ export function DesktopLiveControlView({
         <div className="flex items-center gap-[8px] shrink-0">
           <button
             type="button"
+            onClick={() => {
+              if (isTauriDesktopRuntime()) {
+                void toggleLiveOverlay();
+              } else {
+                window.open("/overlay/pill", "_blank", "noopener,noreferrer");
+              }
+            }}
+            title="Toggle always-on-top Floating Rico Pill + Click-Through Overlay (Ctrl+Space)"
+            className="h-[36px] rounded-full px-[13px] flex items-center gap-[6px] border bg-white border-[#E6E8ED] text-[#111318] hover:bg-[#F7F8FA] shadow-[0_1px_4px_rgba(15,23,42,0.04)] transition-colors shrink-0 cursor-pointer"
+          >
+            <PictureInPicture2 className="w-[14.5px] h-[14.5px]" strokeWidth={1.7} />
+            <span className="text-[13px] font-medium leading-none whitespace-nowrap">
+              Float Pill
+            </span>
+          </button>
+
+          <button
+            type="button"
             onClick={onToggleCall}
             className={`h-[36px] rounded-full px-[14px] flex items-center gap-[7px] border shadow-[0_1px_4px_rgba(15,23,42,0.04)] transition-colors shrink-0 cursor-pointer ${
               isCallActive
@@ -466,7 +527,7 @@ export function DesktopLiveControlView({
         </div>
       )}
 
-      {/* Active Gemini 4 Live Strip (Silent / Text-Only by default for maximum speed!) */}
+      {/* Active Gemini Live 1 Strip (Silent / Text-Only by default for maximum speed!) */}
       {isCallActive && (
         <div className="w-full rounded-[14px] bg-[#111318] text-white px-[14px] py-[8px] flex flex-wrap items-center justify-between gap-[10px] shadow-[0_8px_24px_rgba(15,23,42,0.16)] shrink-0">
           <div className="flex items-center gap-[10px] min-w-0 flex-1">

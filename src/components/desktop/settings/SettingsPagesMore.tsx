@@ -493,7 +493,7 @@ export function VoiceAvatarSettingsPage({
             Rico Live Voice
           </span>
           <span className={`text-[12.5px] ${c.sub}`}>
-            Real-time voice + active browser vision via gemini-4-live
+            Real-time voice + active browser vision via gemini-live-1
           </span>
         </div>
       </div>

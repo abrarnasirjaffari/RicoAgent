@@ -369,7 +369,7 @@ export function DesktopMainChat({
             <span className="text-[12.5px] font-medium truncate">
               {isCallMuted
                 ? "Live Voice · Microphone muted"
-                : "Live Voice · Rico is listening (gemini-4-live)"}
+                : "Live Voice · Rico is listening (gemini-live-1)"}
             </span>
           </div>
           <div className="flex items-center gap-[6px] shrink-0">
