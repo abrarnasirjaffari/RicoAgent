@@ -6,6 +6,7 @@ use std::time::Duration;
 use tauri::{AppHandle, Runtime};
 
 use crate::os_control::{capture, input, launcher, safety, uia};
+use crate::overlay;
 
 pub const OS_BRIDGE_PORT: u16 = 3011;
 static BRIDGE_STARTED: AtomicBool = AtomicBool::new(false);
@@ -213,6 +214,25 @@ fn handle_client<R: Runtime>(app: &AppHandle<R>, mut stream: TcpStream) {
         ("POST", "/resume") => {
             safety::clear_emergency_stop();
             ("200 OK", json!({ "ok": true, "emergencyStopped": false }))
+        }
+        ("GET", "/overlay/status") => (
+            "200 OK",
+            json!({
+                "ok": true,
+                "visible": overlay::is_overlay_visible(app),
+            }),
+        ),
+        ("POST", "/overlay/show") => match overlay::show_overlay(app) {
+            Ok(()) => ("200 OK", json!({ "ok": true, "visible": true })),
+            Err(e) => ("500 Internal Server Error", json!({ "ok": false, "error": e.to_string() })),
+        },
+        ("POST", "/overlay/hide") => {
+            overlay::hide_overlay(app);
+            ("200 OK", json!({ "ok": true, "visible": false }))
+        }
+        ("POST", "/overlay/toggle") => {
+            let visible = overlay::toggle_overlay(app);
+            ("200 OK", json!({ "ok": true, "visible": visible }))
         }
         _ => (
             "404 Not Found",

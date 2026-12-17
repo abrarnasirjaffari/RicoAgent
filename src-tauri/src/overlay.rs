@@ -1,4 +1,5 @@
 use serde_json::Value;
+use std::sync::Mutex;
 use tauri::{
     AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, Runtime, WebviewUrl,
     WebviewWindow, WebviewWindowBuilder,
@@ -7,21 +8,93 @@ use tauri::{
 pub const PILL_WINDOW_LABEL: &str = "overlay-pill";
 pub const CANVAS_WINDOW_LABEL: &str = "overlay-canvas";
 
-const DEFAULT_PILL_WIDTH: f64 = 680.0;
-const DEFAULT_PILL_HEIGHT: f64 = 84.0;
+const DEFAULT_PILL_WIDTH: f64 = 460.0;
+const DEFAULT_PILL_HEIGHT: f64 = 76.0;
 const PILL_TOP_MARGIN: f64 = 12.0;
 const PILL_SIDE_MARGIN: f64 = 16.0;
+
+static CURRENT_PILL_DOCK: Mutex<Option<String>> = Mutex::new(None);
+
+fn current_dock_position() -> String {
+    CURRENT_PILL_DOCK
+        .lock()
+        .ok()
+        .and_then(|g| g.clone())
+        .unwrap_or_else(|| "top-center".to_string())
+}
+
+fn set_dock_position(pos: &str) {
+    if let Ok(mut g) = CURRENT_PILL_DOCK.lock() {
+        *g = Some(pos.to_string());
+    }
+}
+
+/// Automatically grants WebView2 microphone permission strictly for Rico's own
+/// local loopback origins (`127.0.0.1`, `localhost`, `tauri.localhost`) so the
+/// compact frameless floating pill never silently clips or drops a mic prompt.
+#[cfg(target_os = "windows")]
+pub fn configure_local_mic_permission<R: Runtime>(window: &WebviewWindow<R>) {
+    use webview2_com::Microsoft::Web::WebView2::Win32::{
+        COREWEBVIEW2_PERMISSION_KIND_MICROPHONE, COREWEBVIEW2_PERMISSION_STATE_ALLOW,
+    };
+    use webview2_com::{take_pwstr, PermissionRequestedEventHandler};
+    use windows::core::PWSTR;
+
+    let _ = window.with_webview(|platform_webview| unsafe {
+        if let Ok(core) = platform_webview.controller().CoreWebView2() {
+            let handler = PermissionRequestedEventHandler::create(Box::new(|_sender, args| {
+                if let Some(args) = args {
+                    let mut kind =
+                        webview2_com::Microsoft::Web::WebView2::Win32::COREWEBVIEW2_PERMISSION_KIND(
+                            0,
+                        );
+                    if args.PermissionKind(&mut kind).is_ok()
+                        && kind == COREWEBVIEW2_PERMISSION_KIND_MICROPHONE
+                    {
+                        let mut uri_ptr = PWSTR::null();
+                        let uri = if args.Uri(&mut uri_ptr).is_ok() {
+                            take_pwstr(uri_ptr)
+                        } else {
+                            String::new()
+                        };
+                        let is_local = uri.starts_with("http://127.0.0.1")
+                            || uri.starts_with("http://localhost")
+                            || uri.starts_with("tauri://localhost")
+                            || uri.starts_with("http://tauri.localhost")
+                            || uri.starts_with("https://tauri.localhost");
+                        if is_local {
+                            let _ = args.SetState(COREWEBVIEW2_PERMISSION_STATE_ALLOW);
+                        }
+                    }
+                }
+                Ok(())
+            }));
+            let mut token = 0i64;
+            let _ = core.add_PermissionRequested(&handler, &mut token);
+        }
+    });
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn configure_local_mic_permission<R: Runtime>(_window: &WebviewWindow<R>) {}
 
 fn resolve_overlay_url<R: Runtime>(app: &AppHandle<R>, route_path: &str) -> WebviewUrl {
     let clean = route_path.trim_start_matches('/');
     if let Some(main_win) = app.get_webview_window("main") {
         if let Ok(mut url) = main_win.url() {
-            if url.scheme() == "http" || url.scheme() == "https" {
+            if (url.scheme() == "http" || url.scheme() == "https")
+                && url.host_str().map(|h| h != "tauri.localhost").unwrap_or(false)
+            {
                 url.set_path(&format!("/{clean}"));
                 url.set_query(None);
                 url.set_fragment(None);
                 return WebviewUrl::External(url);
             }
+        }
+    }
+    if cfg!(debug_assertions) {
+        if let Ok(url) = format!("http://127.0.0.1:3000/{clean}").parse() {
+            return WebviewUrl::External(url);
         }
     }
     WebviewUrl::App(clean.into())
@@ -46,14 +119,19 @@ fn primary_monitor_logical_bounds<R: Runtime>(app: &AppHandle<R>) -> (f64, f64, 
 fn apply_windows_click_through_styles<R: Runtime>(window: &WebviewWindow<R>) {
     use windows_sys::Win32::Foundation::HWND;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetWindowLongPtrW, SetWindowLongPtrW, SetWindowPos, GWL_EXSTYLE, HWND_TOPMOST,
-        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+        GetWindowLongPtrW, SetWindowLongPtrW, SetWindowPos, GWL_EXSTYLE, GWL_STYLE, HWND_TOPMOST,
+        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, WS_DISABLED, WS_EX_LAYERED, WS_EX_NOACTIVATE,
         WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
     };
 
     if let Ok(hwnd_raw) = window.hwnd() {
         let hwnd = hwnd_raw.0 as HWND;
         unsafe {
+            // WS_DISABLED + WS_EX_TRANSPARENT guarantees 100% OS-level click-through
+            // across both the outer Tauri HWND and all WebView2 child HWNDs!
+            let current_style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+            SetWindowLongPtrW(hwnd, GWL_STYLE, current_style | (WS_DISABLED as isize));
+
             let current_ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
             let next_ex = current_ex
                 | (WS_EX_LAYERED
@@ -131,17 +209,17 @@ pub fn ensure_pill_window<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Webvi
         .visible(false)
         .build()?;
 
+    configure_local_mic_permission(&window);
     Ok(window)
 }
 
+/// Shows ONLY the sleek floating top pill — never covers the desktop with a
+/// full-screen overlay window unless Guide Mode or Drive Cursor explicitly draws ink!
 pub fn show_overlay<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
-    let canvas = ensure_canvas_window(app)?;
-    let (mx, my, mw, mh) = primary_monitor_logical_bounds(app);
-    let _ = canvas.set_position(LogicalPosition::new(mx, my));
-    let _ = canvas.set_size(LogicalSize::new(mw, mh));
-    let _ = canvas.set_ignore_cursor_events(true);
-    let _ = canvas.show();
-    apply_windows_click_through_styles(&canvas);
+    // Keep full-screen canvas hidden until actual drawing is requested
+    if let Some(canvas) = app.get_webview_window(CANVAS_WINDOW_LABEL) {
+        let _ = canvas.hide();
+    }
 
     let pill = ensure_pill_window(app)?;
     let _ = pill.show();
@@ -210,6 +288,7 @@ pub fn is_live_overlay_visible(app: AppHandle) -> bool {
 #[tauri::command]
 pub fn dock_overlay_pill(app: AppHandle, position: String) -> Result<(), String> {
     let pill = ensure_pill_window(&app).map_err(|e| e.to_string())?;
+    set_dock_position(&position);
     let (mx, my, mw, _mh) = primary_monitor_logical_bounds(&app);
     let scale = pill.scale_factor().unwrap_or(1.0).max(0.5);
     let current_w = pill
@@ -231,10 +310,26 @@ pub fn dock_overlay_pill(app: AppHandle, position: String) -> Result<(), String>
 #[tauri::command]
 pub fn resize_overlay_pill(app: AppHandle, width: f64, height: f64) -> Result<(), String> {
     let pill = ensure_pill_window(&app).map_err(|e| e.to_string())?;
-    let clamped_w = width.clamp(360.0, 920.0);
+    let clamped_w = width.clamp(320.0, 760.0);
     let clamped_h = height.clamp(60.0, 440.0);
     pill.set_size(LogicalSize::new(clamped_w, clamped_h))
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+
+    // Keep horizontal dock alignment clean when pill width changes between compact voice & expanded modes
+    let (mx, _my, mw, _mh) = primary_monitor_logical_bounds(&app);
+    let scale = pill.scale_factor().unwrap_or(1.0).max(0.5);
+    let current_y = pill
+        .outer_position()
+        .map(|p| p.y as f64 / scale)
+        .unwrap_or(PILL_TOP_MARGIN);
+    let dock = current_dock_position();
+    let x = match dock.as_str() {
+        "top-left" => mx + PILL_SIDE_MARGIN,
+        "top-right" => mx + (mw - clamped_w - PILL_SIDE_MARGIN).max(PILL_SIDE_MARGIN),
+        _ => mx + ((mw - clamped_w) / 2.0).max(PILL_SIDE_MARGIN),
+    };
+    let _ = pill.set_position(LogicalPosition::new(x, current_y));
+    Ok(())
 }
 
 #[tauri::command]
@@ -244,16 +339,27 @@ pub fn emit_overlay_draw(app: AppHandle, payload: Value) -> Result<(), String> {
         .and_then(|v| v.as_str())
         .unwrap_or("");
 
-    if kind != "clear_all" && kind != "clear_ink" {
-        let canvas = ensure_canvas_window(&app).map_err(|e| e.to_string())?;
-        if !canvas.is_visible().unwrap_or(false) {
-            let (mx, my, mw, mh) = primary_monitor_logical_bounds(&app);
-            let _ = canvas.set_position(LogicalPosition::new(mx, my));
-            let _ = canvas.set_size(LogicalSize::new(mw, mh));
-            let _ = canvas.set_ignore_cursor_events(true);
-            let _ = canvas.show();
-            apply_windows_click_through_styles(&canvas);
+    let is_clear_or_stop = kind == "clear_all"
+        || kind == "clear_ink"
+        || (kind == "drive_status"
+            && payload.get("active").and_then(|v| v.as_bool()) == Some(false));
+
+    if is_clear_or_stop {
+        let _ = app.emit("rico://overlay-draw", payload);
+        if let Some(canvas) = app.get_webview_window(CANVAS_WINDOW_LABEL) {
+            let _ = canvas.hide();
         }
+        return Ok(());
+    }
+
+    let canvas = ensure_canvas_window(&app).map_err(|e| e.to_string())?;
+    if !canvas.is_visible().unwrap_or(false) {
+        let (mx, my, mw, mh) = primary_monitor_logical_bounds(&app);
+        let _ = canvas.set_position(LogicalPosition::new(mx, my));
+        let _ = canvas.set_size(LogicalSize::new(mw, mh));
+        let _ = canvas.set_ignore_cursor_events(true);
+        let _ = canvas.show();
+        apply_windows_click_through_styles(&canvas);
     }
 
     app.emit("rico://overlay-draw", payload)

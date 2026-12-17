@@ -7,7 +7,7 @@ pub mod tray;
 pub mod vault;
 
 use serde::Serialize;
-use tauri::{AppHandle, WindowEvent};
+use tauri::{AppHandle, Manager, WindowEvent};
 
 #[derive(Serialize)]
 pub struct DesktopRuntimeInfo {
@@ -60,6 +60,18 @@ pub fn run() {
             tray::setup_tray(app)?;
             hotkeys::register_default_shortcuts(app)?;
             os_control::init_os_engine(app.handle().clone());
+            if let Some(main_win) = app.get_webview_window("main") {
+                overlay::configure_local_mic_permission(&main_win);
+            }
+            // Pre-warm the compact floating pill (hidden) so Ctrl+Space appears instantaneously
+            let warm_handle = app.handle().clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(900));
+                let handle_for_main = warm_handle.clone();
+                let _ = warm_handle.run_on_main_thread(move || {
+                    let _ = overlay::ensure_pill_window(&handle_for_main);
+                });
+            });
             Ok(())
         })
         .on_window_event(|window, event| {

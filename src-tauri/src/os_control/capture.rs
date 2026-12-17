@@ -144,6 +144,13 @@ mod win_capture {
                 .AcquireNextFrame(90, &mut frame_info, &mut resource)
                 .map_err(|e| format!("AcquireNextFrame failed: {e}"))?;
 
+            // Fresh DXGI duplication sessions often return LastPresentTime == 0 (all-black frame)
+            // before the next desktop compose; fall back to GDI BitBlt immediately in that case.
+            if frame_info.LastPresentTime == 0 {
+                let _ = duplication.ReleaseFrame();
+                return Err("DXGI initial blank frame (LastPresentTime=0)".into());
+            }
+
             let tex: ID3D11Texture2D = resource
                 .ok_or("No DXGI resource")?
                 .cast()
@@ -189,6 +196,22 @@ mod win_capture {
 
             context.Unmap(&staging, 0);
             let _ = duplication.ReleaseFrame();
+
+            // Guard against blank black DXGI frames (e.g. first compose on hybrid GPU)
+            let mut has_non_black = false;
+            let sample_step = (copied.len() / 2048).max(4) & !3;
+            let mut idx = 0;
+            while idx + 2 < copied.len() {
+                if copied[idx] != 0 || copied[idx + 1] != 0 || copied[idx + 2] != 0 {
+                    has_non_black = true;
+                    break;
+                }
+                idx += sample_step;
+            }
+            if !has_non_black {
+                return Err("DXGI returned all-black frame".into());
+            }
+
             Ok((copied, width, height, stride))
         }
     }

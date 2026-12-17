@@ -3,15 +3,15 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import Image from "next/image";
 import {
-  AlignCenter,
-  AlignLeft,
-  AlignRight,
   ArrowUp,
   Check,
   Eraser,
   ExternalLink,
+  Keyboard,
   Mic,
   MicOff,
+  MoreHorizontal,
+  RefreshCw,
   ShieldAlert,
   Sparkles,
   Square,
@@ -49,15 +49,16 @@ import type {
   OverlayStatus,
 } from "./overlayTypes";
 
-const PILL_WIDTH = 680;
-const PILL_COMPACT_HEIGHT = 76;
+const PILL_WIDTH_COMPACT = 460;
+const PILL_WIDTH_EXPANDED = 560;
+const PILL_COMPACT_HEIGHT = 72;
 
 const ANSWER_THEME_STYLES: Record<
   OverlayAnswerTheme,
   { card: string; meta: string; dot: string; label: string }
 > = {
   obsidian: {
-    card: "bg-[#111318]/94 text-white border-white/12",
+    card: "bg-[#12141A]/95 text-white border-white/15",
     meta: "text-white/55",
     dot: "bg-[#1E222B] ring-white/50",
     label: "Obsidian",
@@ -82,6 +83,8 @@ const ANSWER_THEME_STYLES: Record<
   },
 };
 
+const WAVE_WEIGHTS = [0.42, 0.78, 1.0, 0.72, 0.45];
+
 function looksLikeBrowserOrActionGoal(text: string): boolean {
   return /\b(open|go to|visit|navigate|click|scroll|search|fill|apply|type|press|message|whatsapp|canva|stripe|aws|gmail|tab|reload|back|submit|buy|checkout)\b/i.test(
     text
@@ -100,8 +103,10 @@ function looksLikeMultiStepPlanGoal(text: string): boolean {
 
 export function RicoFloatingPill() {
   const [input, setInput] = useState("");
+  const [typingMode, setTypingMode] = useState(false);
   const [mode, setMode] = useState<OverlayMode>("act");
   const [status, setStatus] = useState<OverlayStatus>("idle");
+  const [heardText, setHeardText] = useState<string | null>(null);
   const [answerText, setAnswerText] = useState<string | null>(null);
   const [answerTheme, setAnswerTheme] = useState<OverlayAnswerTheme>("obsidian");
   const [stepSummary, setStepSummary] = useState<string | null>(null);
@@ -110,7 +115,7 @@ export function RicoFloatingPill() {
   const [extensionConnected, setExtensionConnected] = useState(false);
   const [dock, setDock] = useState<OverlayDockPosition>("top-center");
   const [cursorSpeed, setCursorSpeed] = useState<OsCursorSpeed>("fast");
-  const [showDockMenu, setShowDockMenu] = useState(false);
+  const [showMoreMenu, setShowMoreMenu] = useState(false);
   const [showAppNotes, setShowAppNotes] = useState(false);
   const [appNotesMap, setAppNotesMap] = useState<
     Record<string, { app: string; instructions: string }>
@@ -127,16 +132,18 @@ export function RicoFloatingPill() {
 
   const inputRef = useRef<HTMLInputElement | null>(null);
   const lastEscRef = useRef<number>(0);
+  const autoConnectedOnceRef = useRef(false);
+  const lastToolResultAtRef = useRef<number>(0);
+  const [answerHovered, setAnswerHovered] = useState(false);
 
   useEffect(() => {
     document.documentElement.classList.add("rico-overlay-transparent");
-    window.setTimeout(() => inputRef.current?.focus(), 60);
     return () => {
       document.documentElement.classList.remove("rico-overlay-transparent");
     };
   }, []);
 
-  // Hydrate OS cursor speed & poll extension connection status softly
+  // Hydrate OS cursor speed & softly check Chrome Extension status
   useEffect(() => {
     let cancelled = false;
     void osGetStatus().then((st) => {
@@ -160,25 +167,137 @@ export function RicoFloatingPill() {
       }
     };
     void probe();
-    const timer = window.setInterval(() => void probe(), 4000);
+    const timer = window.setInterval(() => void probe(), 5000);
     return () => {
       cancelled = true;
       window.clearInterval(timer);
     };
   }, []);
 
-  // Live voice hook (gemini-live-1, silent text-first by default)
+  // Live voice hook (gemini-live-1, real mic level + live heard transcript + OS open_app & PC planner tools)
   const liveVoice = useGeminiLiveVoice({
     memoryMd: "",
     soulMd: "",
-    onNotify: (msg) => {
-      setStepSummary(msg);
+    onUserTranscript: (spoken) => {
+      setHeardText(spoken);
+      setAnswerText(null);
     },
-    onToolExecuted: (summary) => {
+    onRicoReply: (reply) => {
+      // Don't overwrite a crisp local tool confirmation that just arrived
+      if (Date.now() - lastToolResultAtRef.current < 2500) return;
+      if (reply.trim()) {
+        setAnswerText(reply.trim());
+      }
+    },
+    onPlanStarted: (goal) => {
+      setPlanRunning(true);
+      setStatus("acting");
+      setStepSummary(`Running: ${goal}`);
+    },
+    onToolExecuted: (summary, toolName) => {
+      lastToolResultAtRef.current = Date.now();
       setAnswerText(summary);
+      setStepSummary(null);
+      setLatencyMs(null);
+      if (toolName === "open_app") {
+        setCostLabel("Local OS");
+      }
       setStatus("idle");
     },
+    onNotify: (msg) => {
+      if (msg && msg !== "Listening…") {
+        setStepSummary(msg);
+      }
+    },
   });
+
+  const { connect: connectVoice, disconnect: disconnectVoice } = liveVoice;
+
+  // Auto-start listening immediately when summoned via Ctrl+Space inside Tauri,
+  // and cleanly disconnect the microphone whenever the pill is hidden!
+  useEffect(() => {
+    if (!isTauriDesktopRuntime()) return;
+
+    let disposed = false;
+    const unlisteners: Array<() => void> = [];
+    void (async () => {
+      try {
+        const [{ listen }, { getCurrentWindow }] = await Promise.all([
+          import("@tauri-apps/api/event"),
+          import("@tauri-apps/api/window"),
+        ]);
+        if (disposed) return;
+
+        // Only auto-connect mic on mount if the pill window is actually visible right now
+        const visibleNow = await getCurrentWindow().isVisible().catch(() => false);
+        if (!disposed && visibleNow && !autoConnectedOnceRef.current) {
+          autoConnectedOnceRef.current = true;
+          void connectVoice();
+        }
+
+        const uVis = await listen<{ visible?: boolean }>(
+          "rico://overlay-visibility",
+          (ev) => {
+            if (ev.payload?.visible) {
+              autoConnectedOnceRef.current = true;
+              setShowMoreMenu(false);
+              setShowAppNotes(false);
+              setTypingMode(false);
+              setHeardText(null);
+              void connectVoice();
+            } else {
+              disconnectVoice();
+              setShowMoreMenu(false);
+              setShowAppNotes(false);
+            }
+          }
+        );
+
+        const uStop = await listen("rico://emergency-stop", () => {
+          setPlanRunning(false);
+          setStatus("idle");
+          setStepSummary(null);
+          setPendingApproval(null);
+          setPendingMessage(null);
+          setInkActive(false);
+          disconnectVoice();
+        });
+
+        const uTakeover = await listen<{ detail?: string }>(
+          "rico://user-takeover",
+          (ev) => {
+            setStatus("idle");
+            setStepSummary(null);
+            setAnswerText(
+              `Paused — you took control (${ev.payload?.detail || "input detected"}).`
+            );
+          }
+        );
+
+        unlisteners.push(uVis, uStop, uTakeover);
+      } catch {
+        // ignore
+      }
+    })();
+
+    return () => {
+      disposed = true;
+      for (const u of unlisteners) {
+        try {
+          u();
+        } catch {
+          // ignore
+        }
+      }
+    };
+  }, [connectVoice, disconnectVoice]);
+
+  // Focus text input automatically whenever typing mode opens
+  useEffect(() => {
+    if (typingMode) {
+      window.setTimeout(() => inputRef.current?.focus(), 30);
+    }
+  }, [typingMode]);
 
   // Subscribe to state pushes from Main Window / Live Control
   useEffect(() => {
@@ -243,9 +362,7 @@ export function RicoFloatingPill() {
 
         if (p.status === "running") {
           setStatus("acting");
-          setStepSummary(
-            `Step ${p.currentStep}/${p.maxSteps} · ${p.lastMessage} (type here to steer live)`
-          );
+          setStepSummary(`Step ${p.currentStep}/${p.maxSteps} · ${p.lastMessage}`);
         } else if (p.status === "paused_message" && p.pendingMessage) {
           setPlanRunning(false);
           setPendingMessage(p.pendingMessage);
@@ -328,32 +445,59 @@ export function RicoFloatingPill() {
     };
   }, [showAppNotes, selectedNoteApp]);
 
-  // Dynamically resize the native Tauri pill window so transparent areas never block apps below
+  // Auto-collapse short confirmation toasts back to the sleek compact pill after 4.5s
+  // (pauses while hovering, never auto-dismisses errors or long multi-sentence answers)
   useEffect(() => {
+    if (!answerText || answerHovered || status === "error") return;
+    if (answerText.length > 90) return;
+    const timer = window.setTimeout(() => {
+      setAnswerText(null);
+      setHeardText(null);
+    }, 4500);
+    return () => window.clearTimeout(timer);
+  }, [answerText, answerHovered, status]);
+
+  // Dynamically size & keep the native Tauri pill window compact and centered
+  useEffect(() => {
+    const needsWide =
+      typingMode ||
+      showMoreMenu ||
+      showAppNotes ||
+      Boolean(pendingApproval) ||
+      Boolean(pendingMessage) ||
+      Boolean(answerText);
+
+    const targetWidth = needsWide ? PILL_WIDTH_EXPANDED : PILL_WIDTH_COMPACT;
     let targetHeight = PILL_COMPACT_HEIGHT;
+
     if (pendingApproval) {
-      targetHeight = 228;
+      targetHeight = 224;
     } else if (pendingMessage) {
-      targetHeight = 204;
+      targetHeight = 198;
     } else if (showAppNotes) {
-      targetHeight = 250;
+      targetHeight = 244;
+    } else if (showMoreMenu) {
+      targetHeight = 226;
     } else if (answerText) {
-      const lines = Math.min(5, Math.ceil(answerText.length / 72));
+      const lines = Math.min(5, Math.ceil(answerText.length / 60));
       targetHeight = 148 + lines * 18;
-    } else if (showDockMenu) {
-      targetHeight = 128;
+    } else if (liveVoice.error && !typingMode) {
+      targetHeight = 122;
     } else if (stepSummary && status !== "idle") {
-      targetHeight = 114;
+      targetHeight = 112;
     }
-    void resizeOverlayPill(PILL_WIDTH, targetHeight);
+
+    void resizeOverlayPill(targetWidth, targetHeight);
   }, [
     answerText,
+    liveVoice.error,
     pendingApproval,
     pendingMessage,
     showAppNotes,
-    showDockMenu,
-    stepSummary,
+    showMoreMenu,
     status,
+    stepSummary,
+    typingMode,
   ]);
 
   const handleEmergencyStop = useCallback(() => {
@@ -377,63 +521,34 @@ export function RicoFloatingPill() {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ action: "stop" }),
     }).catch(() => {});
-    setAnswerText("Stopped — all active Rico actions halted.");
-  }, [liveVoice]);
-
-  // Listen for OS-wide Esc Esc Emergency Stop & Instant Mouse/Keyboard User Takeover from Rust
-  useEffect(() => {
-    if (!isTauriDesktopRuntime()) return;
-    let disposed = false;
-    const unlisteners: Array<() => void> = [];
-    void (async () => {
-      try {
-        const { listen } = await import("@tauri-apps/api/event");
-        if (disposed) return;
-        const u1 = await listen("rico://emergency-stop", () => {
-          setStatus("idle");
-          setStepSummary(null);
-          setPendingApproval(null);
-          setPendingMessage(null);
-          setInkActive(false);
-          liveVoice.disconnect();
-        });
-        const u2 = await listen<{ detail?: string }>("rico://user-takeover", (ev) => {
-          setStatus("idle");
-          setStepSummary(null);
-          setAnswerText(
-            `Paused — you took control (${ev.payload?.detail || "input detected"}).`
-          );
-        });
-        unlisteners.push(u1, u2);
-      } catch {
-        // ignore
-      }
-    })();
-    return () => {
-      disposed = true;
-      for (const u of unlisteners) {
-        try {
-          u();
-        } catch {
-          // ignore
-        }
-      }
-    };
+    setAnswerText("Stopped.");
   }, [liveVoice]);
 
   const handleToggleVoice = useCallback(() => {
-    if (liveVoice.status === "connected" || liveVoice.status === "connecting") {
+    if (liveVoice.status === "connected" || liveVoice.status === "speaking") {
+      liveVoice.toggleMute();
+    } else if (liveVoice.status === "connecting") {
       liveVoice.disconnect();
       setStatus("idle");
       setStepSummary(null);
     } else {
+      setTypingMode(false);
       setStatus("listening");
-      setStepSummary("Connecting Gemini Live 1 (Text-First)…");
       void liveVoice.connect();
     }
   }, [liveVoice]);
 
-  // Keyboard shortcuts: Ctrl+D toggles Voice/Type, Esc Esc triggers global Emergency Stop
+  const handleHide = useCallback(() => {
+    liveVoice.disconnect();
+    setShowMoreMenu(false);
+    setShowAppNotes(false);
+    void hideLiveOverlay();
+  }, [liveVoice]);
+
+  // Keyboard shortcuts:
+  // - Ctrl+D toggles Voice/Mute
+  // - Typing any printable letter automatically switches into clean Type Mode!
+  // - Single Esc closes menu/type mode; double Esc triggers global Emergency Stop
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "d") {
@@ -441,23 +556,48 @@ export function RicoFloatingPill() {
         handleToggleVoice();
         return;
       }
+
       if (e.key === "Escape") {
         const now = Date.now();
         if (now - lastEscRef.current < 450) {
           e.preventDefault();
           handleEmergencyStop();
-        } else {
-          lastEscRef.current = now;
+          return;
         }
+        lastEscRef.current = now;
+        if (showMoreMenu) {
+          setShowMoreMenu(false);
+        } else if (showAppNotes) {
+          setShowAppNotes(false);
+        } else if (typingMode && !input.trim()) {
+          setTypingMode(false);
+        }
+        return;
+      }
+
+      // If user starts typing while in compact Voice Mode, seamlessly switch to Type Mode
+      const activeTag = document.activeElement?.tagName.toLowerCase();
+      const inInput = activeTag === "input" || activeTag === "textarea";
+      if (
+        !inInput &&
+        !e.ctrlKey &&
+        !e.metaKey &&
+        !e.altKey &&
+        e.key.length === 1 &&
+        e.key !== " "
+      ) {
+        setTypingMode(true);
+        setShowMoreMenu(false);
+        setInput((prev) => prev + e.key);
+        e.preventDefault();
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [handleEmergencyStop, handleToggleVoice]);
+  }, [handleEmergencyStop, handleToggleVoice, input, showAppNotes, showMoreMenu, typingMode]);
 
   const handleDock = (nextDock: OverlayDockPosition) => {
     setDock(nextDock);
-    setShowDockMenu(false);
     void dockOverlayPill(nextDock);
   };
 
@@ -472,24 +612,24 @@ export function RicoFloatingPill() {
     const text = input.trim();
     if (!text) return;
 
-    // Instant voice-silence command
     if (/^(stop talking|don'?t talk|be quiet|just do the work)$/i.test(text)) {
       if (liveVoice.speakReplies) {
         liveVoice.toggleSpeakReplies();
       }
       setInput("");
-      setAnswerText("Silent Text-Only mode active.");
+      setAnswerText("Silent text-only mode active.");
       return;
     }
 
     setInput("");
-    setShowDockMenu(false);
+    setHeardText(text);
+    setShowMoreMenu(false);
     setPendingApproval(null);
     const t0 = performance.now();
 
     if (mode === "guide") {
       setStatus("guiding");
-      setStepSummary("Finding the best visual cue…");
+      setStepSummary("Finding where to point…");
       setInkActive(true);
 
       const screenW = typeof window !== "undefined" ? window.screen.availWidth || 1440 : 1440;
@@ -501,7 +641,7 @@ export function RicoFloatingPill() {
         type: "drive_status",
         active: true,
         mode: "guide",
-        label: "Rico Guide Mode · Showing you where to click (no auto-clicks)",
+        label: "Rico Guide Mode · Visual hints only",
       });
       void emitOverlayDraw({
         type: "guide_circle",
@@ -532,12 +672,10 @@ export function RicoFloatingPill() {
             settings: { mainModel: "Gemini 4 Hydrogen (Free Tier)" },
           }),
         });
-        const data = (await res.json()) as { reply?: string; provider?: string };
+        const data = (await res.json()) as { reply?: string };
         const reply =
-          data.reply?.trim() ||
-          "Follow the highlighted amber ring on screen to complete this step.";
-        const ms = Math.round(performance.now() - t0);
-        setLatencyMs(ms);
+          data.reply?.trim() || "Follow the amber ring on screen.";
+        setLatencyMs(Math.round(performance.now() - t0));
         setAnswerText(reply);
         setStepSummary(null);
         setStatus("idle");
@@ -557,7 +695,7 @@ export function RicoFloatingPill() {
       return;
     }
 
-    // Act Mode: check 0 ms native Whole-PC App Launcher first ("open chrome", "open whatsapp", "open excel", etc.)
+    // Act Mode: 0 ms native Whole-PC App Launcher ("open chrome", "open whatsapp", "open excel", etc.)
     const directOsApp = parseDirectOsAppCommand(text);
     if (directOsApp) {
       setStatus("acting");
@@ -565,7 +703,7 @@ export function RicoFloatingPill() {
       const launchRes = await osLaunchApp(directOsApp.app, directOsApp.arg);
       if (launchRes) {
         setLatencyMs(Math.round(performance.now() - t0));
-        setCostLabel("$0.00 Local OS");
+        setCostLabel("Local OS");
         setAnswerText(launchRes.message);
         setStatus(launchRes.ok ? "idle" : "error");
         setStepSummary(null);
@@ -573,9 +711,9 @@ export function RicoFloatingPill() {
       }
     }
 
-    // Live Mid-Task Steering ("Keep Focus in Rico"): redirect an active plan without restarting!
+    // Live Mid-Task Steering
     if (planRunning || pendingMessage) {
-      setStepSummary(`Steering live: "${text}"…`);
+      setStepSummary(`Steering: “${text}”…`);
       try {
         const res = await fetch("/api/desktop/live/plan", {
           method: "POST",
@@ -601,16 +739,16 @@ export function RicoFloatingPill() {
       return;
     }
 
-    // Multi-step Whole-PC + Real Chrome Streaming Planner (WhatsApp, Canva, compound tasks)
+    // Multi-step Whole-PC + Real Chrome Streaming Planner
     if (looksLikeMultiStepPlanGoal(text)) {
       setStatus("acting");
       setAnswerText(null);
-      setStepSummary(`Starting continuous plan: "${text}"…`);
+      setStepSummary(`Starting: “${text}”…`);
       void emitOverlayDraw({
         type: "drive_status",
         active: true,
         mode: extensionConnected ? "background" : "drive",
-        label: "Rico Multi-Step Planner · Type in pill to steer live · Esc Esc to stop",
+        label: "Rico is working · Esc Esc to stop",
       });
       try {
         const res = await fetch("/api/desktop/live/plan", {
@@ -635,17 +773,10 @@ export function RicoFloatingPill() {
       return;
     }
 
-    // Route browser/action instructions straight to Live Control Fast Hands,
-    // or crisp on-screen Q&A straight to Gemini 4 Hydrogen
+    // Browser action vs Crisp Q&A
     const shouldAct = looksLikeBrowserOrActionGoal(text);
     setStatus(shouldAct ? "acting" : "thinking");
-    setStepSummary(
-      shouldAct
-        ? extensionConnected
-          ? "Running Fast Hands in your Chrome…"
-          : "Running Fast Hands + Eyes…"
-        : "Thinking with Gemini 4 Hydrogen…"
-    );
+    setStepSummary(shouldAct ? "Working in Chrome…" : "Thinking…");
 
     if (shouldAct) {
       void emitOverlayCommand({ action: "run_goal", goal: text, mode: "act" });
@@ -674,15 +805,14 @@ export function RicoFloatingPill() {
           session?: LiveControlSessionSnapshot;
         };
 
-        const ms = Math.round(performance.now() - t0);
-        setLatencyMs(ms);
+        setLatencyMs(Math.round(performance.now() - t0));
 
         if (typeof data.session?.extensionConnected === "boolean") {
           setExtensionConnected(data.session.extensionConnected);
         }
         if (typeof data.session?.metrics?.totalCostUsd === "number") {
           const c = data.session.metrics.totalCostUsd;
-          setCostLabel(c > 0 ? `$${c.toFixed(4)} est.` : "$0.00 Free Tier");
+          setCostLabel(c > 0 ? `$${c.toFixed(4)}` : "Free Tier");
         }
 
         const cursor = data.session?.cursor;
@@ -740,7 +870,7 @@ export function RicoFloatingPill() {
               lastStep?.summary ||
               (lastStep?.targetLabel
                 ? `Done: ${lastStep.operation} on ${lastStep.targetLabel}.`
-                : `Completed: "${text}".`)
+                : `Done: “${text}”.`)
           );
         }
         setStepSummary(null);
@@ -767,7 +897,7 @@ export function RicoFloatingPill() {
           settings: { mainModel: "Gemini 4 Hydrogen (Free Tier)" },
         }),
       });
-      const data = (await res.json()) as { reply?: string; provider?: string };
+      const data = (await res.json()) as { reply?: string };
       setLatencyMs(Math.round(performance.now() - t0));
       setAnswerText(data.reply?.trim() || "Ready.");
       setStatus("idle");
@@ -802,311 +932,447 @@ export function RicoFloatingPill() {
       setAnswerText(
         approved
           ? `Approved: ${current?.title ?? "action"}.`
-          : `Denied and blocked: ${current?.title ?? "action"}.`
+          : `Blocked: ${current?.title ?? "action"}.`
       );
     } catch {
-      setAnswerText(approved ? "Approval sent." : "Action blocked.");
+      setAnswerText(approved ? "Approved." : "Blocked.");
     } finally {
       setStatus("idle");
       void emitOverlayDraw({ type: "drive_status", active: false });
     }
   };
 
-  const isBusy =
+  const isListeningLive =
+    (liveVoice.status === "connected" || liveVoice.status === "speaking") &&
+    !liveVoice.isMuted;
+  const isActing =
     status === "thinking" ||
     status === "acting" ||
     status === "guiding" ||
-    liveVoice.status === "connected" ||
-    liveVoice.status === "connecting";
+    planRunning;
 
   const statusRingClass =
     status === "approval"
-      ? "ring-2 ring-[#FB7185] shadow-[0_0_16px_rgba(251,113,133,0.65)]"
-      : status === "listening" || liveVoice.status === "connected"
-        ? "ring-2 ring-[#34D399] shadow-[0_0_16px_rgba(52,211,153,0.65)]"
-        : status === "guiding" || mode === "guide"
-          ? "ring-2 ring-[#FBBF24] shadow-[0_0_14px_rgba(251,191,36,0.55)]"
-          : status === "acting" || status === "thinking"
-            ? "ring-2 ring-[#38BDF8] shadow-[0_0_16px_rgba(56,189,248,0.7)]"
+      ? "ring-2 ring-[#FB7185] shadow-[0_0_16px_rgba(251,113,133,0.6)]"
+      : isActing
+        ? "ring-2 ring-[#38BDF8] shadow-[0_0_16px_rgba(56,189,248,0.65)]"
+        : isListeningLive
+          ? "ring-2 ring-[#34D399] shadow-[0_0_16px_rgba(52,211,153,0.55)]"
+          : mode === "guide"
+            ? "ring-2 ring-[#FBBF24] shadow-[0_0_14px_rgba(251,191,36,0.5)]"
             : "ring-1 ring-white/20";
 
   const themeStyle = ANSWER_THEME_STYLES[answerTheme];
+  const activeTranscript = liveVoice.latestUserTranscript || heardText;
+
+  // Clean center label in compact Voice Mode
+  const voiceCenterLabel = (() => {
+    if (isActing && stepSummary) return stepSummary;
+    if (liveVoice.status === "connecting") return "Connecting mic…";
+    if (liveVoice.status === "error") return "Mic unavailable · click to retry or type";
+    if (liveVoice.isMuted && liveVoice.isConnected) return "Muted · click mic or type";
+    if (isListeningLive && activeTranscript) return `“${activeTranscript}”`;
+    if (isListeningLive) return "Listening… say “open chrome”";
+    return "Tap mic or start typing…";
+  })();
 
   return (
-    <div className="w-full h-full bg-transparent flex flex-col items-center pt-[8px] px-[10px] select-none">
-      {/* Main Animated Floating Pill Capsule */}
+    <div className="w-full h-full bg-transparent flex flex-col items-center pt-[10px] px-[16px] select-none">
+      {/* Sleek Skydive-Style Floating Pill Capsule */}
       <form
         onSubmit={(e) => void handleSubmit(e)}
-        className={`w-full max-w-[656px] h-[52px] rounded-full bg-[#111318]/94 backdrop-blur-2xl border border-white/14 px-[8px] flex items-center gap-[8px] transition-all duration-200 ${
-          isBusy
+        style={{ backgroundColor: "rgba(17, 19, 25, 0.96)" }}
+        className={`w-full ${
+          typingMode || showMoreMenu || showAppNotes || answerText || pendingApproval || pendingMessage
+            ? "max-w-[524px]"
+            : "max-w-[424px]"
+        } h-[50px] rounded-full border border-white/15 px-[7px] flex items-center gap-[8px] transition-all duration-200 ${
+          isActing
             ? "rico-pill-active-aura"
-            : "shadow-[0_12px_34px_rgba(9,13,24,0.38)]"
+            : isListeningLive
+              ? "shadow-[0_8px_22px_rgba(0,0,0,0.42),0_0_0_1px_rgba(52,211,153,0.35)]"
+              : "shadow-[0_8px_22px_rgba(0,0,0,0.4)]"
         }`}
       >
-        {/* Draggable Rico Avatar Handle */}
+        {/* Draggable Rico Orb */}
         <button
           type="button"
           data-tauri-drag-region
           onMouseDown={(e) => {
             if (e.button === 0) void startOverlayPillDrag();
           }}
-          title="Drag Rico Pill anywhere on screen"
-          className={`relative w-[36px] h-[36px] rounded-full bg-[#1B1F29] flex items-center justify-center shrink-0 cursor-grab active:cursor-grabbing transition-all ${statusRingClass}`}
+          title="Drag Rico anywhere"
+          className={`relative w-[34px] h-[34px] rounded-full bg-[#1C202B] flex items-center justify-center shrink-0 cursor-grab active:cursor-grabbing transition-all ${statusRingClass}`}
         >
           <Image
             src="/brand-rico-mark-transparent.png"
             alt="Rico"
-            width={24}
-            height={24}
+            width={22}
+            height={22}
             unoptimized
             className="pointer-events-none object-contain"
           />
           <span
-            className={`absolute -bottom-[1px] -right-[1px] w-[9px] h-[9px] rounded-full border-[1.5px] border-[#111318] ${
+            className={`absolute -bottom-[1px] -right-[1px] w-[8px] h-[8px] rounded-full border-[1.5px] border-[#111319] ${
               status === "approval"
                 ? "bg-[#FB7185]"
-                : liveVoice.status === "connected"
-                  ? "bg-[#34D399] rico-live-dot"
-                  : mode === "guide"
-                    ? "bg-[#FBBF24]"
-                    : extensionConnected
-                      ? "bg-[#38BDF8]"
-                      : "bg-[#94A3B8]"
+                : isActing
+                  ? "bg-[#38BDF8] rico-live-dot"
+                  : isListeningLive
+                    ? "bg-[#34D399] rico-live-dot"
+                    : liveVoice.status === "error"
+                      ? "bg-[#F59E0B]"
+                      : "bg-[#64748B]"
             }`}
           />
         </button>
 
-        {/* Compact Act / Guide Mode Switcher */}
-        <div className="flex items-center rounded-full bg-white/[0.07] p-[2px] shrink-0">
-          <button
-            type="button"
-            onClick={() => setMode("act")}
-            className={`h-[26px] px-[9px] rounded-full text-[11.5px] font-medium transition-colors cursor-pointer ${
-              mode === "act"
-                ? "bg-white text-[#111318] shadow-sm"
-                : "text-white/68 hover:text-white"
-            }`}
-          >
-            Act
-          </button>
-          <button
-            type="button"
-            onClick={() => setMode("guide")}
-            title="Guide Mode: circle & point on screen without clicking"
-            className={`h-[26px] px-[9px] rounded-full text-[11.5px] font-medium flex items-center gap-[4px] transition-colors cursor-pointer ${
-              mode === "guide"
-                ? "bg-[#FBBF24] text-[#111318] shadow-sm"
-                : "text-white/68 hover:text-white"
-            }`}
-          >
-            <Sparkles className="w-[11px] h-[11px]" />
-            Guide
-          </button>
-        </div>
-
-        {/* Text-First Command Input */}
-        <div className="flex-1 min-w-0 flex items-center gap-[6px]">
-          {liveVoice.status === "connected" && (
-            <div className="flex items-center gap-[2px] h-[16px] shrink-0">
-              {[0, 1, 2].map((i) => (
-                <span
-                  key={i}
-                  className="w-[2.5px] h-full rounded-full bg-[#34D399]"
-                  style={{
-                    animation: `rico-voice-bar 720ms ease-in-out ${i * 140}ms infinite`,
-                  }}
-                />
-              ))}
-            </div>
-          )}
-          <input
-            ref={inputRef}
-            type="text"
-            value={input}
-            onChange={(e) => setInput(e.target.value)}
-            placeholder={
-              mode === "guide"
-                ? "Ask how to do something on screen… (shows ink)"
-                : liveVoice.status === "connected"
-                  ? "Listening (Ctrl+D) or type to steer Rico…"
-                  : "Tell Rico what to do… (Ctrl+D voice)"
-            }
-            className="w-full bg-transparent text-[13.5px] text-white placeholder:text-white/46 focus:outline-none"
-          />
-        </div>
-
-        {/* Send / Submit */}
-        {input.trim().length > 0 && (
-          <button
-            type="submit"
-            aria-label="Send to Rico"
-            className="w-[30px] h-[30px] rounded-full bg-[#38BDF8] hover:bg-[#0EA5E9] text-[#0B1220] flex items-center justify-center shrink-0 transition-colors cursor-pointer"
-          >
-            <ArrowUp className="w-[15px] h-[15px]" strokeWidth={2.4} />
-          </button>
-        )}
-
-        {/* Voice Toggle (Ctrl+D) */}
-        <button
-          type="button"
-          onClick={handleToggleVoice}
-          title="Toggle Voice Input (Ctrl+D)"
-          className={`w-[32px] h-[32px] rounded-full flex items-center justify-center shrink-0 transition-colors cursor-pointer ${
-            liveVoice.status === "connected"
-              ? "bg-[#10B981]/24 text-[#34D399] ring-1 ring-[#34D399]/50"
-              : "bg-white/[0.08] text-white/75 hover:bg-white/[0.15] hover:text-white"
-          }`}
-        >
-          {liveVoice.status === "connected" ? (
-            <Mic className="w-[14.5px] h-[14.5px]" />
-          ) : (
-            <MicOff className="w-[14.5px] h-[14.5px]" />
-          )}
-        </button>
-
-        {/* Speak Replies Opt-In Toggle (OFF by default — Text-First!) */}
-        {liveVoice.status === "connected" && (
-          <button
-            type="button"
-            onClick={() => liveVoice.toggleSpeakReplies()}
-            title={
-              liveVoice.speakReplies
-                ? "Spoken replies ON (click for faster Text-Only)"
-                : "Text-Only mode (faster; click to turn Speak On)"
-            }
-            className={`w-[30px] h-[30px] rounded-full flex items-center justify-center shrink-0 transition-colors cursor-pointer ${
-              liveVoice.speakReplies
-                ? "bg-[#38BDF8]/25 text-[#7DD3FC]"
-                : "bg-white/[0.07] text-white/55 hover:text-white"
-            }`}
-          >
-            {liveVoice.speakReplies ? (
-              <Volume2 className="w-[14px] h-[14px]" />
-            ) : (
-              <VolumeX className="w-[14px] h-[14px]" />
+        {/* Center Area: Clean Live Voice Waveform + Heard Confirmation OR Inline Type Input */}
+        {typingMode ? (
+          <div className="flex-1 min-w-0 flex items-center gap-[6px]">
+            {mode === "guide" && (
+              <span className="h-[20px] px-[7px] rounded-full bg-[#FBBF24]/20 text-[#FCD34D] text-[10.5px] font-semibold flex items-center gap-[3px] shrink-0">
+                <Sparkles className="w-[10px] h-[10px]" />
+                Guide
+              </span>
             )}
-          </button>
-        )}
-
-        {/* Stop Button (visible while active or guiding) */}
-        {(isBusy || inkActive) && (
-          <button
-            type="button"
-            onClick={handleEmergencyStop}
-            title="Emergency Stop (Esc Esc)"
-            className="h-[30px] px-[10px] rounded-full bg-[#EF4444] hover:bg-[#DC2626] text-white text-[11.5px] font-semibold flex items-center gap-[4px] shrink-0 transition-colors cursor-pointer"
-          >
-            <Square className="w-[10px] h-[10px] fill-current" />
-            Stop
-          </button>
-        )}
-
-        {/* Dock Position & Workspace Controls */}
-        <button
-          type="button"
-          onClick={() => setShowDockMenu((v) => !v)}
-          title="Snap pill position (Left / Center / Right)"
-          className="w-[30px] h-[30px] rounded-full bg-white/[0.07] hover:bg-white/[0.15] text-white/70 hover:text-white flex items-center justify-center shrink-0 transition-colors cursor-pointer"
-        >
-          {dock === "top-left" ? (
-            <AlignLeft className="w-[13.5px] h-[13.5px]" />
-          ) : dock === "top-right" ? (
-            <AlignRight className="w-[13.5px] h-[13.5px]" />
-          ) : (
-            <AlignCenter className="w-[13.5px] h-[13.5px]" />
-          )}
-        </button>
-
-        <button
-          type="button"
-          onClick={() => {
-            void summonMainWorkspace();
-            void emitOverlayCommand({ action: "open_workspace" });
-          }}
-          title="Open Main Rico Workspace"
-          className="w-[30px] h-[30px] rounded-full bg-white/[0.07] hover:bg-white/[0.15] text-white/70 hover:text-white flex items-center justify-center shrink-0 transition-colors cursor-pointer"
-        >
-          <ExternalLink className="w-[13.5px] h-[13.5px]" />
-        </button>
-
-        {/* Minimize / Hide Pill */}
-        <button
-          type="button"
-          onClick={() => void hideLiveOverlay()}
-          title="Hide Floating Pill (Ctrl+Space to reopen)"
-          className="w-[30px] h-[30px] rounded-full bg-white/[0.07] hover:bg-white/[0.16] text-white/65 hover:text-white flex items-center justify-center shrink-0 transition-colors cursor-pointer"
-        >
-          <X className="w-[14px] h-[14px]" />
-        </button>
-      </form>
-
-      {/* Quick Dock & Cursor Speed Strip */}
-      {showDockMenu && (
-        <div className="mt-[8px] rounded-full bg-[#111318]/94 backdrop-blur-xl border border-white/14 px-[10px] py-[5px] flex flex-wrap items-center justify-center gap-[6px] shadow-[0_10px_28px_rgba(0,0,0,0.36)]">
-          <span className="text-[11px] text-white/50 px-[3px]">Dock:</span>
-          {(
-            [
-              { id: "top-left", label: "Left" },
-              { id: "top-center", label: "Center" },
-              { id: "top-right", label: "Right" },
-            ] as const
-          ).map((opt) => (
-            <button
-              key={opt.id}
-              type="button"
-              onClick={() => handleDock(opt.id)}
-              className={`h-[24px] px-[8px] rounded-full text-[11px] font-medium transition-colors cursor-pointer ${
-                dock === opt.id
-                  ? "bg-white text-[#111318]"
-                  : "text-white/75 hover:bg-white/10"
-              }`}
-            >
-              {opt.label}
-            </button>
-          ))}
-          <span className="w-[1px] h-[14px] bg-white/15 mx-[2px]" />
-          <span className="text-[11px] text-white/50 px-[3px]">Cursor:</span>
-          {(
-            [
-              { id: "deliberate", label: "Deliberate" },
-              { id: "balanced", label: "Balanced" },
-              { id: "fast", label: "Fast" },
-              { id: "turbo", label: "Turbo" },
-            ] as const
-          ).map((sp) => (
-            <button
-              key={sp.id}
-              type="button"
-              onClick={() => {
-                setCursorSpeed(sp.id);
-                void osSetCursorSpeed(sp.id);
-              }}
-              className={`h-[24px] px-[8px] rounded-full text-[11px] font-medium transition-colors cursor-pointer ${
-                cursorSpeed === sp.id
-                  ? "bg-[#38BDF8] text-[#09121F] font-semibold"
-                  : "text-white/75 hover:bg-white/10"
-              }`}
-            >
-              {sp.label}
-            </button>
-          ))}
-          <span className="w-[1px] h-[14px] bg-white/15 mx-[2px]" />
+            <input
+              ref={inputRef}
+              type="text"
+              value={input}
+              onChange={(e) => setInput(e.target.value)}
+              placeholder={
+                mode === "guide"
+                  ? "Ask where to click…"
+                  : planRunning
+                    ? "Type to steer Rico live…"
+                    : "Tell Rico what to do…"
+              }
+              className="w-full bg-transparent text-[13.5px] text-white placeholder:text-white/45 focus:outline-none"
+            />
+            {input.trim().length > 0 && (
+              <button
+                type="submit"
+                aria-label="Send to Rico"
+                className="w-[28px] h-[28px] rounded-full bg-[#38BDF8] hover:bg-[#0EA5E9] text-[#0B1220] flex items-center justify-center shrink-0 transition-colors cursor-pointer"
+              >
+                <ArrowUp className="w-[14px] h-[14px]" strokeWidth={2.5} />
+              </button>
+            )}
+          </div>
+        ) : (
           <button
             type="button"
             onClick={() => {
-              setShowAppNotes((v) => !v);
-              setShowDockMenu(false);
+              if (liveVoice.status === "error" || liveVoice.status === "idle") {
+                void liveVoice.connect();
+              } else {
+                setTypingMode(true);
+              }
             }}
-            className="h-[24px] px-[9px] rounded-full text-[11px] font-medium bg-white/10 text-white hover:bg-white/20 transition-colors cursor-pointer"
+            title={
+              liveVoice.status === "error"
+                ? "Click to reconnect mic"
+                : "Click to type instead (or just start typing)"
+            }
+            className="flex-1 min-w-0 h-[34px] px-[4px] flex items-center gap-[9px] text-left cursor-pointer group"
           >
-            App Notes
+            {/* Real-Time Reactive 5-Bar Mic Visualizer */}
+            <div
+              className="flex items-center gap-[2.5px] h-[18px] shrink-0"
+              aria-label={isListeningLive ? "Microphone active" : "Microphone inactive"}
+            >
+              {WAVE_WEIGHTS.map((weight, idx) => {
+                const level = isListeningLive
+                  ? Math.max(0.18, Math.min(1, liveVoice.micLevel * weight * 1.45 + 0.16))
+                  : liveVoice.status === "connecting"
+                    ? 0.35
+                    : 0.16;
+                const barHeight = Math.round(level * 18);
+                return (
+                  <span
+                    key={idx}
+                    className={`w-[3px] rounded-full transition-all duration-75 ${
+                      isActing
+                        ? "bg-[#38BDF8]"
+                        : isListeningLive
+                          ? liveVoice.micLevel > 0.04
+                            ? "bg-[#34D399]"
+                            : "bg-[#34D399]/60"
+                          : liveVoice.status === "connecting"
+                            ? "bg-[#38BDF8]/70 animate-pulse"
+                            : liveVoice.status === "error"
+                              ? "bg-[#F59E0B]/70"
+                              : "bg-white/25"
+                    }`}
+                    style={{ height: `${barHeight}px` }}
+                  />
+                );
+              })}
+            </div>
+
+            {/* Live Status / Real-Time Heard Transcript */}
+            <span
+              className={`truncate text-[13px] font-medium transition-colors ${
+                isListeningLive && activeTranscript
+                  ? "text-white"
+                  : liveVoice.status === "error"
+                    ? "text-[#FCD34D]"
+                    : isActing
+                      ? "text-[#7DD3FC]"
+                      : "text-white/75 group-hover:text-white"
+              }`}
+            >
+              {voiceCenterLabel}
+            </span>
           </button>
+        )}
+
+        {/* Right Minimal Controls */}
+        <div className="flex items-center gap-[4px] shrink-0">
+          {/* Mic Toggle (Ctrl+D) */}
+          <button
+            type="button"
+            onClick={handleToggleVoice}
+            title={
+              isListeningLive
+                ? "Mute microphone (Ctrl+D)"
+                : liveVoice.isConnected
+                  ? "Unmute microphone (Ctrl+D)"
+                  : "Start listening (Ctrl+D)"
+            }
+            className={`w-[30px] h-[30px] rounded-full flex items-center justify-center transition-colors cursor-pointer ${
+              isListeningLive
+                ? "bg-[#10B981]/25 text-[#34D399] ring-1 ring-[#34D399]/50"
+                : liveVoice.status === "connecting"
+                  ? "bg-[#38BDF8]/20 text-[#7DD3FC]"
+                  : "bg-white/10 text-white/70 hover:bg-white/15 hover:text-white"
+            }`}
+          >
+            {isListeningLive ? (
+              <Mic className="w-[14px] h-[14px]" />
+            ) : (
+              <MicOff className="w-[14px] h-[14px]" />
+            )}
+          </button>
+
+          {/* Toggle Type Mode */}
+          <button
+            type="button"
+            onClick={() => {
+              setTypingMode((v) => !v);
+              setShowMoreMenu(false);
+            }}
+            title={typingMode ? "Back to voice view" : "Type a command"}
+            className={`w-[30px] h-[30px] rounded-full flex items-center justify-center transition-colors cursor-pointer ${
+              typingMode
+                ? "bg-white text-[#111319]"
+                : "bg-white/10 text-white/70 hover:bg-white/15 hover:text-white"
+            }`}
+          >
+            <Keyboard className="w-[14px] h-[14px]" />
+          </button>
+
+          {/* Stop Button (only shown while actively working or guiding) */}
+          {(isActing || inkActive) && (
+            <button
+              type="button"
+              onClick={handleEmergencyStop}
+              title="Stop (Esc Esc)"
+              className="h-[28px] px-[9px] rounded-full bg-[#EF4444] hover:bg-[#DC2626] text-white text-[11px] font-semibold flex items-center gap-[4px] transition-colors cursor-pointer"
+            >
+              <Square className="w-[9px] h-[9px] fill-current" />
+              Stop
+            </button>
+          )}
+
+          {/* Compact Overflow Menu (Act/Guide, Speak, Dock, Speed, App Notes, Workspace) */}
+          <button
+            type="button"
+            onClick={() => {
+              setShowMoreMenu((v) => !v);
+              setShowAppNotes(false);
+            }}
+            title="More options"
+            className={`w-[30px] h-[30px] rounded-full flex items-center justify-center transition-colors cursor-pointer ${
+              showMoreMenu
+                ? "bg-white/20 text-white"
+                : "bg-white/10 text-white/70 hover:bg-white/15 hover:text-white"
+            }`}
+          >
+            <MoreHorizontal className="w-[14px] h-[14px]" />
+          </button>
+
+          {/* Close / Hide */}
+          <button
+            type="button"
+            onClick={handleHide}
+            title="Hide (Ctrl+Space to reopen)"
+            className="w-[30px] h-[30px] rounded-full bg-white/10 hover:bg-white/20 text-white/65 hover:text-white flex items-center justify-center transition-colors cursor-pointer"
+          >
+            <X className="w-[13.5px] h-[13.5px]" />
+          </button>
+        </div>
+      </form>
+
+      {/* Voice Error Recovery Strip (clear feedback if mic or API fails) */}
+      {liveVoice.error && !typingMode && !showMoreMenu && !pendingApproval && !pendingMessage && !answerText && (
+        <div
+          style={{ backgroundColor: "rgba(32, 22, 12, 0.95)" }}
+          className="mt-[7px] w-full max-w-[436px] rounded-full border border-[#FBBF24]/35 px-[12px] py-[5px] flex items-center justify-between gap-[8px] text-[11.5px] text-[#FDE68A] shadow-lg"
+        >
+          <span className="truncate">{liveVoice.error}</span>
+          <button
+            type="button"
+            onClick={() => void liveVoice.connect()}
+            className="inline-flex items-center gap-[4px] rounded-full bg-[#FBBF24] text-[#111318] px-[9px] py-[2px] text-[11px] font-semibold shrink-0 cursor-pointer"
+          >
+            <RefreshCw className="w-[10px] h-[10px]" />
+            Retry
+          </button>
+        </div>
+      )}
+
+      {/* Clean Compact Overflow Menu */}
+      {showMoreMenu && (
+        <div
+          style={{ backgroundColor: "rgba(17, 19, 25, 0.96)" }}
+          className="mt-[8px] w-full max-w-[536px] rounded-[16px] border border-white/15 px-[12px] py-[10px] text-white shadow-[0_14px_34px_rgba(0,0,0,0.48)] flex flex-col gap-[8px]"
+        >
+          {/* Row 1: Mode + Voice Replies + Open Workspace */}
+          <div className="flex items-center justify-between gap-[8px] flex-wrap">
+            <div className="flex items-center gap-[4px]">
+              <span className="text-[11px] text-white/50 mr-[2px]">Mode:</span>
+              <button
+                type="button"
+                onClick={() => setMode("act")}
+                className={`h-[24px] px-[9px] rounded-full text-[11px] font-medium cursor-pointer ${
+                  mode === "act"
+                    ? "bg-white text-[#111318]"
+                    : "bg-white/10 text-white/75 hover:bg-white/15"
+                }`}
+              >
+                Act
+              </button>
+              <button
+                type="button"
+                onClick={() => setMode("guide")}
+                className={`h-[24px] px-[9px] rounded-full text-[11px] font-medium flex items-center gap-[4px] cursor-pointer ${
+                  mode === "guide"
+                    ? "bg-[#FBBF24] text-[#111318]"
+                    : "bg-white/10 text-white/75 hover:bg-white/15"
+                }`}
+              >
+                <Sparkles className="w-[10px] h-[10px]" />
+                Guide
+              </button>
+            </div>
+
+            <div className="flex items-center gap-[6px]">
+              <button
+                type="button"
+                onClick={() => liveVoice.toggleSpeakReplies()}
+                className={`h-[24px] px-[9px] rounded-full text-[11px] font-medium flex items-center gap-[4px] cursor-pointer ${
+                  liveVoice.speakReplies
+                    ? "bg-[#38BDF8]/25 text-[#7DD3FC]"
+                    : "bg-white/10 text-white/75 hover:bg-white/15"
+                }`}
+              >
+                {liveVoice.speakReplies ? (
+                  <Volume2 className="w-[11px] h-[11px]" />
+                ) : (
+                  <VolumeX className="w-[11px] h-[11px]" />
+                )}
+                {liveVoice.speakReplies ? "Speak On" : "Text Only"}
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setShowMoreMenu(false);
+                  void summonMainWorkspace();
+                  void emitOverlayCommand({ action: "open_workspace" });
+                }}
+                className="h-[24px] px-[9px] rounded-full text-[11px] font-medium bg-white/10 hover:bg-white/15 text-white/85 flex items-center gap-[4px] cursor-pointer"
+              >
+                <ExternalLink className="w-[11px] h-[11px]" />
+                Workspace
+              </button>
+            </div>
+          </div>
+
+          {/* Row 2: Dock + Cursor Speed + App Notes */}
+          <div className="flex items-center justify-between gap-[6px] flex-wrap pt-[6px] border-t border-white/10">
+            <div className="flex items-center gap-[4px]">
+              <span className="text-[11px] text-white/50 mr-[2px]">Dock:</span>
+              {(
+                [
+                  { id: "top-left", label: "Left" },
+                  { id: "top-center", label: "Center" },
+                  { id: "top-right", label: "Right" },
+                ] as const
+              ).map((opt) => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  onClick={() => handleDock(opt.id)}
+                  className={`h-[22px] px-[7px] rounded-full text-[10.5px] font-medium cursor-pointer ${
+                    dock === opt.id
+                      ? "bg-white text-[#111318]"
+                      : "text-white/70 hover:bg-white/10"
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+
+            <div className="flex items-center gap-[4px]">
+              <span className="text-[11px] text-white/50 mr-[2px]">Speed:</span>
+              {(
+                [
+                  { id: "balanced", label: "Balanced" },
+                  { id: "fast", label: "Fast" },
+                  { id: "turbo", label: "Turbo" },
+                ] as const
+              ).map((sp) => (
+                <button
+                  key={sp.id}
+                  type="button"
+                  onClick={() => {
+                    setCursorSpeed(sp.id);
+                    void osSetCursorSpeed(sp.id);
+                  }}
+                  className={`h-[22px] px-[7px] rounded-full text-[10.5px] font-medium cursor-pointer ${
+                    cursorSpeed === sp.id
+                      ? "bg-[#38BDF8] text-[#09121F] font-semibold"
+                      : "text-white/70 hover:bg-white/10"
+                  }`}
+                >
+                  {sp.label}
+                </button>
+              ))}
+              <button
+                type="button"
+                onClick={() => {
+                  setShowMoreMenu(false);
+                  setShowAppNotes(true);
+                }}
+                className="h-[22px] px-[8px] rounded-full text-[10.5px] font-medium bg-white/10 text-white hover:bg-white/20 cursor-pointer ml-[2px]"
+              >
+                App Notes
+              </button>
+            </div>
+          </div>
         </div>
       )}
 
       {/* Per-App Custom Instructions Quick Editor (app-notes.json) */}
       {showAppNotes && (
-        <div className="mt-[8px] w-full max-w-[656px] rounded-[18px] bg-[#111318]/96 backdrop-blur-2xl border border-white/14 px-[14px] py-[11px] text-white shadow-[0_16px_38px_rgba(0,0,0,0.44)]">
+        <div
+          style={{ backgroundColor: "rgba(17, 19, 25, 0.96)" }}
+          className="mt-[8px] w-full max-w-[536px] rounded-[16px] border border-white/15 px-[14px] py-[11px] text-white shadow-[0_16px_38px_rgba(0,0,0,0.48)]"
+        >
           <div className="flex items-center justify-between gap-[8px] mb-[8px]">
             <div className="flex items-center gap-[5px] flex-wrap">
               <span className="text-[11px] font-semibold text-white/60 mr-[3px]">
@@ -1126,7 +1392,7 @@ export function RicoFloatingPill() {
                     className={`h-[22px] px-[8px] rounded-full text-[11px] font-medium cursor-pointer transition-colors ${
                       active
                         ? "bg-[#38BDF8] text-[#09121F] font-semibold"
-                        : "bg-white/10 text-white/75 hover:bg-white/18"
+                        : "bg-white/10 text-white/75 hover:bg-white/15"
                     }`}
                   >
                     {appLabel}
@@ -1148,8 +1414,8 @@ export function RicoFloatingPill() {
               type="text"
               value={noteDraft}
               onChange={(e) => setNoteDraft(e.target.value)}
-              placeholder={`Custom instruction loaded only when ${selectedNoteApp} is active…`}
-              className="flex-1 h-[34px] rounded-[10px] bg-white/[0.07] border border-white/12 px-[10px] text-[12.5px] text-white placeholder:text-white/40 focus:outline-none focus:border-[#38BDF8]"
+              placeholder={`Rule loaded only when ${selectedNoteApp} is active…`}
+              className="flex-1 h-[34px] rounded-[10px] bg-white/10 border border-white/15 px-[10px] text-[12.5px] text-white placeholder:text-white/40 focus:outline-none focus:border-[#38BDF8]"
             />
             <button
               type="button"
@@ -1167,7 +1433,7 @@ export function RicoFloatingPill() {
                     (data: { notes?: Record<string, { app: string; instructions: string }> } | null) => {
                       if (data?.notes) setAppNotesMap(data.notes);
                       setShowAppNotes(false);
-                      setAnswerText(`Saved custom rule for ${selectedNoteApp} (app-notes.json).`);
+                      setAnswerText(`Saved rule for ${selectedNoteApp}.`);
                     }
                   )
                   .catch(() => {});
@@ -1180,29 +1446,24 @@ export function RicoFloatingPill() {
         </div>
       )}
 
-      {/* Subtle Live Working Step Strip */}
-      {!pendingApproval && !pendingMessage && !answerText && stepSummary && status !== "idle" && (
-        <div className="mt-[8px] rounded-full bg-[#111318]/88 backdrop-blur-xl border border-white/12 px-[13px] py-[5px] flex items-center gap-[8px] text-[12px] text-white/85 shadow-lg">
-          <span className="w-[6px] h-[6px] rounded-full bg-[#38BDF8] rico-live-dot" />
-          <span className="truncate max-w-[520px]">{stepSummary}</span>
-        </div>
-      )}
-
       {/* 0 ms Hard Financial & Credential Safety Gate Banner */}
       {pendingApproval && (
-        <div className="mt-[8px] w-full max-w-[656px] rounded-[18px] bg-[#1A1216]/96 backdrop-blur-2xl border border-[#FB7185]/45 px-[15px] py-[12px] text-white shadow-[0_16px_38px_rgba(0,0,0,0.48)]">
+        <div
+          style={{ backgroundColor: "rgba(26, 18, 22, 0.96)" }}
+          className="mt-[8px] w-full max-w-[536px] rounded-[16px] border border-[#FB7185]/45 px-[14px] py-[11px] text-white shadow-[0_16px_38px_rgba(0,0,0,0.48)]"
+        >
           <div className="flex items-start justify-between gap-[12px]">
             <div className="flex items-start gap-[10px] min-w-0">
-              <div className="w-[30px] h-[30px] rounded-full bg-[#FB7185]/18 text-[#FB7185] flex items-center justify-center shrink-0 mt-[1px]">
-                <ShieldAlert className="w-[16px] h-[16px]" />
+              <div className="w-[28px] h-[28px] rounded-full bg-[#FB7185]/20 text-[#FB7185] flex items-center justify-center shrink-0 mt-[1px]">
+                <ShieldAlert className="w-[15px] h-[15px]" />
               </div>
               <div className="min-w-0">
                 <div className="flex items-center gap-[8px]">
                   <span className="text-[12.5px] font-semibold text-white">
                     {pendingApproval.title}
                   </span>
-                  <span className="rounded-full bg-[#FB7185]/20 px-[7px] py-[1px] text-[10.5px] font-semibold uppercase tracking-[0.04em] text-[#FDA4AF]">
-                    0 ms Safety Gate
+                  <span className="rounded-full bg-[#FB7185]/20 px-[7px] py-[1px] text-[10px] font-semibold uppercase tracking-[0.04em] text-[#FDA4AF]">
+                    Safety Gate
                   </span>
                   {pendingApproval.amount && (
                     <span className="text-[12px] font-semibold text-[#FDE68A]">
@@ -1210,7 +1471,7 @@ export function RicoFloatingPill() {
                     </span>
                   )}
                 </div>
-                <p className="mt-[3px] text-[12px] text-white/74 leading-[1.4]">
+                <p className="mt-[2px] text-[12px] text-white/75 leading-[1.4]">
                   {pendingApproval.detail}
                 </p>
               </div>
@@ -1219,14 +1480,14 @@ export function RicoFloatingPill() {
               <button
                 type="button"
                 onClick={() => void handleApprovalDecision(false)}
-                className="h-[30px] px-[12px] rounded-full bg-white/10 hover:bg-white/18 text-white text-[12px] font-medium transition-colors cursor-pointer"
+                className="h-[28px] px-[11px] rounded-full bg-white/10 hover:bg-white/20 text-white text-[12px] font-medium transition-colors cursor-pointer"
               >
                 Deny
               </button>
               <button
                 type="button"
                 onClick={() => void handleApprovalDecision(true)}
-                className="h-[30px] px-[13px] rounded-full bg-[#10B981] hover:bg-[#059669] text-white text-[12px] font-semibold flex items-center gap-[5px] transition-colors cursor-pointer"
+                className="h-[28px] px-[12px] rounded-full bg-[#10B981] hover:bg-[#059669] text-white text-[12px] font-semibold flex items-center gap-[4px] transition-colors cursor-pointer"
               >
                 <Check className="w-[13px] h-[13px]" strokeWidth={2.5} />
                 Allow
@@ -1238,7 +1499,10 @@ export function RicoFloatingPill() {
 
       {/* 3-Second Reversible Message Countdown Pill */}
       {!pendingApproval && pendingMessage && (
-        <div className="mt-[8px] w-full max-w-[656px] rounded-[18px] bg-[#111318]/95 backdrop-blur-2xl border border-[#38BDF8]/38 px-[15px] py-[11px] text-white shadow-[0_16px_38px_rgba(0,0,0,0.46)]">
+        <div
+          style={{ backgroundColor: "rgba(17, 19, 25, 0.96)" }}
+          className="mt-[8px] w-full max-w-[536px] rounded-[16px] border border-[#38BDF8]/40 px-[14px] py-[10px] text-white shadow-[0_16px_38px_rgba(0,0,0,0.48)]"
+        >
           <div className="flex items-center justify-between gap-[12px]">
             <div className="min-w-0">
               <div className="text-[12px] font-semibold text-[#7DD3FC]">
@@ -1261,9 +1525,9 @@ export function RicoFloatingPill() {
                     headers: { "Content-Type": "application/json" },
                     body: JSON.stringify({ action: "cancel_message", id: cancelId }),
                   }).catch(() => {});
-                  setAnswerText("Message cancelled (draft left unsent).");
+                  setAnswerText("Message cancelled.");
                 }}
-                className="h-[28px] px-[11px] rounded-full bg-white/10 hover:bg-white/18 text-white text-[11.5px] font-medium cursor-pointer"
+                className="h-[28px] px-[11px] rounded-full bg-white/10 hover:bg-white/20 text-white text-[11.5px] font-medium cursor-pointer"
               >
                 Cancel
               </button>
@@ -1288,7 +1552,7 @@ export function RicoFloatingPill() {
               </button>
             </div>
           </div>
-          <div className="mt-[8px] h-[3px] w-full rounded-full bg-white/12 overflow-hidden">
+          <div className="mt-[7px] h-[3px] w-full rounded-full bg-white/15 overflow-hidden">
             <div
               className="h-full bg-[#38BDF8] transition-all duration-100"
               style={{
@@ -1305,35 +1569,52 @@ export function RicoFloatingPill() {
         </div>
       )}
 
-      {/* Default Crisp On-Screen Text Answer Bubble (Customizable Color Theme) */}
-      {!pendingApproval && !pendingMessage && answerText && (
+      {/* Crisp On-Screen Confirmation / Text Answer Card */}
+      {!pendingApproval && !pendingMessage && !showMoreMenu && !showAppNotes && answerText && (
         <div
-          className={`mt-[8px] w-full max-w-[656px] rounded-[18px] border backdrop-blur-2xl px-[15px] py-[11px] shadow-[0_14px_34px_rgba(9,13,24,0.34)] transition-colors ${themeStyle.card}`}
+          onMouseEnter={() => setAnswerHovered(true)}
+          onMouseLeave={() => setAnswerHovered(false)}
+          className={`mt-[8px] w-full max-w-[524px] rounded-[16px] border px-[14px] py-[10px] shadow-[0_8px_22px_rgba(0,0,0,0.38)] transition-colors ${themeStyle.card}`}
         >
           <div className="flex items-start justify-between gap-[10px]">
-            <p className="text-[13px] leading-[1.45] font-medium whitespace-pre-wrap break-words">
-              {answerText}
-            </p>
+            <div className="min-w-0 flex-1">
+              {heardText && (
+                <div className={`text-[11px] mb-[2px] truncate ${themeStyle.meta}`}>
+                  Heard: “{heardText}”
+                </div>
+              )}
+              <div className="flex items-start gap-[6px]">
+                {status !== "error" && (
+                  <span className="mt-[3px] w-[14px] h-[14px] rounded-full bg-[#10B981]/20 text-[#34D399] flex items-center justify-center shrink-0">
+                    <Check className="w-[9.5px] h-[9.5px]" strokeWidth={3} />
+                  </span>
+                )}
+                <p className="text-[13px] leading-[1.45] font-medium whitespace-pre-wrap break-words">
+                  {answerText}
+                </p>
+              </div>
+            </div>
             <button
               type="button"
-              onClick={() => setAnswerText(null)}
-              aria-label="Dismiss answer"
+              onClick={() => {
+                setAnswerText(null);
+                setHeardText(null);
+              }}
+              aria-label="Dismiss"
               className="opacity-60 hover:opacity-100 p-[3px] rounded-full transition-opacity cursor-pointer shrink-0"
             >
-              <X className="w-[13.5px] h-[13.5px]" />
+              <X className="w-[13px] h-[13px]" />
             </button>
           </div>
           <div
-            className={`mt-[8px] flex items-center justify-between gap-[10px] text-[11px] ${themeStyle.meta}`}
+            className={`mt-[7px] flex items-center justify-between gap-[10px] text-[10.5px] ${themeStyle.meta}`}
           >
-            <div className="flex items-center gap-[8px]">
+            <div className="flex items-center gap-[6px]">
               <span>
                 {latencyMs !== null ? `${latencyMs} ms` : "Instant"} · {costLabel}
               </span>
               {extensionConnected && (
-                <span className="text-[#34D399] font-medium">
-                  · Your Chrome paired
-                </span>
+                <span className="text-[#34D399] font-medium">· Chrome paired</span>
               )}
             </div>
             <div className="flex items-center gap-[8px]">
@@ -1341,25 +1622,22 @@ export function RicoFloatingPill() {
                 <button
                   type="button"
                   onClick={handleClearInk}
-                  className="inline-flex items-center gap-[4px] rounded-full bg-current/10 px-[8px] py-[2px] font-medium hover:opacity-100 cursor-pointer"
+                  className="inline-flex items-center gap-[4px] rounded-full bg-white/10 px-[8px] py-[2px] font-medium hover:opacity-100 cursor-pointer"
                 >
-                  <Eraser className="w-[11px] h-[11px]" />
+                  <Eraser className="w-[10.5px] h-[10.5px]" />
                   Clear ink
                 </button>
               )}
-              <div
-                className="flex items-center gap-[5px]"
-                title="Customize answer bubble color"
-              >
+              <div className="flex items-center gap-[5px]" title="Answer bubble color">
                 {(
                   ["obsidian", "frost", "midnight", "amber"] as OverlayAnswerTheme[]
                 ).map((themeKey) => (
                   <button
                     key={themeKey}
                     type="button"
-                    aria-label={`${ANSWER_THEME_STYLES[themeKey].label} answer theme`}
+                    aria-label={`${ANSWER_THEME_STYLES[themeKey].label} theme`}
                     onClick={() => setAnswerTheme(themeKey)}
-                    className={`w-[11px] h-[11px] rounded-full cursor-pointer transition-transform ${
+                    className={`w-[10px] h-[10px] rounded-full cursor-pointer transition-transform ${
                       ANSWER_THEME_STYLES[themeKey].dot
                     } ${
                       answerTheme === themeKey

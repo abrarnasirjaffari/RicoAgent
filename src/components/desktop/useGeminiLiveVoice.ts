@@ -1,6 +1,10 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
+import {
+  osLaunchApp,
+  parseDirectOsAppCommand,
+} from "@/components/desktop/overlay/osControlClient";
 
 export type LiveVoiceStatus =
   | "idle"
@@ -23,6 +27,9 @@ export interface UseGeminiLiveVoiceOptions {
   liveFrameBase64?: string | null;
   liveFrameUpdatedAt?: number | null;
   onToolExecuted?: (summary: string, toolName: string) => void;
+  onPlanStarted?: (goal: string) => void;
+  onUserTranscript?: (text: string) => void;
+  onRicoReply?: (text: string) => void;
   onStatusChange?: (status: LiveVoiceStatus) => void;
   onNotify?: (msg: string) => void;
 }
@@ -133,15 +140,19 @@ export function useGeminiLiveVoice(opts: UseGeminiLiveVoiceOptions) {
     liveFrameBase64,
     liveFrameUpdatedAt,
     onToolExecuted,
+    onPlanStarted,
+    onUserTranscript,
+    onRicoReply,
     onStatusChange,
     onNotify,
   } = opts;
 
   const [status, setStatus] = useState<LiveVoiceStatus>("idle");
   const [isMuted, setIsMuted] = useState(false);
-  /** Text-only replies by default (silent, ultra-fast — matches Freefall). Toggle Speak on anytime. */
+  /** Text-only replies by default (silent, ultra-fast — matches Skydive/Freefall). Toggle Speak on anytime. */
   const [speakReplies, setSpeakReplies] = useState(false);
   const [micLevel, setMicLevel] = useState(0);
+  const [latestUserTranscript, setLatestUserTranscript] = useState<string>("");
   const [transcripts, setTranscripts] = useState<LiveVoiceTranscriptItem[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [framesStreamed, setFramesStreamed] = useState(0);
@@ -150,6 +161,7 @@ export function useGeminiLiveVoice(opts: UseGeminiLiveVoiceOptions) {
   const micStreamRef = useRef<MediaStream | null>(null);
   const micCtxRef = useRef<AudioContext | null>(null);
   const micProcessorRef = useRef<ScriptProcessorNode | null>(null);
+  const micZeroGainRef = useRef<GainNode | null>(null);
   const playCtxRef = useRef<AudioContext | null>(null);
   const nextPlayTimeRef = useRef<number>(0);
   const activeSourcesRef = useRef<Set<AudioBufferSourceNode>>(new Set());
@@ -159,14 +171,38 @@ export function useGeminiLiveVoice(opts: UseGeminiLiveVoiceOptions) {
   const lastFrameSentAtRef = useRef<number>(0);
   const lastFrameKeyRef = useRef<number | null>(null);
   const setupCompleteRef = useRef(false);
+  const lastMicUiUpdateRef = useRef<number>(0);
+  const currentUserUtteranceRef = useRef<{ text: string; ts: number }>({ text: "", ts: 0 });
+  const currentRicoUtteranceRef = useRef<{ text: string; ts: number }>({ text: "", ts: 0 });
+  const lastToolCallAtRef = useRef<number>(0);
+  const fallbackAppTimerRef = useRef<number | null>(null);
+  const lastLaunchedAppRef = useRef<{ app: string; ts: number }>({ app: "", ts: 0 });
+  const connectingRef = useRef(false);
 
-  const updateStatus = useCallback(
-    (next: LiveVoiceStatus) => {
-      setStatus(next);
-      onStatusChange?.(next);
-    },
-    [onStatusChange]
-  );
+  // Keep latest callbacks in refs so `connect` stays stable and never reconnects on parent re-renders
+  const callbacksRef = useRef({
+    onToolExecuted,
+    onPlanStarted,
+    onUserTranscript,
+    onRicoReply,
+    onStatusChange,
+    onNotify,
+  });
+  useEffect(() => {
+    callbacksRef.current = {
+      onToolExecuted,
+      onPlanStarted,
+      onUserTranscript,
+      onRicoReply,
+      onStatusChange,
+      onNotify,
+    };
+  }, [onToolExecuted, onPlanStarted, onUserTranscript, onRicoReply, onStatusChange, onNotify]);
+
+  const updateStatus = useCallback((next: LiveVoiceStatus) => {
+    setStatus(next);
+    callbacksRef.current.onStatusChange?.(next);
+  }, []);
 
   const appendTranscript = useCallback(
     (speaker: LiveVoiceTranscriptItem["speaker"], text: string) => {
@@ -257,9 +293,63 @@ export function useGeminiLiveVoice(opts: UseGeminiLiveVoiceOptions) {
 
       let toolResponse: Record<string, unknown> = { ok: false, error: "Unknown tool" };
       let summaryLabel = name;
+      lastToolCallAtRef.current = Date.now();
+      if (fallbackAppTimerRef.current !== null) {
+        window.clearTimeout(fallbackAppTimerRef.current);
+        fallbackAppTimerRef.current = null;
+      }
 
       try {
-        if (name === "run_browser_task") {
+        if (name === "open_app") {
+          const app = String(args.app || "").trim();
+          const arg = typeof args.arg === "string" ? args.arg.trim() : undefined;
+          const now = Date.now();
+          if (
+            lastLaunchedAppRef.current.app.toLowerCase() === app.toLowerCase() &&
+            now - lastLaunchedAppRef.current.ts < 2500
+          ) {
+            summaryLabel = `Opened ${app}.`;
+            toolResponse = { ok: true, message: summaryLabel, deduplicated: true };
+          } else {
+            lastLaunchedAppRef.current = { app, ts: now };
+            appendTranscript("tool", `Opening ${app}…`);
+            const res = await osLaunchApp(app, arg);
+            if (res) {
+              summaryLabel = res.message || `Opened ${app}.`;
+              toolResponse = {
+                ok: res.ok,
+                app: res.app,
+                alreadyOpen: res.already_open,
+                message: res.message,
+              };
+            } else {
+              summaryLabel = `Could not reach local OS launcher for ${app}.`;
+              toolResponse = { ok: false, error: summaryLabel };
+            }
+          }
+        } else if (name === "run_pc_task") {
+          const goal = String(args.goal || "").trim();
+          summaryLabel = `Running: ${goal}`;
+          appendTranscript("tool", `Starting plan: "${goal}"`);
+          const res = await fetch("/api/desktop/live/plan", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ action: "start", goal, maxSteps: 25 }),
+          });
+          const data = (await res.json().catch(() => ({}))) as {
+            ok?: boolean;
+            error?: string;
+            plan?: { lastMessage?: string };
+          };
+          if (res.ok && data.ok !== false) {
+            callbacksRef.current.onPlanStarted?.(goal);
+            summaryLabel = data.plan?.lastMessage || `Running: ${goal}`;
+            toolResponse = { ok: true, status: "running", summary: summaryLabel };
+          } else {
+            summaryLabel = data.error || "Could not start PC task.";
+            toolResponse = { ok: false, error: summaryLabel };
+          }
+        } else if (name === "run_browser_task") {
           const goal = String(args.goal || "").trim();
           const url = typeof args.url === "string" ? args.url : undefined;
           summaryLabel = `Fast Hands: ${goal}`;
@@ -350,7 +440,7 @@ export function useGeminiLiveVoice(opts: UseGeminiLiveVoiceOptions) {
         };
       }
 
-      onToolExecuted?.(summaryLabel, name);
+      callbacksRef.current.onToolExecuted?.(summaryLabel, name);
 
       if (ws && ws.readyState === WebSocket.OPEN) {
         ws.send(
@@ -368,16 +458,26 @@ export function useGeminiLiveVoice(opts: UseGeminiLiveVoiceOptions) {
         );
       }
     },
-    [appendTranscript, memoryMd, onToolExecuted]
+    [appendTranscript, memoryMd]
   );
 
   const stopMicCapture = useCallback(() => {
+    if (fallbackAppTimerRef.current !== null) {
+      window.clearTimeout(fallbackAppTimerRef.current);
+      fallbackAppTimerRef.current = null;
+    }
     try {
       micProcessorRef.current?.disconnect();
     } catch {
       // ignore
     }
     micProcessorRef.current = null;
+    try {
+      micZeroGainRef.current?.disconnect();
+    } catch {
+      // ignore
+    }
+    micZeroGainRef.current = null;
     try {
       void micCtxRef.current?.close();
     } catch {
@@ -394,6 +494,7 @@ export function useGeminiLiveVoice(opts: UseGeminiLiveVoiceOptions) {
   }, []);
 
   const disconnect = useCallback(() => {
+    connectingRef.current = false;
     setupCompleteRef.current = false;
     stopMicCapture();
     flushPlaybackQueue();
@@ -405,12 +506,13 @@ export function useGeminiLiveVoice(opts: UseGeminiLiveVoiceOptions) {
       }
       wsRef.current = null;
     }
+    setLatestUserTranscript("");
     updateStatus("idle");
   }, [flushPlaybackQueue, stopMicCapture, updateStatus]);
 
   const startMicCapture = useCallback(async () => {
     if (!navigator.mediaDevices?.getUserMedia) {
-      throw new Error("Microphone capture is unavailable in this browser.");
+      throw new Error("Microphone capture is unavailable in this window.");
     }
     const stream = await navigator.mediaDevices.getUserMedia({
       audio: {
@@ -424,13 +526,27 @@ export function useGeminiLiveVoice(opts: UseGeminiLiveVoiceOptions) {
 
     const ctx = new AudioContext();
     micCtxRef.current = ctx;
+    // Crucial in Tauri WebView2 / Chromium when voice auto-starts via global hotkey (Ctrl+Space):
+    // AudioContext can start suspended until explicitly resumed!
+    if (ctx.state === "suspended") {
+      await ctx.resume();
+    }
+
     const source = ctx.createMediaStreamSource(stream);
     const processor = ctx.createScriptProcessor(4096, 1, 1);
     micProcessorRef.current = processor;
 
+    // Route through a silent GainNode (gain = 0) so the audio graph pumps cleanly with zero speaker echo
+    const zeroGain = ctx.createGain();
+    zeroGain.gain.value = 0;
+    micZeroGainRef.current = zeroGain;
+
     processor.onaudioprocess = (ev) => {
       if (isMutedRef.current) {
-        setMicLevel(0);
+        if (performance.now() - lastMicUiUpdateRef.current > 80) {
+          lastMicUiUpdateRef.current = performance.now();
+          setMicLevel(0);
+        }
         return;
       }
       const ws = wsRef.current;
@@ -444,7 +560,11 @@ export function useGeminiLiveVoice(opts: UseGeminiLiveVoiceOptions) {
         sumSq += input[i] * input[i];
       }
       const rms = Math.sqrt(sumSq / Math.max(1, input.length / 4));
-      setMicLevel(Math.min(1, rms * 6));
+      const now = performance.now();
+      if (now - lastMicUiUpdateRef.current > 50) {
+        lastMicUiUpdateRef.current = now;
+        setMicLevel(Math.min(1, rms * 7.5));
+      }
 
       const pcm16 = downsampleFloat32ToPcm16(input, ctx.sampleRate, 16000);
       ws.send(
@@ -460,13 +580,20 @@ export function useGeminiLiveVoice(opts: UseGeminiLiveVoiceOptions) {
     };
 
     source.connect(processor);
-    processor.connect(ctx.destination);
+    processor.connect(zeroGain);
+    zeroGain.connect(ctx.destination);
   }, []);
 
   const connect = useCallback(async () => {
-    if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+    if (
+      connectingRef.current ||
+      (wsRef.current &&
+        (wsRef.current.readyState === WebSocket.OPEN ||
+          wsRef.current.readyState === WebSocket.CONNECTING))
+    ) {
       return;
     }
+    connectingRef.current = true;
     setError(null);
     updateStatus("connecting");
     setupCompleteRef.current = false;
@@ -475,6 +602,9 @@ export function useGeminiLiveVoice(opts: UseGeminiLiveVoiceOptions) {
       const tokenRes = await fetch("/api/desktop/live/voice-token", {
         method: "POST",
       });
+      if (!connectingRef.current) {
+        return;
+      }
       const tokenData = (await tokenRes.json()) as {
         ok?: boolean;
         wsUrl?: string;
@@ -489,12 +619,13 @@ export function useGeminiLiveVoice(opts: UseGeminiLiveVoiceOptions) {
       wsRef.current = ws;
 
       const systemText = [
-        "You are Rico in ULTRA-FAST SILENT EXECUTION MODE on the user's own browser.",
-        "RULE 1: NEVER chat, explain, narrate, or ask follow-up questions. Just execute immediately.",
-        "RULE 2: The instant the user requests ANY website or browser action, call `open_url` or `run_browser_task` IMMEDIATELY.",
-        "RULE 3: Keep any reply to 1–3 words max (e.g. 'Done.', 'Opening Canva.', 'Paused: approve?').",
-        "RULE 4: If the user says 'stop talking', 'don't talk', 'quiet', or 'just do the work', reply with ONLY 'Ok.' and execute tasks silently.",
-        "RULE 5: If a tool returns `pendingApproval`, say only 'Paused for approval.'",
+        "You are Rico in ULTRA-FAST SILENT EXECUTION MODE controlling the user's Windows/Linux PC and real Chrome browser.",
+        "RULE 1: NEVER chat, explain, narrate, or ask follow-up questions. Act immediately.",
+        "RULE 2: To open, launch, or switch to ANY desktop app (chrome, whatsapp, excel, vscode, notepad, downloads, opencode, figma, cursor, explorer, settings, etc.), call `open_app` IMMEDIATELY.",
+        "RULE 3: For multi-step PC or messaging tasks (e.g. 'open WhatsApp and message Wasiq...', 'open Canva and make a pitch deck'), call `run_pc_task` IMMEDIATELY.",
+        "RULE 4: For opening a specific website or clicking/filling on an open browser page, call `open_url` or `run_browser_task` IMMEDIATELY.",
+        "RULE 5: Keep any reply to 1–4 words max (e.g. 'Opened Chrome.', 'Done.', 'Paused: approve?').",
+        "RULE 6: If the user says 'stop talking', 'don't talk', 'quiet', or 'just do the work', reply with ONLY 'Ok.' and execute silently.",
         soulMd ? `\n${soulMd}` : "",
         memoryMd ? `\n${memoryMd}` : "",
       ]
@@ -517,9 +648,43 @@ export function useGeminiLiveVoice(opts: UseGeminiLiveVoiceOptions) {
               {
                 functionDeclarations: [
                   {
+                    name: "open_app",
+                    description:
+                      "Launch or focus any native desktop app or folder on the user's PC immediately (e.g. 'chrome', 'whatsapp', 'excel', 'vscode', 'notepad', 'downloads', 'opencode', 'figma', 'slack', 'explorer').",
+                    parameters: {
+                      type: "OBJECT",
+                      properties: {
+                        app: {
+                          type: "STRING",
+                          description: "App or folder name to open (e.g. 'chrome', 'whatsapp', 'notepad').",
+                        },
+                        arg: {
+                          type: "STRING",
+                          description: "Optional URL or file argument.",
+                        },
+                      },
+                      required: ["app"],
+                    },
+                  },
+                  {
+                    name: "run_pc_task",
+                    description:
+                      "Run a multi-step Whole-PC or Real Chrome task (e.g. send a WhatsApp message, search/create in Canva, compound app + browser workflows).",
+                    parameters: {
+                      type: "OBJECT",
+                      properties: {
+                        goal: {
+                          type: "STRING",
+                          description: "Full natural-language goal to execute.",
+                        },
+                      },
+                      required: ["goal"],
+                    },
+                  },
+                  {
                     name: "run_browser_task",
                     description:
-                      "Execute a real browser task using Rico's Fast Hands (gemini-decision-2) + Eyes on the active tab (supports Canva, forms from MEMORY.md, finance portals, clicking, scrolling).",
+                      "Execute a browser action using Rico's Fast Hands (gemini-decision-2) + Eyes on the active tab (clicking, scrolling, filling forms from MEMORY.md).",
                     parameters: {
                       type: "OBJECT",
                       properties: {
@@ -606,20 +771,35 @@ export function useGeminiLiveVoice(opts: UseGeminiLiveVoiceOptions) {
           if (msg.error) {
             const errMsg = msg.error.message || msg.error.status || "Gemini Live 1 error";
             setError(errMsg);
-            onNotify?.(errMsg);
+            callbacksRef.current.onNotify?.(errMsg);
             return;
           }
 
           if (msg.setupComplete || msg.setup_complete) {
             setupCompleteRef.current = true;
-            updateStatus("connected");
-            await startMicCapture();
-            onNotify?.("Gemini Live 1 connected — speak anytime");
+            try {
+              await startMicCapture();
+              updateStatus("connected");
+              callbacksRef.current.onNotify?.("Listening…");
+            } catch (micErr) {
+              const micMsg =
+                micErr instanceof Error
+                  ? micErr.message
+                  : "Microphone access was blocked.";
+              setError(micMsg);
+              updateStatus("error");
+              callbacksRef.current.onNotify?.(micMsg);
+              try {
+                ws.close();
+              } catch {
+                // ignore
+              }
+            }
             return;
           }
 
           if (msg.goAway) {
-            onNotify?.("Refreshing Gemini Live 1 session seamlessly...");
+            callbacksRef.current.onNotify?.("Refreshing voice session…");
             return;
           }
 
@@ -638,21 +818,66 @@ export function useGeminiLiveVoice(opts: UseGeminiLiveVoiceOptions) {
               }
             }
             if (sc.inputTranscription?.text) {
-              const spoken = sc.inputTranscription.text;
-              appendTranscript("user", spoken);
+              const chunk = sc.inputTranscription.text;
+              const now = Date.now();
+              const prev = currentUserUtteranceRef.current;
+              const merged =
+                now - prev.ts < 3200 && prev.text
+                  ? `${prev.text} ${chunk}`.replace(/\s+/g, " ").trim()
+                  : chunk.trim();
+              currentUserUtteranceRef.current = { text: merged, ts: now };
+              setLatestUserTranscript(merged);
+              callbacksRef.current.onUserTranscript?.(merged);
+              appendTranscript("user", chunk);
+
               if (
                 /\b(stop talking|don'?t talk|do not talk|shut up|be quiet|silent|just do the work)\b/i.test(
-                  spoken
+                  merged
                 )
               ) {
                 speakRepliesRef.current = false;
                 setSpeakReplies(false);
                 flushPlaybackQueue();
-                onNotify?.("Silent text-only mode active — executing without talking");
+                callbacksRef.current.onNotify?.("Silent text-only mode active");
+              }
+
+              // Fast safety net: if the user clearly says "open chrome" / "open whatsapp" etc.,
+              // schedule a 550 ms local launch fallback in case Gemini Live replies in text without a tool call.
+              const cleanedForApp = merged.replace(/[.!?,]+$/g, "").trim();
+              const directCmd = parseDirectOsAppCommand(cleanedForApp);
+              if (directCmd) {
+                if (fallbackAppTimerRef.current !== null) {
+                  window.clearTimeout(fallbackAppTimerRef.current);
+                }
+                const capturedAt = now;
+                fallbackAppTimerRef.current = window.setTimeout(() => {
+                  fallbackAppTimerRef.current = null;
+                  if (lastToolCallAtRef.current >= capturedAt) return;
+                  const alreadyRan =
+                    lastLaunchedAppRef.current.app.toLowerCase() ===
+                      directCmd.app.toLowerCase() &&
+                    Date.now() - lastLaunchedAppRef.current.ts < 2500;
+                  if (alreadyRan) return;
+                  lastLaunchedAppRef.current = { app: directCmd.app, ts: Date.now() };
+                  void osLaunchApp(directCmd.app, directCmd.arg).then((res) => {
+                    if (res) {
+                      callbacksRef.current.onToolExecuted?.(res.message, "open_app");
+                    }
+                  });
+                }, 550);
               }
             }
             if (sc.outputTranscription?.text && !sc.interrupted) {
-              appendTranscript("rico", sc.outputTranscription.text);
+              const chunk = sc.outputTranscription.text;
+              const now = Date.now();
+              const prev = currentRicoUtteranceRef.current;
+              const merged =
+                now - prev.ts < 3500 && prev.text
+                  ? `${prev.text} ${chunk}`.replace(/\s+/g, " ").trim()
+                  : chunk.trim();
+              currentRicoUtteranceRef.current = { text: merged, ts: now };
+              appendTranscript("rico", chunk);
+              callbacksRef.current.onRicoReply?.(merged);
             }
             if (sc.modelTurn?.parts?.length) {
               for (const part of sc.modelTurn.parts) {
@@ -662,6 +887,7 @@ export function useGeminiLiveVoice(opts: UseGeminiLiveVoiceOptions) {
                 }
                 if (part.text && !sc.interrupted) {
                   appendTranscript("rico", part.text);
+                  callbacksRef.current.onRicoReply?.(part.text.trim());
                 }
               }
             }
@@ -672,21 +898,24 @@ export function useGeminiLiveVoice(opts: UseGeminiLiveVoiceOptions) {
       };
 
       ws.onerror = () => {
-        setError("Gemini Live 1 WebSocket connection failed.");
+        connectingRef.current = false;
+        setError("Voice connection failed. Check internet or API key.");
         updateStatus("error");
       };
 
       ws.onclose = () => {
+        connectingRef.current = false;
         setupCompleteRef.current = false;
         stopMicCapture();
         wsRef.current = null;
         setStatus((cur) => (cur === "error" ? "error" : "idle"));
       };
     } catch (err) {
-      const msg = err instanceof Error ? err.message : "Failed to start Gemini Live 1";
+      connectingRef.current = false;
+      const msg = err instanceof Error ? err.message : "Failed to start voice session";
       setError(msg);
       updateStatus("error");
-      onNotify?.(msg);
+      callbacksRef.current.onNotify?.(msg);
       stopMicCapture();
     }
   }, [
@@ -695,7 +924,6 @@ export function useGeminiLiveVoice(opts: UseGeminiLiveVoiceOptions) {
     executeLiveToolCall,
     flushPlaybackQueue,
     memoryMd,
-    onNotify,
     soulMd,
     startMicCapture,
     stopMicCapture,
@@ -781,6 +1009,7 @@ export function useGeminiLiveVoice(opts: UseGeminiLiveVoiceOptions) {
     isMuted,
     speakReplies,
     micLevel,
+    latestUserTranscript,
     transcripts,
     framesStreamed,
     error,

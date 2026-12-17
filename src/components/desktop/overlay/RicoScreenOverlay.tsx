@@ -102,13 +102,13 @@ const INK_STROKE: Record<
 
 const NOTE_THEMES: Record<OverlayAnswerTheme, string> = {
   obsidian:
-    "bg-[#111318]/92 text-white border-white/15 shadow-[0_14px_34px_rgba(0,0,0,0.42)]",
+    "bg-[#111318]/95 text-white border-white/15 shadow-[0_14px_34px_rgba(0,0,0,0.42)]",
   frost:
-    "bg-white/94 text-[#111318] border-[#D5DCE6] shadow-[0_14px_34px_rgba(15,23,42,0.18)]",
+    "bg-white/95 text-[#111318] border-[#D5DCE6] shadow-[0_14px_34px_rgba(15,23,42,0.18)]",
   midnight:
-    "bg-[#0B1E3B]/94 text-[#E0F2FE] border-[#38BDF8]/35 shadow-[0_14px_34px_rgba(2,132,199,0.28)]",
+    "bg-[#0B1E3B]/95 text-[#E0F2FE] border-[#38BDF8]/35 shadow-[0_14px_34px_rgba(2,132,199,0.28)]",
   amber:
-    "bg-[#2A1C08]/94 text-[#FEF3C7] border-[#FBBF24]/40 shadow-[0_14px_34px_rgba(217,119,6,0.28)]",
+    "bg-[#2A1C08]/95 text-[#FEF3C7] border-[#FBBF24]/40 shadow-[0_14px_34px_rgba(217,119,6,0.28)]",
 };
 
 function makeId(prefix: string): string {
@@ -344,7 +344,7 @@ export function RicoScreenOverlay() {
                     : "inset 0 0 0 2px rgba(56, 189, 248, 0.55), inset 0 0 28px rgba(56, 189, 248, 0.16)",
             }}
           />
-          <div className="fixed bottom-[18px] left-1/2 -translate-x-1/2 flex items-center gap-[8px] rounded-full bg-[#111318]/88 backdrop-blur-md border border-white/12 px-[14px] py-[6px] text-[12px] font-medium text-white/92 shadow-[0_8px_24px_rgba(0,0,0,0.34)]">
+          <div className="fixed bottom-[18px] left-1/2 -translate-x-1/2 flex items-center gap-[8px] rounded-full bg-[#111318]/90 backdrop-blur-md border border-white/15 px-[14px] py-[6px] text-[12px] font-medium text-white/95 shadow-[0_8px_24px_rgba(0,0,0,0.34)]">
             <span
               className={`w-[7px] h-[7px] rounded-full rico-live-dot ${
                 driveStatus.mode === "guide"
@@ -613,7 +613,7 @@ export function RicoScreenOverlay() {
               strokeLinejoin="round"
             />
           </svg>
-          <div className="ml-[16px] -mt-[6px] inline-flex items-center gap-[5px] rounded-full bg-[#111318]/92 border border-white/18 px-[8px] py-[2.5px] text-[11px] font-semibold text-white shadow-[0_6px_16px_rgba(0,0,0,0.35)] whitespace-nowrap">
+          <div className="ml-[16px] -mt-[6px] inline-flex items-center gap-[5px] rounded-full bg-[#111318]/95 border border-white/20 px-[8px] py-[2.5px] text-[11px] font-semibold text-white shadow-[0_6px_16px_rgba(0,0,0,0.35)] whitespace-nowrap">
             <span className="w-[6px] h-[6px] rounded-full bg-[#38BDF8]" />
             <span>
               {cursor.state === "typing"

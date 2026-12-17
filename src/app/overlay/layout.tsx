@@ -24,6 +24,14 @@ export default function OverlayLayout({
           margin: 0 !important;
           padding: 0 !important;
         }
+        nextjs-portal,
+        #__next-build-watcher,
+        [data-nextjs-toast],
+        [data-next-badge-root] {
+          display: none !important;
+          visibility: hidden !important;
+          pointer-events: none !important;
+        }
       `}</style>
       <div className="bg-transparent w-screen h-screen overflow-hidden">
         {children}
