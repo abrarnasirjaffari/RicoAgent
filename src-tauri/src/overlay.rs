@@ -1,4 +1,5 @@
 use serde_json::Value;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use tauri::{
     AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, Runtime, WebviewUrl,
@@ -14,6 +15,15 @@ const PILL_TOP_MARGIN: f64 = 12.0;
 const PILL_SIDE_MARGIN: f64 = 16.0;
 
 static CURRENT_PILL_DOCK: Mutex<Option<String>> = Mutex::new(None);
+/// Default ON (matches OpenAI Skydive "Let the model see Skydive: OFF"):
+/// Rico's floating pill & overlay canvas are hidden from DXGI/GDI screen capture via
+/// Win32 `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)` so vision sees a 100%
+/// unobstructed desktop (Canva/Chrome top toolbars never covered).
+static OVERLAY_EXCLUDED_FROM_CAPTURE: AtomicBool = AtomicBool::new(true);
+
+pub fn is_overlay_excluded_from_capture() -> bool {
+    OVERLAY_EXCLUDED_FROM_CAPTURE.load(Ordering::SeqCst)
+}
 
 fn current_dock_position() -> String {
     CURRENT_PILL_DOCK
@@ -156,10 +166,62 @@ fn apply_windows_click_through_styles<R: Runtime>(window: &WebviewWindow<R>) {
 #[cfg(not(target_os = "windows"))]
 fn apply_windows_click_through_styles<R: Runtime>(_window: &WebviewWindow<R>) {}
 
+/// Hides or shows a Tauri overlay window from Windows screen capture (DXGI Desktop Duplication,
+/// GDI BitBlt, PrintWindow) using Win32 `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)`.
+/// When `exclude = true`, the user still sees Rico's pill on screen, while Rico's own vision
+/// sees a 100% unobstructed desktop underneath (Canva/Chrome toolbars stay completely visible).
+#[cfg(target_os = "windows")]
+pub fn apply_windows_capture_affinity<R: Runtime>(
+    window: &WebviewWindow<R>,
+    exclude: bool,
+) -> bool {
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE, WDA_MONITOR, WDA_NONE,
+    };
+
+    if let Ok(hwnd_raw) = window.hwnd() {
+        let hwnd = hwnd_raw.0 as HWND;
+        unsafe {
+            if exclude {
+                if SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) != 0 {
+                    return true;
+                }
+                // Fallback for older Windows 10 builds (< 2004)
+                return SetWindowDisplayAffinity(hwnd, WDA_MONITOR) != 0;
+            } else {
+                return SetWindowDisplayAffinity(hwnd, WDA_NONE) != 0;
+            }
+        }
+    }
+    false
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn apply_windows_capture_affinity<R: Runtime>(
+    _window: &WebviewWindow<R>,
+    _exclude: bool,
+) -> bool {
+    false
+}
+
+pub fn set_overlay_capture_excluded<R: Runtime>(app: &AppHandle<R>, excluded: bool) -> bool {
+    OVERLAY_EXCLUDED_FROM_CAPTURE.store(excluded, Ordering::SeqCst);
+    if let Some(pill) = app.get_webview_window(PILL_WINDOW_LABEL) {
+        let _ = apply_windows_capture_affinity(&pill, excluded);
+    }
+    if let Some(canvas) = app.get_webview_window(CANVAS_WINDOW_LABEL) {
+        let _ = apply_windows_capture_affinity(&canvas, excluded);
+    }
+    excluded
+}
+
 pub fn ensure_canvas_window<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<WebviewWindow<R>> {
+    let exclude = is_overlay_excluded_from_capture();
     if let Some(existing) = app.get_webview_window(CANVAS_WINDOW_LABEL) {
         let _ = existing.set_ignore_cursor_events(true);
         apply_windows_click_through_styles(&existing);
+        apply_windows_capture_affinity(&existing, exclude);
         return Ok(existing);
     }
 
@@ -182,11 +244,14 @@ pub fn ensure_canvas_window<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Web
 
     let _ = window.set_ignore_cursor_events(true);
     apply_windows_click_through_styles(&window);
+    apply_windows_capture_affinity(&window, exclude);
     Ok(window)
 }
 
 pub fn ensure_pill_window<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<WebviewWindow<R>> {
+    let exclude = is_overlay_excluded_from_capture();
     if let Some(existing) = app.get_webview_window(PILL_WINDOW_LABEL) {
+        apply_windows_capture_affinity(&existing, exclude);
         return Ok(existing);
     }
 
@@ -210,6 +275,7 @@ pub fn ensure_pill_window<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Webvi
         .build()?;
 
     configure_local_mic_permission(&window);
+    apply_windows_capture_affinity(&window, exclude);
     Ok(window)
 }
 
@@ -228,6 +294,7 @@ pub fn show_overlay<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
     let pill = ensure_pill_window(app)?;
     let _ = pill.show();
     let _ = pill.set_always_on_top(true);
+    apply_windows_capture_affinity(&pill, is_overlay_excluded_from_capture());
     let _ = pill.set_focus();
 
     let _ = app.emit(
@@ -370,10 +437,16 @@ pub fn emit_overlay_draw(app: AppHandle, payload: Value) -> Result<(), String> {
         let _ = canvas.set_ignore_cursor_events(true);
         let _ = canvas.show();
         apply_windows_click_through_styles(&canvas);
+        apply_windows_capture_affinity(&canvas, is_overlay_excluded_from_capture());
     }
 
     app.emit("rico://overlay-draw", payload)
         .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn set_live_overlay_capture_excluded(app: AppHandle, excluded: bool) -> bool {
+    set_overlay_capture_excluded(&app, excluded)
 }
 
 #[tauri::command]

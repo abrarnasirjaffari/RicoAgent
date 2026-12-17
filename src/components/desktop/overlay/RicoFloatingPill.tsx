@@ -97,7 +97,13 @@ function looksLikeBrowserOrActionGoal(text: string): boolean {
 }
 
 function looksLikeVisualScreenEditGoal(text: string): boolean {
-  return /\b(font|bold|italic|underline|color|colour|style|format|attractive|prettier|heading|size|align|center|spacing|bullet|highlight|export|download|share|click|button|dropdown|menu|toolbar|slide|slides|presentation|deck|doc|paragraph|select|rename|from\s+scratch|blank)\b/i.test(
+  return /\b(font|bold|italic|underline|color|colour|style|format|attractive|prettier|heading|size|align|center|spacing|bullet|highlight|export|download|share|click|button|dropdown|menu|toolbar|slide|slides|presentation|deck|doc|paragraph|select|rename|from\s+scratch|blank|play|keep\s+playing|keep\s+going|continue|ludo|chess|game|dice|roll|turn|piece|token|move)\b/i.test(
+    text
+  );
+}
+
+function isLongOrContinuousPrompt(text: string): boolean {
+  return /\b(play|keep\s+playing|keep\s+going|continue|don'?t\s+stop|until|ludo|chess|game|rounds?|turns?|dice|all\s+slides|full\s+presentation|entire\s+deck|complete\s+(?:the\s+)?(?:whole|entire|full)|end\s+to\s+end|apply\s+to|fill\s+(?:out\s+)?(?:all|the\s+entire)|organize\s+all)\b/i.test(
     text
   );
 }
@@ -107,13 +113,16 @@ function looksLikeMultiStepPlanGoal(text: string): boolean {
   if (/\bwhats\s?app\b/i.test(clean) && /\b(message|write|send|text|say)\b/i.test(clean)) {
     return true;
   }
+  // Only route Canva to template-search planner when user EXPLICITLY asks to search/browse templates;
+  // all blank creation, slide building, and Canva Docs styling flows directly into the Unified Live Brain!
   if (
     /\bcanva\b/i.test(clean) &&
+    /\b(template|templates)\b/i.test(clean) &&
+    /\b(search|find|browse|look\s+for)\b/i.test(clean) &&
     !/\b(from\s+scratch|blank|empty|no\s+template|without\s+template)\b/i.test(clean)
   ) {
     return true;
   }
-  if (/\b(open|launch|go to)\b.+\b(and|then|,)\b/i.test(clean)) return true;
   return false;
 }
 
@@ -130,7 +139,7 @@ export function RicoFloatingPill() {
   const [costLabel, setCostLabel] = useState<string>("$0.00 Free Tier");
   const [extensionConnected, setExtensionConnected] = useState(false);
   const [dock, setDock] = useState<OverlayDockPosition>("top-center");
-  const [cursorSpeed, setCursorSpeed] = useState<OsCursorSpeed>("fast");
+  const [cursorSpeed, setCursorSpeed] = useState<OsCursorSpeed>("turbo");
   const [showMoreMenu, setShowMoreMenu] = useState(false);
   const [showAppNotes, setShowAppNotes] = useState(false);
   const [appNotesMap, setAppNotesMap] = useState<
@@ -160,6 +169,7 @@ export function RicoFloatingPill() {
   const lastEscRef = useRef<number>(0);
   const autoConnectedOnceRef = useRef(false);
   const lastToolResultAtRef = useRef<number>(0);
+  const burstSignalRef = useRef({ micLevel: 0, activeTasks: 0 });
   const [answerHovered, setAnswerHovered] = useState(false);
 
   const refreshDesktopContext = useCallback(
@@ -267,6 +277,8 @@ export function RicoFloatingPill() {
         toolName === "scroll_screen" ||
         toolName === "focus_window" ||
         toolName === "type_text" ||
+        toolName === "paste_text" ||
+        toolName === "drag_on_screen" ||
         toolName === "click_at"
       ) {
         setCostLabel("Local OS");
@@ -387,19 +399,31 @@ export function RicoFloatingPill() {
     };
   }, [disconnectVoice, pauseListening, refreshDesktopContext, resumeListening]);
 
-  // Change-gated <= 1 FPS live desktop frame + active window sync ONLY while pill is visible & active
+  // Adaptive Burst FPS desktop watcher (2.5 FPS for 3.5s after any action/speech, 1 FPS idle,
+  // always change-gated at 6 ms DXGI cost!) so Rico is genuinely watching in real time like Skydive!
   useEffect(() => {
     if (!pillVisible) return;
     if (liveVoice.status !== "connected" && liveVoice.status !== "speaking") return;
     let cancelled = false;
-    const tick = async () => {
+    let timer: number | null = null;
+    void refreshDesktopContext({ forceFrame: true });
+    const schedule = () => {
       if (cancelled) return;
-      await refreshDesktopContext({ forceFrame: false });
+      const inBurst =
+        Date.now() - lastToolResultAtRef.current < 3500 ||
+        burstSignalRef.current.micLevel > 0.03 ||
+        burstSignalRef.current.activeTasks > 0;
+      const delayMs = inBurst ? 400 : 1000;
+      timer = window.setTimeout(async () => {
+        if (cancelled) return;
+        await refreshDesktopContext({ forceFrame: false });
+        schedule();
+      }, delayMs);
     };
-    const timer = window.setInterval(() => void tick(), 1150);
+    schedule();
     return () => {
       cancelled = true;
-      window.clearInterval(timer);
+      if (timer !== null) window.clearTimeout(timer);
     };
   }, [liveVoice.status, pillVisible, refreshDesktopContext]);
 
@@ -613,6 +637,10 @@ export function RicoFloatingPill() {
   const activeManagedTasks = managedTasks.filter(
     (t) => t.status === "running" || t.status === "queued"
   );
+  burstSignalRef.current = {
+    micLevel: liveVoice.micLevel,
+    activeTasks: activeManagedTasks.length,
+  };
 
   // Dynamically size & keep the native Tauri pill window compact and centered
   useEffect(() => {
@@ -961,7 +989,125 @@ export function RicoFloatingPill() {
       return;
     }
 
-    // Live Mid-Task Steering
+    // Compound True Parallel Multi-Tasking: "<screen task> while <background task>" OR
+    // "<screen task> and in the background <background task>" -> launch BOTH concurrently!
+    const dualTaskMatch = text.match(
+      /^(.+?)\s+(?:and\s+)?(?:in\s+the\s+background|in\s+parallel|while\s+(?:also\s+)?(?:you\s+)?|meanwhile[,\s]+)(.+)$/i
+    );
+    if (dualTaskMatch && dualTaskMatch[1].trim().length >= 4 && dualTaskMatch[2].trim().length >= 4) {
+      const screenGoal = dualTaskMatch[1].trim();
+      const bgGoal = dualTaskMatch[2].trim();
+      setStatus("idle");
+      setAnswerText(null);
+      try {
+        await Promise.all([
+          fetch("/api/desktop/live/tasks", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              action: "start",
+              kind: "visual",
+              goal: screenGoal,
+              maxSteps: isLongOrContinuousPrompt(screenGoal) ? 1000 : 150,
+              windowTitle: activeWindow?.title,
+            }),
+          }),
+          fetch("/api/desktop/live/tasks", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              action: "start",
+              kind: "background",
+              goal: bgGoal,
+            }),
+          }),
+        ]);
+        setLatencyMs(Math.round(performance.now() - t0));
+        setCostLabel("2 Parallel Tasks");
+      } catch {
+        setStatus("error");
+        setAnswerText("Could not start parallel tasks.");
+      }
+      return;
+    }
+
+    // Parallel Background Task ("in the background, check ...", "meanwhile research ...")
+    if (/\b(in\s+the\s+background|in\s+parallel|meanwhile|silently)\b/i.test(text)) {
+      const cleanedGoal = text
+        .replace(/\b(in\s+the\s+background|in\s+parallel|meanwhile|silently)[,\s]*/gi, "")
+        .trim();
+      setStatus("idle");
+      setAnswerText(null);
+      try {
+        const res = await fetch("/api/desktop/live/tasks", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            action: "start",
+            kind: "background",
+            goal: cleanedGoal || text,
+          }),
+        });
+        setLatencyMs(Math.round(performance.now() - t0));
+        setCostLabel("Parallel BG");
+        if (!res.ok) {
+          setStatus("error");
+          setAnswerText("Could not start background task.");
+        }
+      } catch {
+        setStatus("error");
+        setAnswerText("Could not dispatch parallel background worker.");
+      }
+      return;
+    }
+
+    // Live Mid-Task Steering ONLY when the user's message is actually a steering correction
+    // (NOT a brand-new parallel/queued task — fixing real multi-tasking in the Floating Pill!)
+    const runningVisualTask = activeManagedTasks.find(
+      (t) => t.lane === "screen" && t.status === "running"
+    );
+    const looksLikeSteering =
+      /^(?:actually|instead|change|make\s+it|use\s+|no[,\s]|not\s+that|faster|slower|wait|skip|try\s+|keep\s+playing|keep\s+going|continue|stop\s+doing)/i.test(
+        text
+      );
+    if (runningVisualTask && looksLikeSteering) {
+      setStepSummary(`Steering: “${text}”…`);
+      try {
+        await fetch("/api/desktop/live/tasks", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            action: "steer",
+            instruction: text,
+            taskId: runningVisualTask.id,
+          }),
+        });
+      } catch {
+        // ignore steer error
+      }
+      return;
+    }
+    // If a visual task IS already running and user typed a research/draft/non-UI task,
+    // immediately run it IN PARALLEL in the background lane while the screen task keeps going!
+    if (runningVisualTask && !looksLikeBrowserOrActionGoal(text)) {
+      setStatus("idle");
+      try {
+        await fetch("/api/desktop/live/tasks", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            action: "start",
+            kind: "background",
+            goal: text,
+          }),
+        });
+        setCostLabel("Parallel BG");
+      } catch {
+        // ignore
+      }
+      return;
+    }
+
     if (planRunning || pendingMessage) {
       setStepSummary(`Steering: “${text}”…`);
       try {
@@ -1040,7 +1186,7 @@ export function RicoFloatingPill() {
             action: "start",
             kind: "visual",
             goal: text,
-            maxSteps: 12,
+            maxSteps: isLongOrContinuousPrompt(text) ? 1000 : 150,
             windowTitle: activeWindow?.title,
           }),
         });
@@ -1405,8 +1551,8 @@ export function RicoFloatingPill() {
               placeholder={
                 mode === "guide"
                   ? "Ask where to click…"
-                  : planRunning
-                    ? "Type to steer Rico live…"
+                  : planRunning || activeManagedTasks.some((t) => t.lane === "screen" && t.status === "running")
+                    ? "Type to steer Rico live (instant stale-click drop)…"
                     : "Tell Rico what to do…"
               }
               className="w-full bg-transparent text-[13.5px] text-white placeholder:text-white/45 focus:outline-none"

@@ -1,6 +1,7 @@
 "use client";
 
 import { isTauriDesktopRuntime } from "@/components/desktop/vaultClient";
+import { canonicalOpenDedupeKey } from "@/lib/live/user-intent-guard";
 
 export type OsCursorSpeed = "deliberate" | "balanced" | "fast" | "turbo";
 
@@ -209,6 +210,32 @@ export async function osFocusWindow(opts: {
   return Boolean(res?.ok);
 }
 
+export async function osWindowAction(opts: {
+  action: "minimize" | "maximize" | "restore";
+  hwnd?: number;
+  title?: string;
+}): Promise<{ ok: boolean; title?: string }> {
+  if (isTauriDesktopRuntime()) {
+    try {
+      const { invoke } = await import("@tauri-apps/api/core");
+      const win = await invoke<DesktopWindowInfo>("os_window_action", {
+        action: opts.action,
+        hwnd: opts.hwnd ?? null,
+        title: opts.title ?? null,
+      });
+      return { ok: true, title: win?.title };
+    } catch {
+      // fall through
+    }
+  }
+  const res = await postBridge<{ ok?: boolean; window?: DesktopWindowInfo }>("/window/action", {
+    action: opts.action,
+    hwnd: opts.hwnd,
+    title: opts.title,
+  });
+  return { ok: Boolean(res?.ok), title: res?.window?.title };
+}
+
 export async function osReadUiTree(opts?: {
   hwnd?: number;
   title?: string;
@@ -368,6 +395,70 @@ export async function osDriveScroll(
   });
 }
 
+export async function osDrivePaste(
+  text: string,
+  opts?: TargetWindowHint & { pressEnter?: boolean; restoreClipboard?: boolean }
+): Promise<DriveActionResult | null> {
+  if (isTauriDesktopRuntime()) {
+    try {
+      const { invoke } = await import("@tauri-apps/api/core");
+      return await invoke<DriveActionResult>("os_drive_paste", {
+        text,
+        pressEnter: opts?.pressEnter ?? false,
+        restoreClipboard: opts?.restoreClipboard ?? true,
+        targetHwnd: opts?.targetHwnd ?? null,
+        targetTitle: opts?.targetTitle ?? null,
+      });
+    } catch {
+      // fall through
+    }
+  }
+  return postBridge<DriveActionResult>("/drive/paste", {
+    text,
+    pressEnter: opts?.pressEnter ?? false,
+    restoreClipboard: opts?.restoreClipboard ?? true,
+    targetHwnd: opts?.targetHwnd,
+    targetTitle: opts?.targetTitle,
+  });
+}
+
+export async function osDriveDrag(opts: {
+  x1: number;
+  y1: number;
+  x2: number;
+  y2: number;
+  normalized?: boolean;
+  label?: string;
+} & TargetWindowHint): Promise<DriveActionResult | null> {
+  if (isTauriDesktopRuntime()) {
+    try {
+      const { invoke } = await import("@tauri-apps/api/core");
+      return await invoke<DriveActionResult>("os_drive_drag", {
+        x1: opts.x1,
+        y1: opts.y1,
+        x2: opts.x2,
+        y2: opts.y2,
+        normalized: opts.normalized ?? true,
+        label: opts.label ?? null,
+        targetHwnd: opts.targetHwnd ?? null,
+        targetTitle: opts.targetTitle ?? null,
+      });
+    } catch {
+      // fall through
+    }
+  }
+  return postBridge<DriveActionResult>("/drive/drag", {
+    x1: opts.x1,
+    y1: opts.y1,
+    x2: opts.x2,
+    y2: opts.y2,
+    normalized: opts.normalized ?? true,
+    label: opts.label,
+    targetHwnd: opts.targetHwnd,
+    targetTitle: opts.targetTitle,
+  });
+}
+
 export async function osCaptureScreen(opts?: {
   maxWidth?: number;
   force?: boolean;
@@ -389,6 +480,36 @@ export async function osCaptureScreen(opts?: {
   });
 }
 
+export async function osCaptureZoom(opts: {
+  ymin: number;
+  xmin: number;
+  ymax: number;
+  xmax: number;
+  maxWidth?: number;
+}): Promise<ScreenCaptureResult | null> {
+  if (isTauriDesktopRuntime()) {
+    try {
+      const { invoke } = await import("@tauri-apps/api/core");
+      return await invoke<ScreenCaptureResult>("os_capture_zoom", {
+        ymin: opts.ymin,
+        xmin: opts.xmin,
+        ymax: opts.ymax,
+        xmax: opts.xmax,
+        maxWidth: opts.maxWidth ?? 1024,
+      });
+    } catch {
+      // fall through
+    }
+  }
+  return postBridge<ScreenCaptureResult>("/capture/zoom", {
+    ymin: opts.ymin,
+    xmin: opts.xmin,
+    ymax: opts.ymax,
+    xmax: opts.xmax,
+    maxWidth: opts.maxWidth ?? 1024,
+  });
+}
+
 export async function osTriggerEmergencyStop(reason = "User Stop"): Promise<void> {
   if (isTauriDesktopRuntime()) {
     try {
@@ -406,6 +527,8 @@ const QUICK_WEB_URLS: Record<string, string> = {
   canva: "https://www.canva.com",
   gmail: "https://mail.google.com",
   youtube: "https://www.youtube.com",
+  yt: "https://www.youtube.com",
+  "you tube": "https://www.youtube.com",
   github: "https://github.com",
   stripe: "https://dashboard.stripe.com",
   aws: "https://aws.amazon.com/startups/credits",
@@ -415,6 +538,12 @@ const QUICK_WEB_URLS: Record<string, string> = {
   x: "https://x.com",
   linkedin: "https://www.linkedin.com",
   reddit: "https://www.reddit.com",
+  netflix: "https://www.netflix.com",
+  twitch: "https://www.twitch.tv",
+  instagram: "https://www.instagram.com",
+  facebook: "https://www.facebook.com",
+  amazon: "https://www.amazon.com",
+  poki: "https://poki.com",
   chatgpt: "https://chatgpt.com",
   claude: "https://claude.ai",
   linear: "https://linear.app",
@@ -426,6 +555,11 @@ const QUICK_WEB_URLS: Record<string, string> = {
   drive: "https://drive.google.com",
   "google drive": "https://drive.google.com",
   calendar: "https://calendar.google.com",
+  "google calendar": "https://calendar.google.com",
+  "google docs": "https://docs.google.com",
+  "google sheets": "https://sheets.google.com",
+  "google slides": "https://slides.google.com",
+  "whatsapp web": "https://web.whatsapp.com",
   notion: "https://www.notion.so",
 };
 
@@ -513,6 +647,13 @@ export type DirectOsAction =
   | {
       kind: "focus_window";
       title: string;
+      summary: string;
+      dedupeKey: string;
+    }
+  | {
+      kind: "window_action";
+      action: "minimize" | "maximize" | "restore";
+      title?: string;
       summary: string;
       dedupeKey: string;
     }
@@ -750,7 +891,7 @@ export function parseDirectOsActionCommand(
         url: resolved,
         newTab: true,
         summary: `Opened ${openUrlNewTabMatch[1].trim()} in a new tab.`,
-        dedupeKey: `url:${resolved}`,
+        dedupeKey: canonicalOpenDedupeKey(resolved),
       };
     }
   }
@@ -761,19 +902,97 @@ export function parseDirectOsActionCommand(
     !/[,;]|\s+(?:and|then)\s+/i.test(openSimpleUrlMatch[1])
   ) {
     const resolved = resolveQuickUrl(openSimpleUrlMatch[1]);
-    const browserWin = findOpenBrowserWindow(opts?.activeWindow, opts?.openWindows);
-    if (resolved && !opts?.extensionConnected && browserWin) {
+    if (resolved) {
+      const hasBrowser = Boolean(
+        findOpenBrowserWindow(opts?.activeWindow, opts?.openWindows)
+      );
       return {
         kind: "open_url_in_browser",
         url: resolved,
         newTab: true,
-        summary: `Opened ${openSimpleUrlMatch[1].trim()} in your open browser.`,
-        dedupeKey: `url:${resolved}`,
+        summary: hasBrowser
+          ? `Opened ${openSimpleUrlMatch[1].trim()} in your browser.`
+          : `Opened ${openSimpleUrlMatch[1].trim()}.`,
+        dedupeKey: canonicalOpenDedupeKey(resolved),
       };
     }
   }
 
-  // 3. Scroll commands (works in ANY app — Chrome, PDF, Notion, VS Code, Excel!)
+  // 3. Window minimize / maximize / restore (2 ms native Win32 ShowWindow — never misses!)
+  const winActMatch = clean.match(
+    /^(minimise|minimize|maximise|maximize|restore|unminimize|unminimise)(?:\s+(?:this|the|current))?(?:\s+(?:window|app|browser))?(?:\s+([A-Za-z0-9 ._+-]{2,36}))?$/i
+  );
+  if (winActMatch && !/[,;]|\s+(?:and|then)\s+/i.test(clean)) {
+    const rawVerb = winActMatch[1].toLowerCase();
+    const action: "minimize" | "maximize" | "restore" =
+      rawVerb.startsWith("min")
+        ? "minimize"
+        : rawVerb.startsWith("max")
+          ? "maximize"
+          : "restore";
+    const maybeTarget = winActMatch[2]?.trim();
+    const cleanedTarget =
+      maybeTarget && !/^(?:it|window|this|current|app|screen)$/i.test(maybeTarget)
+        ? maybeTarget
+        : undefined;
+    return {
+      kind: "window_action",
+      action,
+      title: cleanedTarget,
+      summary: cleanedTarget
+        ? `${action === "minimize" ? "Minimized" : action === "maximize" ? "Maximized" : "Restored"} ${cleanedTarget}.`
+        : `${action === "minimize" ? "Minimized" : action === "maximize" ? "Maximized" : "Restored"} window.`,
+      dedupeKey: `win:${action}:${(cleanedTarget || "active").toLowerCase()}`,
+    };
+  }
+
+  // 3b. Instant Media & YouTube Shorts controls (0 ms — works even over loud speaker playback!)
+  if (/^(?:pause|resume|play)(?:\s+(?:the\s+|this\s+)?(?:video|short|youtube|it))?$/i.test(lower)) {
+    return {
+      kind: "hotkey",
+      combo: "Space",
+      targetBrowser: true,
+      summary: lower.startsWith("pause") ? "Paused video." : "Toggled play/pause.",
+      dedupeKey: "hotkey:Space:media",
+    };
+  }
+  if (/^(?:mute|unmute)(?:\s+(?:the\s+|this\s+)?(?:video|short|youtube|audio|sound|it))?$/i.test(lower)) {
+    return {
+      kind: "hotkey",
+      combo: "M",
+      targetBrowser: true,
+      summary: lower.startsWith("unmute") ? "Unmuted video." : "Muted video.",
+      dedupeKey: "hotkey:M:media",
+    };
+  }
+  if (/^(?:next\s+(?:short|video|reel)|swipe\s+down)$/i.test(lower)) {
+    return {
+      kind: "hotkey",
+      combo: "Down",
+      targetBrowser: true,
+      summary: "Next Short.",
+      dedupeKey: "hotkey:Down:short",
+    };
+  }
+  if (/^(?:prev|previous)\s+(?:short|video|reel)$/i.test(lower)) {
+    return {
+      kind: "hotkey",
+      combo: "Up",
+      targetBrowser: true,
+      summary: "Previous Short.",
+      dedupeKey: "hotkey:Up:short",
+    };
+  }
+
+  // 3c. Scroll commands (works in ANY app — Chrome, PDF, Notion, VS Code, Excel!)
+  if (/^scroll$/i.test(lower)) {
+    return {
+      kind: "scroll",
+      deltaY: -480,
+      summary: "Scrolled down.",
+      dedupeKey: "scroll:down",
+    };
+  }
   const scrollMatch = lower.match(
     /^scroll\s+(up|down)(?:\s+(a\s+little|a\s+bit|more|a\s+lot|fast))?$/i
   );
@@ -851,7 +1070,7 @@ export function parseDirectOsActionCommand(
       app: appCmd.app,
       arg: appCmd.arg,
       summary: `Opened ${appCmd.app}.`,
-      dedupeKey: `app:${appCmd.app.toLowerCase()}`,
+      dedupeKey: canonicalOpenDedupeKey(appCmd.app),
     };
   }
 
@@ -903,25 +1122,48 @@ export async function executeDirectOsAction(
       };
     }
     case "open_url_in_browser": {
+      // Primary 100%-reliable path for opening a site in a new tab: native OS URL launcher
+      // (`chrome.exe <url>` / ShellExecuteW). Chrome's single-instance IPC opens a new tab
+      // right inside the user's already-open profile in ~30 ms with ZERO focus/hotkey race
+      // and ZERO mouse movement!
+      if (action.newTab) {
+        const directLaunch = await osLaunchApp(action.url);
+        if (directLaunch?.ok) {
+          return {
+            ok: true,
+            message: directLaunch.message || action.summary,
+            toolName: "open_url",
+          };
+        }
+      }
+
       const target = resolveTargetHint(true);
       if (target.targetHwnd || target.targetTitle) {
         if (action.newTab) {
           await osDriveHotkey("Ctrl+T", target);
-          await new Promise((r) => setTimeout(r, 85));
+          await new Promise((r) => setTimeout(r, 110));
         } else {
           await osDriveHotkey("Ctrl+L", target);
-          await new Promise((r) => setTimeout(r, 55));
+          await new Promise((r) => setTimeout(r, 80));
         }
-        await osDriveType(action.url, target);
-        await new Promise((r) => setTimeout(r, 35));
-        await osDriveHotkey("Enter", target);
-        return { ok: true, message: action.summary, toolName: "open_url" };
+        // Always paste atomically (NEVER type char-by-char into Chrome's Omnibox, which
+        // can autocomplete "h" to a bookmarked URL like https://higgsfield.ai/...)!
+        await osDriveHotkey("Ctrl+A", target);
+        await new Promise((r) => setTimeout(r, 25));
+        const pasted = await osDrivePaste(action.url, {
+          ...target,
+          pressEnter: true,
+          restoreClipboard: true,
+        });
+        if (pasted?.ok) {
+          return { ok: true, message: action.summary, toolName: "open_url" };
+        }
       }
       const launch = await osLaunchApp("chrome", action.url);
       return {
         ok: Boolean(launch?.ok),
         message: launch?.message || action.summary,
-        toolName: "open_app",
+        toolName: "open_url",
       };
     }
     case "find_on_page": {
@@ -950,6 +1192,23 @@ export async function executeDirectOsAction(
         ok,
         message: ok ? action.summary : `No open window matching "${action.title}".`,
         toolName: "focus_window",
+      };
+    }
+    case "window_action": {
+      const target = action.title
+        ? { title: action.title }
+        : opts?.activeWindow
+          ? { hwnd: opts.activeWindow.hwnd, title: opts.activeWindow.title }
+          : {};
+      const res = await osWindowAction({
+        action: action.action,
+        hwnd: target.hwnd,
+        title: target.title,
+      });
+      return {
+        ok: res.ok,
+        message: res.ok ? action.summary : `Could not ${action.action} window.`,
+        toolName: "window_control",
       };
     }
     case "launch_app": {
@@ -993,4 +1252,41 @@ export function parseDirectOsAppCommand(
     return null;
   }
   return { app: target };
+}
+
+/**
+ * Extracts an urgent media/scroll/window command from the TAIL (last 1–4 words) of a noisy
+ * live transcript so saying "pause", "scroll down", "next short", "mute", or "minimize"
+ * over a loud YouTube Short still executes instantaneously on the first try!
+ */
+export function matchUrgentTailCommand(
+  rawTranscript: string,
+  opts?: {
+    activeWindow?: DesktopWindowInfo | null;
+    openWindows?: DesktopWindowInfo[];
+    extensionConnected?: boolean;
+  }
+): DirectOsAction | null {
+  const words = rawTranscript
+    .replace(/[.!?,;:"'“”]+/g, " ")
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean);
+  if (words.length === 0) return null;
+
+  // Try tail windows of length 3, 2, 1 (only safe unambiguous urgent controls!)
+  for (const len of [3, 2, 1]) {
+    if (words.length < len) continue;
+    const tail = words.slice(-len).join(" ");
+    if (
+      !/^(?:(?:rico\s+)?(?:pause(?:\s+(?:video|short|it))?|mute(?:\s+(?:video|short|it))?|unmute|scroll(?:\s+(?:down|up))?|next\s+(?:short|video)|previous\s+(?:short|video)|minimize(?:\s+(?:window|chrome|this))?|maximize(?:\s+(?:window|chrome|this))?))$/i.test(
+        tail
+      )
+    ) {
+      continue;
+    }
+    const parsed = parseDirectOsActionCommand(tail, opts);
+    if (parsed) return parsed;
+  }
+  return null;
 }

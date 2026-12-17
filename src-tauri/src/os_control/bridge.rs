@@ -107,6 +107,7 @@ fn handle_client<R: Runtime>(app: &AppHandle<R>, mut stream: TcpStream) {
                 "cursorSpeed": safety::get_cursor_speed().as_str(),
                 "emergencyStopped": safety::is_emergency_stopped(),
                 "userTookOver": safety::is_user_taken_over(),
+                "overlayExcludedFromCapture": overlay::is_overlay_excluded_from_capture(),
             }),
         ),
         ("GET", "/windows") => (
@@ -141,6 +142,18 @@ fn handle_client<R: Runtime>(app: &AppHandle<R>, mut stream: TcpStream) {
             };
             match result {
                 Ok(v) => ("200 OK", v),
+                Err(e) => ("400 Bad Request", json!({ "ok": false, "error": e })),
+            }
+        }
+        ("POST", "/window/action") => {
+            let hwnd = body.get("hwnd").and_then(|v| v.as_i64()).map(|n| n as isize);
+            let title = body.get("title").and_then(|v| v.as_str());
+            let action = body.get("action").and_then(|v| v.as_str()).unwrap_or("minimize");
+            match uia::window_state_action(hwnd, title, action) {
+                Ok(win) => (
+                    "200 OK",
+                    json!({ "ok": true, "action": action, "window": win }),
+                ),
                 Err(e) => ("400 Bad Request", json!({ "ok": false, "error": e })),
             }
         }
@@ -222,10 +235,80 @@ fn handle_client<R: Runtime>(app: &AppHandle<R>, mut stream: TcpStream) {
             let res = input::drive_scroll(delta);
             ("200 OK", json!(res))
         }
+        ("POST", "/drive/paste") => {
+            let text = body.get("text").and_then(|v| v.as_str()).unwrap_or("");
+            let press_enter = body.get("pressEnter").and_then(|v| v.as_bool()).unwrap_or(false);
+            let restore = body
+                .get("restoreClipboard")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            let target_hwnd = body.get("targetHwnd").and_then(|v| v.as_i64()).map(|n| n as isize);
+            let target_title = body.get("targetTitle").and_then(|v| v.as_str());
+            if uia::ensure_target_window_focused(target_hwnd, target_title).is_some() {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let res = input::drive_paste_text(text, press_enter, restore);
+            ("200 OK", json!(res))
+        }
+        ("POST", "/drive/drag") => {
+            let normalized = body
+                .get("normalized")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let raw_x1 = body.get("x1").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let raw_y1 = body.get("y1").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let raw_x2 = body.get("x2").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let raw_y2 = body.get("y2").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let (x1, y1) = if normalized {
+                input::resolve_normalized_primary_xy(raw_x1, raw_y1)
+            } else {
+                (raw_x1.round() as i32, raw_y1.round() as i32)
+            };
+            let (x2, y2) = if normalized {
+                input::resolve_normalized_primary_xy(raw_x2, raw_y2)
+            } else {
+                (raw_x2.round() as i32, raw_y2.round() as i32)
+            };
+            let label = body.get("label").and_then(|v| v.as_str());
+            let target_hwnd = body.get("targetHwnd").and_then(|v| v.as_i64()).map(|n| n as isize);
+            let target_title = body.get("targetTitle").and_then(|v| v.as_str());
+            if uia::ensure_target_window_focused(target_hwnd, target_title).is_some() {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let res = input::drive_drag(app, x1, y1, x2, y2, label);
+            ("200 OK", json!(res))
+        }
+        ("POST", "/drive/batch") => {
+            let target_hwnd = body.get("targetHwnd").and_then(|v| v.as_i64()).map(|n| n as isize);
+            let target_title = body.get("targetTitle").and_then(|v| v.as_str());
+            let ops: Vec<input::BatchDriveOp> = body
+                .get("actions")
+                .cloned()
+                .and_then(|v| serde_json::from_value(v).ok())
+                .unwrap_or_default();
+            if ops.is_empty() {
+                ("400 Bad Request", json!({ "ok": false, "error": "actions array is required." }))
+            } else {
+                if uia::ensure_target_window_focused(target_hwnd, target_title).is_some() {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                let res = input::drive_execute_batch(app, &ops);
+                ("200 OK", json!(res))
+            }
+        }
         ("POST", "/capture") => {
             let max_w = body.get("maxWidth").and_then(|v| v.as_u64()).unwrap_or(1024) as u32;
             let force = body.get("force").and_then(|v| v.as_bool()).unwrap_or(false);
             let res = capture::capture_screen(max_w, force);
+            ("200 OK", json!(res))
+        }
+        ("POST", "/capture/zoom") => {
+            let ymin = body.get("ymin").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let xmin = body.get("xmin").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let ymax = body.get("ymax").and_then(|v| v.as_f64()).unwrap_or(1000.0);
+            let xmax = body.get("xmax").and_then(|v| v.as_f64()).unwrap_or(1000.0);
+            let max_w = body.get("maxWidth").and_then(|v| v.as_u64()).unwrap_or(1024) as u32;
+            let res = capture::capture_screen_zoom(ymin, xmin, ymax, xmax, max_w);
             ("200 OK", json!(res))
         }
         ("POST", "/speed") => {
@@ -250,8 +333,17 @@ fn handle_client<R: Runtime>(app: &AppHandle<R>, mut stream: TcpStream) {
             json!({
                 "ok": true,
                 "visible": overlay::is_overlay_visible(app),
+                "excludedFromCapture": overlay::is_overlay_excluded_from_capture(),
             }),
         ),
+        ("POST", "/overlay/capture-visibility") => {
+            let excluded = body
+                .get("excluded")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            let applied = overlay::set_overlay_capture_excluded(app, excluded);
+            ("200 OK", json!({ "ok": true, "excludedFromCapture": applied }))
+        }
         ("POST", "/overlay/show") => match overlay::show_overlay(app) {
             Ok(()) => ("200 OK", json!({ "ok": true, "visible": true })),
             Err(e) => ("500 Internal Server Error", json!({ "ok": false, "error": e.to_string() })),

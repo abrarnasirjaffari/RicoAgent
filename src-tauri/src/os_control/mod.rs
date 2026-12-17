@@ -98,6 +98,15 @@ pub fn os_focus_window(
 }
 
 #[tauri::command]
+pub fn os_window_action(
+    action: String,
+    hwnd: Option<isize>,
+    title: Option<String>,
+) -> Result<uia::DesktopWindowInfo, String> {
+    uia::window_state_action(hwnd, title.as_deref(), &action)
+}
+
+#[tauri::command]
 pub fn os_read_ui_tree(
     hwnd: Option<isize>,
     title: Option<String>,
@@ -182,11 +191,68 @@ pub fn os_drive_scroll(
 }
 
 #[tauri::command]
+pub fn os_drive_paste(
+    text: String,
+    press_enter: Option<bool>,
+    restore_clipboard: Option<bool>,
+    target_hwnd: Option<isize>,
+    target_title: Option<String>,
+) -> input::DriveActionResult {
+    if uia::ensure_target_window_focused(target_hwnd, target_title.as_deref()).is_some() {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    input::drive_paste_text(
+        &text,
+        press_enter.unwrap_or(false),
+        restore_clipboard.unwrap_or(true),
+    )
+}
+
+#[tauri::command]
+pub fn os_drive_drag(
+    app: AppHandle,
+    x1: f64,
+    y1: f64,
+    x2: f64,
+    y2: f64,
+    normalized: Option<bool>,
+    label: Option<String>,
+    target_hwnd: Option<isize>,
+    target_title: Option<String>,
+) -> input::DriveActionResult {
+    if uia::ensure_target_window_focused(target_hwnd, target_title.as_deref()).is_some() {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let (sx, sy) = if normalized.unwrap_or(false) {
+        input::resolve_normalized_primary_xy(x1, y1)
+    } else {
+        (x1.round() as i32, y1.round() as i32)
+    };
+    let (ex, ey) = if normalized.unwrap_or(false) {
+        input::resolve_normalized_primary_xy(x2, y2)
+    } else {
+        (x2.round() as i32, y2.round() as i32)
+    };
+    input::drive_drag(&app, sx, sy, ex, ey, label.as_deref())
+}
+
+#[tauri::command]
 pub fn os_capture_screen(
     max_width: Option<u32>,
     force: Option<bool>,
 ) -> capture::ScreenCaptureResult {
     capture::capture_screen(max_width.unwrap_or(1024), force.unwrap_or(false))
+}
+
+#[tauri::command]
+pub fn os_capture_zoom(
+    ymin: f64,
+    xmin: f64,
+    ymax: f64,
+    xmax: f64,
+    max_width: Option<u32>,
+) -> capture::ScreenCaptureResult {
+    capture::capture_screen_zoom(ymin, xmin, ymax, xmax, max_width.unwrap_or(1024))
 }
 
 #[cfg(test)]
@@ -244,8 +310,17 @@ mod tests {
         let third_warm_jpeg = capture::capture_screen(960, true);
         assert!(third_warm_jpeg.ok && third_warm_jpeg.base64.is_some());
 
+        let zoomed = capture::capture_screen_zoom(0.0, 0.0, 350.0, 500.0, 1024);
+        assert!(
+            zoomed.ok && zoomed.base64.is_some(),
+            "Expected high-res zoom capture to succeed: {:?}",
+            zoomed.error
+        );
+        assert!(zoomed.backend.ends_with("_zoom"));
+        assert!(zoomed.width > 0 && zoomed.height > 0);
+
         println!(
-            "[live-smoke] windows={} top='{}' uia_elements={} ({}ms) | capture cold={} {}x{} ({}KB JPEG in {}ms) | warm_gated={}ms (changed={}) | warm_jpeg={}ms ({}KB)",
+            "[live-smoke] windows={} top='{}' uia_elements={} ({}ms) | capture cold={} {}x{} ({}KB JPEG in {}ms) | warm_gated={}ms (changed={}) | warm_jpeg={}ms ({}KB) | zoom={}x{} ({}KB in {}ms)",
             windows.len(),
             windows[0].title,
             tree.elements.len(),
@@ -258,7 +333,42 @@ mod tests {
             second_gated.capture_ms,
             second_gated.changed,
             third_warm_jpeg.capture_ms,
-            third_warm_jpeg.byte_size / 1024
+            third_warm_jpeg.byte_size / 1024,
+            zoomed.width,
+            zoomed.height,
+            zoomed.byte_size / 1024,
+            zoomed.capture_ms
         );
+    }
+
+    #[test]
+    fn overlay_capture_exclusion_defaults_on_and_batch_ops_parse() {
+        assert!(
+            crate::overlay::is_overlay_excluded_from_capture(),
+            "Overlay pill & canvas must default to WDA_EXCLUDEFROMCAPTURE = true"
+        );
+        let parsed: Vec<input::BatchDriveOp> = serde_json::from_str(
+            r#"[
+                {"op":"click","x":500,"y":200,"normalized":true,"label":"Text box"},
+                {"op":"hotkey","combo":"Ctrl+A"},
+                {"op":"paste","text":"Hello from Task 7","press_enter":false},
+                {"op":"drag","x1":100,"y1":100,"x2":400,"y2":300,"normalized":true}
+            ]"#,
+        )
+        .expect("BatchDriveOp JSON should deserialize");
+        assert_eq!(parsed.len(), 4);
+        assert_eq!(
+            launcher::resolve_known_web_destination("youtube").as_deref(),
+            Some("https://www.youtube.com")
+        );
+        assert_eq!(
+            launcher::resolve_known_web_destination("poki.com").as_deref(),
+            Some("https://poki.com")
+        );
+        assert_eq!(
+            launcher::resolve_known_web_destination("gmail").as_deref(),
+            Some("https://mail.google.com")
+        );
+        assert_eq!(launcher::resolve_known_web_destination("notepad"), None);
     }
 }

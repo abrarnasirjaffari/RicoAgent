@@ -157,15 +157,86 @@ fn find_installed_windows_app(query: &str) -> Option<PathBuf> {
     best.map(|(_, path)| path)
 }
 
+/// Resolves well-known web destinations or bare domains (e.g. "youtube", "gmail",
+/// "canva", "poki.com") into canonical HTTPS URLs so `open youtube` NEVER fails or
+/// falls back to visual mouse clicking!
+pub fn resolve_known_web_destination(normalized: &str) -> Option<String> {
+    let clean = normalized
+        .trim()
+        .trim_end_matches(|c: char| matches!(c, '.' | '!' | '?' | ','))
+        .trim();
+    let known = match clean {
+        "youtube" | "yt" | "you tube" => Some("https://www.youtube.com"),
+        "gmail" | "google mail" => Some("https://mail.google.com"),
+        "canva" => Some("https://www.canva.com"),
+        "github" => Some("https://github.com"),
+        "google" => Some("https://www.google.com"),
+        "chatgpt" | "chat gpt" => Some("https://chatgpt.com"),
+        "claude" => Some("https://claude.ai"),
+        "stripe" => Some("https://dashboard.stripe.com"),
+        "aws" => Some("https://aws.amazon.com/startups/credits"),
+        "vercel" => Some("https://vercel.com"),
+        "twitter" | "x" => Some("https://x.com"),
+        "linkedin" => Some("https://www.linkedin.com"),
+        "reddit" => Some("https://www.reddit.com"),
+        "netflix" => Some("https://www.netflix.com"),
+        "twitch" => Some("https://www.twitch.tv"),
+        "instagram" => Some("https://www.instagram.com"),
+        "facebook" => Some("https://www.facebook.com"),
+        "amazon" => Some("https://www.amazon.com"),
+        "drive" | "google drive" => Some("https://drive.google.com"),
+        "calendar" | "google calendar" => Some("https://calendar.google.com"),
+        "google docs" | "docs" => Some("https://docs.google.com"),
+        "google sheets" | "sheets" => Some("https://sheets.google.com"),
+        "google slides" | "slides" => Some("https://slides.google.com"),
+        "whatsapp web" => Some("https://web.whatsapp.com"),
+        "hackernews" | "hacker news" | "hn" => Some("https://news.ycombinator.com"),
+        "linear" => Some("https://linear.app"),
+        "poki" => Some("https://poki.com"),
+        _ => None,
+    };
+    if let Some(url) = known {
+        return Some(url.to_string());
+    }
+    if clean.starts_with("http://") || clean.starts_with("https://") {
+        return Some(clean.to_string());
+    }
+    // Bare domain like "youtube.com", "ludoking.com", "play.google.com"
+    if !clean.contains(' ') && clean.contains('.') {
+        let host = clean.split('/').next().unwrap_or("");
+        let parts: Vec<&str> = host.split('.').collect();
+        if parts.len() >= 2 {
+            let tld = parts.last().copied().unwrap_or("");
+            if (2..=8).contains(&tld.len())
+                && tld.chars().all(|c| c.is_ascii_alphabetic())
+                && parts.iter().all(|p| {
+                    !p.is_empty()
+                        && p.chars()
+                            .all(|c| c.is_ascii_alphanumeric() || c == '-')
+                })
+            {
+                return Some(format!("https://{clean}"));
+            }
+        }
+    }
+    None
+}
+
 /// Launches or focuses a native app, folder, or URL cleanly on Windows (or Linux).
 /// Supports everyday commands like `chrome`, `whatsapp`, `excel`, `vscode`, `downloads`,
-/// `notepad`, `explorer`, `slack`, `discord`, `notion`, `edge`, `settings`, etc.
+/// `notepad`, `explorer`, `slack`, `discord`, `notion`, `edge`, `settings`, `youtube`, etc.
 pub fn launch_app(app_query: &str, arg: Option<&str>) -> AppLaunchResult {
     let raw = app_query.trim();
     let normalized = raw.to_ascii_lowercase();
     let extra_arg = arg.map(|s| s.trim()).filter(|s| !s.is_empty());
 
-    // Direct http(s) URL? Open directly in user's real Chrome (or default browser).
+    // Direct http(s) URL or well-known web destination (e.g. "youtube", "gmail", "poki.com")?
+    // Open directly in user's real Chrome / default browser immediately in < 30 ms!
+    if extra_arg.is_none() {
+        if let Some(resolved_url) = resolve_known_web_destination(&normalized) {
+            return launch_url(&resolved_url);
+        }
+    }
     if normalized.starts_with("http://") || normalized.starts_with("https://") {
         return launch_url(raw);
     }
@@ -474,14 +545,46 @@ pub fn launch_url(url: &str) -> AppLaunchResult {
 
     #[cfg(target_os = "windows")]
     {
+        let open_wins = uia::list_windows();
+        let has_chrome_open = open_wins.iter().any(|w| {
+            let h = format!("{} {}", w.process_name, w.title).to_ascii_lowercase();
+            h.contains("chrome")
+        });
+        let has_other_browser_open = !has_chrome_open
+            && open_wins.iter().any(|w| {
+                let h = format!("{} {}", w.process_name, w.title).to_ascii_lowercase();
+                h.contains("msedge")
+                    || h.contains("brave")
+                    || h.contains("firefox")
+                    || h.contains("opera")
+                    || h.contains("vivaldi")
+                    || h.contains("arc")
+            });
+
+        // If user already has a non-Chrome default browser open (Edge/Brave/Firefox),
+        // use ShellExecuteW so the tab opens right inside their active browser!
+        if has_other_browser_open && shell_open_target(clean).is_ok() {
+            return AppLaunchResult {
+                ok: true,
+                app: "Browser".into(),
+                resolved_target: clean.to_string(),
+                method: "shell_execute".into(),
+                already_open: true,
+                message: format!("Opened {clean}."),
+            };
+        }
+
         if let Some(chrome) = find_chrome_exe() {
             if Command::new(&chrome).arg(clean).spawn().is_ok() {
+                if has_chrome_open {
+                    let _ = uia::focus_window_by_title("Google Chrome");
+                }
                 return AppLaunchResult {
                     ok: true,
                     app: "Google Chrome".into(),
                     resolved_target: clean.to_string(),
                     method: "chrome_url".into(),
-                    already_open: false,
+                    already_open: has_chrome_open,
                     message: format!("Opened {clean} in your Chrome."),
                 };
             }

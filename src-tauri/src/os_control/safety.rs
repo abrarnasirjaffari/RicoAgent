@@ -74,7 +74,7 @@ impl CursorSpeed {
 
 static EMERGENCY_STOPPED: AtomicBool = AtomicBool::new(false);
 static USER_TOOK_OVER: AtomicBool = AtomicBool::new(false);
-static CURSOR_SPEED: AtomicU8 = AtomicU8::new(2); // Default: Fast
+static CURSOR_SPEED: AtomicU8 = AtomicU8::new(3); // Default: Turbo (24 ms — matches Skydive speed)
 static KILL_WATCHER_STARTED: AtomicBool = AtomicBool::new(false);
 
 pub fn is_emergency_stopped() -> bool {

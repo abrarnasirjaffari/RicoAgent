@@ -61,6 +61,7 @@ interface TaskActionPayload {
   action: "start" | "steer" | "stop" | "dismiss";
   kind?: ManagedTaskKind;
   goal?: string;
+  url?: string;
   instruction?: string;
   taskId?: string;
   windowTitle?: string;
@@ -83,6 +84,7 @@ export async function POST(req: NextRequest) {
         const task = hub.startTask({
           kind: body.kind ?? "visual",
           goal: body.goal.trim(),
+          url: body.url,
           windowTitle: body.windowTitle,
           maxSteps: body.maxSteps,
         });

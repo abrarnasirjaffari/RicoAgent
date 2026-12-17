@@ -104,6 +104,66 @@ fn downsample_bgra_to_rgb(
     (target_w, target_h)
 }
 
+/// Crops a pixel rectangle `(crop_x, crop_y, crop_w, crop_h)` from a full-res BGRA buffer
+/// and scales to `<= max_width` RGB for crisp `screenshot_zoom` visual grounding.
+fn downsample_bgra_crop_to_rgb(
+    bgra: &[u8],
+    src_w: u32,
+    src_h: u32,
+    stride: usize,
+    crop_x: u32,
+    crop_y: u32,
+    crop_w: u32,
+    crop_h: u32,
+    max_width: u32,
+    rgb_out: &mut Vec<u8>,
+) -> (u32, u32) {
+    let clamped_x = crop_x.min(src_w.saturating_sub(1));
+    let clamped_y = crop_y.min(src_h.saturating_sub(1));
+    let safe_w = crop_w.max(16).min(src_w.saturating_sub(clamped_x).max(1));
+    let safe_h = crop_h.max(16).min(src_h.saturating_sub(clamped_y).max(1));
+
+    let clamped_max = if max_width == 0 {
+        1024
+    } else {
+        max_width.clamp(240, 1280)
+    };
+    let target_w = if safe_w > clamped_max { clamped_max } else { safe_w };
+    let target_h = (((safe_h as u64) * (target_w as u64) + (safe_w as u64 / 2))
+        / (safe_w.max(1) as u64))
+        .max(1) as u32;
+
+    let needed = (target_w as usize) * (target_h as usize) * 3;
+    rgb_out.resize(needed, 0);
+
+    let step_x: u64 = ((safe_w as u64) << 16) / (target_w.max(1) as u64);
+    let step_y: u64 = ((safe_h as u64) << 16) / (target_h.max(1) as u64);
+    let max_sx = src_w.saturating_sub(1) as usize;
+    let max_sy = src_h.saturating_sub(1) as usize;
+    let bgra_len = bgra.len();
+
+    let mut dst = 0usize;
+    let mut acc_y: u64 = 0;
+    for _ty in 0..target_h {
+        let sy = ((clamped_y as usize) + ((acc_y >> 16) as usize)).min(max_sy);
+        acc_y += step_y;
+        let row_offset = sy * stride;
+        let mut acc_x: u64 = 0;
+        for _tx in 0..target_w {
+            let sx = ((clamped_x as usize) + ((acc_x >> 16) as usize)).min(max_sx);
+            acc_x += step_x;
+            let px = row_offset + sx * 4;
+            if px + 2 < bgra_len {
+                rgb_out[dst] = bgra[px + 2];
+                rgb_out[dst + 1] = bgra[px + 1];
+                rgb_out[dst + 2] = bgra[px];
+            }
+            dst += 3;
+        }
+    }
+    (target_w, target_h)
+}
+
 #[cfg(target_os = "windows")]
 mod win_capture {
     use super::*;
@@ -119,6 +179,7 @@ mod win_capture {
     struct CaptureRequest {
         max_width: u32,
         force_return: bool,
+        crop_norm: Option<[f64; 4]>,
         reply: mpsc::SyncSender<ScreenCaptureResult>,
     }
 
@@ -424,9 +485,15 @@ mod win_capture {
             }
         }
 
-        fn capture(&mut self, max_width: u32, force_return: bool) -> ScreenCaptureResult {
+        fn capture(
+            &mut self,
+            max_width: u32,
+            force_return: bool,
+            crop_norm: Option<[f64; 4]>,
+        ) -> ScreenCaptureResult {
             let start = Instant::now();
             let mut acquired_fresh_dxgi = false;
+            let force_effective = force_return || crop_norm.is_some();
 
             // Lazy re-init DXGI if previously lost
             if self.dxgi.is_none() && !self.dxgi_disabled {
@@ -453,7 +520,7 @@ mod win_capture {
                     }
                     DxgiGrabOutcome::NoChange => {
                         // Screen has not repainted since last DXGI frame!
-                        if !self.last_bgra.is_empty() && !force_return {
+                        if !self.last_bgra.is_empty() && !force_effective {
                             let prev_hash = LAST_FRAME_HASH.load(Ordering::SeqCst);
                             if prev_hash != 0 {
                                 let clamped_max = if max_width == 0 { 1024 } else { max_width.clamp(240, 1280) };
@@ -502,6 +569,61 @@ mod win_capture {
                         error: Some(err),
                     };
                 }
+            }
+
+            // High-res zoomed crop mode (`screenshot_zoom`): crop normalized [ymin, xmin, ymax, xmax]
+            if let Some([ymin, xmin, ymax, xmax]) = crop_norm {
+                let y0 = ((ymin.clamp(0.0, 999.0) / 1000.0) * self.last_h as f64).floor() as u32;
+                let x0 = ((xmin.clamp(0.0, 999.0) / 1000.0) * self.last_w as f64).floor() as u32;
+                let y1 = ((ymax.clamp(1.0, 1000.0) / 1000.0) * self.last_h as f64).ceil() as u32;
+                let x1 = ((xmax.clamp(1.0, 1000.0) / 1000.0) * self.last_w as f64).ceil() as u32;
+                let cw = x1.saturating_sub(x0).max(32);
+                let ch = y1.saturating_sub(y0).max(32);
+                let (out_w, out_h) = downsample_bgra_crop_to_rgb(
+                    &self.last_bgra,
+                    self.last_w,
+                    self.last_h,
+                    self.last_stride,
+                    x0,
+                    y0,
+                    cw,
+                    ch,
+                    max_width,
+                    &mut self.rgb_scratch,
+                );
+                let hash_hex = format!("{:016x}", hash_rgb_sampled(&self.rgb_scratch));
+                return match encode_rgb_to_jpeg_base64(&self.rgb_scratch, out_w, out_h, 78) {
+                    Ok((b64, byte_size)) => ScreenCaptureResult {
+                        ok: true,
+                        backend: format!("{}_zoom", self.last_backend),
+                        changed: true,
+                        hash: hash_hex,
+                        width: out_w,
+                        height: out_h,
+                        screen_width: self.last_w,
+                        screen_height: self.last_h,
+                        mime_type: "image/jpeg".into(),
+                        base64: Some(b64),
+                        byte_size,
+                        capture_ms: start.elapsed().as_millis() as u64,
+                        error: None,
+                    },
+                    Err(err) => ScreenCaptureResult {
+                        ok: false,
+                        backend: format!("{}_zoom", self.last_backend),
+                        changed: false,
+                        hash: hash_hex,
+                        width: out_w,
+                        height: out_h,
+                        screen_width: self.last_w,
+                        screen_height: self.last_h,
+                        mime_type: "image/jpeg".into(),
+                        base64: None,
+                        byte_size: 0,
+                        capture_ms: start.elapsed().as_millis() as u64,
+                        error: Some(err),
+                    },
+                };
             }
 
             let (out_w, out_h) = downsample_bgra_to_rgb(
@@ -581,7 +703,7 @@ mod win_capture {
                 .spawn(move || {
                     let mut worker = PersistentCaptureWorker::new();
                     while let Ok(req) = rx.recv() {
-                        let res = worker.capture(req.max_width, req.force_return);
+                        let res = worker.capture(req.max_width, req.force_return, req.crop_norm);
                         let _ = req.reply.send(res);
                     }
                 })
@@ -590,11 +712,16 @@ mod win_capture {
         })
     }
 
-    pub fn capture_screen(max_width: u32, force_return: bool) -> ScreenCaptureResult {
+    fn send_capture_request(
+        max_width: u32,
+        force_return: bool,
+        crop_norm: Option<[f64; 4]>,
+    ) -> ScreenCaptureResult {
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         let req = CaptureRequest {
             max_width,
             force_return,
+            crop_norm,
             reply: reply_tx,
         };
         if capture_sender().send(req).is_err() {
@@ -630,10 +757,28 @@ mod win_capture {
             error: Some("Capture worker dropped response.".into()),
         })
     }
+
+    pub fn capture_screen(max_width: u32, force_return: bool) -> ScreenCaptureResult {
+        send_capture_request(max_width, force_return, None)
+    }
+
+    pub fn capture_screen_zoom(
+        ymin: f64,
+        xmin: f64,
+        ymax: f64,
+        xmax: f64,
+        max_width: u32,
+    ) -> ScreenCaptureResult {
+        let y0 = ymin.min(ymax).clamp(0.0, 999.0);
+        let x0 = xmin.min(xmax).clamp(0.0, 999.0);
+        let y1 = ymin.max(ymax).clamp((y0 + 10.0).min(1000.0), 1000.0);
+        let x1 = xmin.max(xmax).clamp((x0 + 10.0).min(1000.0), 1000.0);
+        send_capture_request(max_width, true, Some([y0, x0, y1, x1]))
+    }
 }
 
 #[cfg(target_os = "windows")]
-pub use win_capture::capture_screen;
+pub use win_capture::{capture_screen, capture_screen_zoom};
 
 #[cfg(not(target_os = "windows"))]
 pub fn capture_screen(_max_width: u32, _force_return: bool) -> ScreenCaptureResult {
@@ -652,4 +797,15 @@ pub fn capture_screen(_max_width: u32, _force_return: bool) -> ScreenCaptureResu
         capture_ms: 0,
         error: Some("Native DXGI/GDI screen capture is implemented for Windows.".into()),
     }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn capture_screen_zoom(
+    _ymin: f64,
+    _xmin: f64,
+    _ymax: f64,
+    _xmax: f64,
+    _max_width: u32,
+) -> ScreenCaptureResult {
+    capture_screen(_max_width, true)
 }

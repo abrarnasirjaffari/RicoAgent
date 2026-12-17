@@ -2,6 +2,7 @@ import path from "node:path";
 import { getRelevantAppNotesForContext } from "./app-notes";
 import { getChromeExtensionBridge } from "./extension-bridge";
 import { getConfiguredGeminiApiKey } from "./gemini-decision-client";
+import { getUnifiedLiveBrain } from "./live-brain";
 import { getLiveControlManager } from "./live-session-manager";
 import {
   backgroundClickOsViaBridge,
@@ -162,9 +163,11 @@ export function parseWhatsAppGoal(goal: string): ParsedWhatsAppGoal | null {
 }
 
 /**
- * 0 ms deterministic parser for Canva design / template search goals, e.g.:
+ * 0 ms deterministic parser ONLY for EXPLICIT Canva template search goals, e.g.:
  * - "Open Chrome, go to Canva, search pitch deck template"
- * - "Go to Canva and make a seed pitch deck slide"
+ * Non-template Canva creation/editing ("create presentation from scratch", "make a slide",
+ * "style this Canva doc") returns `null` so it flows cleanly through the Unified Live Brain
+ * without ever hijacking the user to `/templates/`.
  */
 export function parseCanvaGoal(goal: string): ParsedCanvaGoal | null {
   const clean = goal.trim();
@@ -174,16 +177,23 @@ export function parseCanvaGoal(goal: string): ParsedCanvaGoal | null {
     /\b(from\s+scratch|blank|empty|without\s+template|no\s+template|start\s+fresh)\b/i.test(
       clean
     );
+  if (fromScratch) return null;
+
+  // Only match when the user explicitly asks to search/find/browse templates!
+  const explicitTemplateSearch =
+    /\b(template|templates)\b/i.test(clean) &&
+    /\b(search|find|browse|look\s+for)\b/i.test(clean);
+  if (!explicitTemplateSearch) return null;
+
   const searchMatch = clean.match(
-    /(?:search(?:\s+for)?|find|create|make|design)\s+(?:a\s+|an\s+)?(.+?)(?:\s+on\s+canva)?$/i
+    /(?:search(?:\s+for)?|find|browse|look\s+for)\s+(?:a\s+|an\s+)?(.+?)(?:\s+on\s+canva)?$/i
   );
   const rawQuery = searchMatch?.[1]?.trim() || "pitch deck template";
-  const openFirstTemplate =
-    !fromScratch && /\b(open|make|create|design|slide|deck|template)\b/i.test(clean);
+  const openFirstTemplate = /\b(open|use|pick)\b/i.test(clean);
   return {
     searchQuery: rawQuery.slice(0, 80),
     openFirstTemplate,
-    fromScratch,
+    fromScratch: false,
   };
 }
 
@@ -437,6 +447,7 @@ class ContinuousStreamingPlanner {
   private steeringQueue: string[] = [];
   private steps: PlannerStepLog[] = [];
   private pendingMessage: PlannerPendingMessage | null = null;
+  private confirmedMessageIds = new Set<string>();
   private pendingApproval: LivePendingApproval | null = null;
   private totalCostUsd = 0;
   private startedAt: number | null = null;
@@ -674,6 +685,7 @@ class ContinuousStreamingPlanner {
       return this.stop();
     }
 
+    getUnifiedLiveBrain().bumpSteeringRevision("planner_steer", clean);
     this.steeringNotes.push(clean);
     this.steeringQueue.push(clean);
     this.updatedAt = Date.now();
@@ -726,6 +738,14 @@ class ContinuousStreamingPlanner {
     const pending = this.pendingMessage;
     if (!pending || (id && pending.id !== id)) {
       return this.getSnapshot();
+    }
+    if (this.confirmedMessageIds.has(pending.id)) {
+      return this.getSnapshot();
+    }
+    this.confirmedMessageIds.add(pending.id);
+    if (this.confirmedMessageIds.size > 64) {
+      const oldest = this.confirmedMessageIds.values().next().value;
+      if (oldest) this.confirmedMessageIds.delete(oldest);
     }
 
     const t0 = performance.now();
@@ -805,6 +825,7 @@ class ContinuousStreamingPlanner {
 
   public stop(): PlannerRunSnapshot {
     this.aborted = true;
+    getUnifiedLiveBrain().bumpSteeringRevision("planner_stop");
     this.status = "stopped";
     this.pendingMessage = null;
     this.pendingApproval = null;

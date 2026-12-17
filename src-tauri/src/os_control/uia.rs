@@ -100,15 +100,15 @@ mod win_impl {
         CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
     };
     use windows::Win32::System::Threading::{
-        OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
-        PROCESS_QUERY_LIMITED_INFORMATION,
+        AttachThreadInput, GetCurrentThreadId, OpenProcess, QueryFullProcessImageNameW,
+        PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
     };
     use windows::Win32::System::Variant::VARIANT;
     use windows::Win32::UI::Accessibility::*;
     use windows::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, GetForegroundWindow, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
-        GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, SetForegroundWindow,
-        ShowWindow, SW_RESTORE,
+        BringWindowToTop, EnumWindows, GetForegroundWindow, GetWindowRect, GetWindowTextLengthW,
+        GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible,
+        SetForegroundWindow, ShowWindow, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE,
     };
 
     fn ensure_com() {
@@ -362,12 +362,34 @@ mod win_impl {
     pub fn focus_window_by_hwnd(hwnd_raw: isize) -> Result<(), String> {
         let hwnd = HWND(hwnd_raw as *mut core::ffi::c_void);
         unsafe {
+            if !IsWindow(Some(hwnd)).as_bool() {
+                return Err("Target window handle is no longer valid.".into());
+            }
             if IsIconic(hwnd).as_bool() {
                 let _ = ShowWindow(hwnd, SW_RESTORE);
             }
             if !SetForegroundWindow(hwnd).as_bool() {
-                let _ = ShowWindow(hwnd, SW_RESTORE);
+                // Windows Foreground Lock bypass: attach briefly to the current foreground
+                // thread so SetForegroundWindow + BringWindowToTop succeed reliably even
+                // when invoked from Rico's background loopback bridge!
+                let fg = GetForegroundWindow();
+                let fg_tid = GetWindowThreadProcessId(fg, None);
+                let target_tid = GetWindowThreadProcessId(hwnd, None);
+                let cur_tid = GetCurrentThreadId();
+                let attached_fg = fg_tid != 0 && fg_tid != cur_tid
+                    && AttachThreadInput(cur_tid, fg_tid, true).as_bool();
+                let attached_target = target_tid != 0 && target_tid != cur_tid && target_tid != fg_tid
+                    && AttachThreadInput(cur_tid, target_tid, true).as_bool();
+
+                let _ = BringWindowToTop(hwnd);
                 let _ = SetForegroundWindow(hwnd);
+
+                if attached_target {
+                    let _ = AttachThreadInput(cur_tid, target_tid, false);
+                }
+                if attached_fg {
+                    let _ = AttachThreadInput(cur_tid, fg_tid, false);
+                }
             }
         }
         if let Some(info) = inspect_hwnd(hwnd, true) {
@@ -381,6 +403,37 @@ mod win_impl {
     pub fn focus_window_by_title(query: &str) -> Result<DesktopWindowInfo, String> {
         let win = resolve_target_window(None, Some(query))?;
         focus_window_by_hwnd(win.hwnd)?;
+        Ok(win)
+    }
+
+    /// Native Win32 window state control (`minimize` / `maximize` / `restore`).
+    /// Runs in < 2 ms without ever moving the mouse or hunting for tiny titlebar buttons!
+    pub fn window_state_action(
+        window_hwnd: Option<isize>,
+        window_title_query: Option<&str>,
+        action: &str,
+    ) -> Result<DesktopWindowInfo, String> {
+        let win = if window_hwnd.is_none()
+            && window_title_query.map(|s| s.trim().is_empty()).unwrap_or(true)
+        {
+            get_active_target_window()
+                .ok_or_else(|| "No active target window to change.".to_string())?
+        } else {
+            resolve_target_window(window_hwnd, window_title_query)?
+        };
+        let hwnd = HWND(win.hwnd as *mut core::ffi::c_void);
+        let cmd = match action.trim().to_ascii_lowercase().as_str() {
+            "minimize" | "minimise" | "hide" => SW_MINIMIZE,
+            "maximize" | "maximise" | "fullscreen" => SW_MAXIMIZE,
+            "restore" | "unminimize" | "unminimise" | "normal" => SW_RESTORE,
+            other => return Err(format!("Unknown window action '{other}'")),
+        };
+        unsafe {
+            let _ = ShowWindow(hwnd, cmd);
+            if cmd != SW_MINIMIZE {
+                let _ = SetForegroundWindow(hwnd);
+            }
+        }
         Ok(win)
     }
 
@@ -1153,8 +1206,17 @@ mod win_impl {
 pub use win_impl::{
     background_invoke, background_set_value, ensure_target_window_focused, focus_window_by_hwnd,
     focus_window_by_title, get_active_target_window, list_windows, read_ui_tree,
-    remember_foreground_target_window,
+    remember_foreground_target_window, window_state_action,
 };
+
+#[cfg(not(target_os = "windows"))]
+pub fn window_state_action(
+    _window_hwnd: Option<isize>,
+    _window_title_query: Option<&str>,
+    _action: &str,
+) -> Result<DesktopWindowInfo, String> {
+    Err("Native window minimize/maximize is Windows-only.".into())
+}
 
 #[cfg(not(target_os = "windows"))]
 pub fn remember_foreground_target_window() -> Option<DesktopWindowInfo> {

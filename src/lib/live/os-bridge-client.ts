@@ -14,6 +14,7 @@ export interface OsBridgeHealth {
   cursorSpeed: "deliberate" | "balanced" | "fast" | "turbo";
   emergencyStopped: boolean;
   userTookOver: boolean;
+  overlayExcludedFromCapture?: boolean;
 }
 
 export interface OsBridgeLaunchResult {
@@ -75,6 +76,40 @@ export interface OsBridgeDriveResult {
   action: string;
   aborted_by_user: boolean;
   emergency_stopped: boolean;
+  message: string;
+}
+
+export type OsBridgeBatchOp =
+  | {
+      op: "click";
+      x: number;
+      y: number;
+      normalized?: boolean;
+      button?: "left" | "right" | "double";
+      label?: string;
+    }
+  | {
+      op: "drag";
+      x1: number;
+      y1: number;
+      x2: number;
+      y2: number;
+      normalized?: boolean;
+      label?: string;
+    }
+  | { op: "hotkey"; combo: string }
+  | { op: "type"; text: string }
+  | { op: "paste"; text: string; press_enter?: boolean }
+  | { op: "scroll"; delta_y: number }
+  | { op: "sleep"; ms: number };
+
+export interface OsBridgeBatchResult {
+  ok: boolean;
+  executed: number;
+  total: number;
+  aborted_by_user: boolean;
+  emergency_stopped: boolean;
+  results: OsBridgeDriveResult[];
   message: string;
 }
 
@@ -164,6 +199,18 @@ export async function focusOsWindowViaBridge(opts: {
   return Boolean(res?.ok);
 }
 
+export async function windowActionOsViaBridge(opts: {
+  action: "minimize" | "maximize" | "restore";
+  hwnd?: number;
+  title?: string;
+}): Promise<{ ok: boolean; window?: OsBridgeWindowInfo; error?: string } | null> {
+  return requestOsBridge<{ ok: boolean; window?: OsBridgeWindowInfo; error?: string }>(
+    "/window/action",
+    "POST",
+    opts
+  );
+}
+
 export async function readOsUiaTreeViaBridge(opts?: {
   hwnd?: number;
   title?: string;
@@ -240,6 +287,52 @@ export async function driveScrollOsViaBridge(
   });
 }
 
+export async function drivePasteOsViaBridge(
+  text: string,
+  opts?: {
+    pressEnter?: boolean;
+    restoreClipboard?: boolean;
+    targetHwnd?: number;
+    targetTitle?: string;
+  }
+): Promise<OsBridgeDriveResult | null> {
+  return requestOsBridge<OsBridgeDriveResult>("/drive/paste", "POST", {
+    text,
+    pressEnter: opts?.pressEnter ?? false,
+    restoreClipboard: opts?.restoreClipboard ?? true,
+    targetHwnd: opts?.targetHwnd,
+    targetTitle: opts?.targetTitle,
+  });
+}
+
+export async function driveDragOsViaBridge(opts: {
+  x1: number;
+  y1: number;
+  x2: number;
+  y2: number;
+  normalized?: boolean;
+  label?: string;
+  targetHwnd?: number;
+  targetTitle?: string;
+}): Promise<OsBridgeDriveResult | null> {
+  return requestOsBridge<OsBridgeDriveResult>("/drive/drag", "POST", opts);
+}
+
+export async function driveBatchOsViaBridge(
+  actions: OsBridgeBatchOp[],
+  target?: { targetHwnd?: number; targetTitle?: string }
+): Promise<OsBridgeBatchResult | null> {
+  return requestOsBridge<OsBridgeBatchResult>(
+    "/drive/batch",
+    "POST",
+    {
+      actions,
+      ...target,
+    },
+    8000
+  );
+}
+
 export async function captureOsScreenViaBridge(opts?: {
   maxWidth?: number;
   force?: boolean;
@@ -248,6 +341,32 @@ export async function captureOsScreenViaBridge(opts?: {
     maxWidth: opts?.maxWidth ?? 1024,
     force: opts?.force ?? false,
   });
+}
+
+export async function captureOsZoomViaBridge(opts: {
+  ymin: number;
+  xmin: number;
+  ymax: number;
+  xmax: number;
+  maxWidth?: number;
+}): Promise<OsBridgeCaptureResult | null> {
+  return requestOsBridge<OsBridgeCaptureResult>("/capture/zoom", "POST", {
+    ymin: opts.ymin,
+    xmin: opts.xmin,
+    ymax: opts.ymax,
+    xmax: opts.xmax,
+    maxWidth: opts.maxWidth ?? 1024,
+  });
+}
+
+export async function setOverlayCaptureVisibilityViaBridge(
+  excluded: boolean
+): Promise<{ ok: boolean; excludedFromCapture: boolean } | null> {
+  return requestOsBridge<{ ok: boolean; excludedFromCapture: boolean }>(
+    "/overlay/capture-visibility",
+    "POST",
+    { excluded }
+  );
 }
 
 export async function stopOsEngineViaBridge(): Promise<void> {
