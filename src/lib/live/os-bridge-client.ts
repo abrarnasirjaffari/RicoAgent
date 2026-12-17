@@ -1,0 +1,212 @@
+/**
+ * Server-side Node client for Rico's local Rust Whole-PC OS Engine loopback bridge
+ * (`http://127.0.0.1:3011`). Used by Live Control & Task 4's multi-step planner to
+ * launch native apps, inspect Windows UIA `@uN` trees, invoke Background Mode actions,
+ * execute Drive Mode `SendInput`, and capture change-gated DXGI screenshots.
+ */
+
+const OS_BRIDGE_BASE = process.env.RICO_OS_BRIDGE_URL || "http://127.0.0.1:3011";
+
+export interface OsBridgeHealth {
+  ok: boolean;
+  os: string;
+  port: number;
+  cursorSpeed: "deliberate" | "balanced" | "fast" | "turbo";
+  emergencyStopped: boolean;
+  userTookOver: boolean;
+}
+
+export interface OsBridgeLaunchResult {
+  ok: boolean;
+  app: string;
+  resolved_target: string;
+  method: string;
+  already_open: boolean;
+  message: string;
+}
+
+export interface OsBridgeWindowInfo {
+  hwnd: number;
+  title: string;
+  process_name: string;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  is_foreground: boolean;
+}
+
+export interface OsBridgeUiaNode {
+  ref_id: string;
+  name: string;
+  control_type: string;
+  automation_id: string;
+  rect: { x: number; y: number; width: number; height: number };
+  value: string | null;
+  is_enabled: boolean;
+  is_offscreen: boolean;
+  is_sensitive: boolean;
+  supports_invoke: boolean;
+  supports_value: boolean;
+}
+
+export interface OsBridgeUiaSnapshot {
+  ok: boolean;
+  window_hwnd: number;
+  window_title: string;
+  process_name: string;
+  elements: OsBridgeUiaNode[];
+  captured_ms: number;
+  error: string | null;
+}
+
+export interface OsBridgeBackgroundResult {
+  ok: boolean;
+  mode: string;
+  action: string;
+  target: string;
+  window_title: string;
+  fallback_rect: { x: number; y: number; width: number; height: number } | null;
+  message: string;
+}
+
+export interface OsBridgeDriveResult {
+  ok: boolean;
+  action: string;
+  aborted_by_user: boolean;
+  emergency_stopped: boolean;
+  message: string;
+}
+
+export interface OsBridgeCaptureResult {
+  ok: boolean;
+  backend: string;
+  changed: boolean;
+  hash: string;
+  width: number;
+  height: number;
+  screen_width: number;
+  screen_height: number;
+  mime_type: string;
+  base64: string | null;
+  byte_size: number;
+  capture_ms: number;
+  error: string | null;
+}
+
+async function requestOsBridge<T>(
+  path: string,
+  method: "GET" | "POST",
+  body?: Record<string, unknown>,
+  timeoutMs = 5000
+): Promise<T | null> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(`${OS_BRIDGE_BASE}${path}`, {
+      method,
+      headers: body ? { "Content-Type": "application/json" } : undefined,
+      body: body ? JSON.stringify(body) : undefined,
+      signal: controller.signal,
+      cache: "no-store",
+    });
+    if (!res.ok) return null;
+    return (await res.json()) as T;
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export async function getOsBridgeHealth(): Promise<OsBridgeHealth | null> {
+  return requestOsBridge<OsBridgeHealth>("/health", "GET", undefined, 1200);
+}
+
+export async function launchOsAppViaBridge(
+  app: string,
+  arg?: string
+): Promise<OsBridgeLaunchResult | null> {
+  return requestOsBridge<OsBridgeLaunchResult>("/launch", "POST", { app, arg });
+}
+
+export async function listOsWindowsViaBridge(): Promise<OsBridgeWindowInfo[]> {
+  const data = await requestOsBridge<{ windows?: OsBridgeWindowInfo[] }>(
+    "/windows",
+    "GET"
+  );
+  return data?.windows ?? [];
+}
+
+export async function focusOsWindowViaBridge(opts: {
+  hwnd?: number;
+  title?: string;
+}): Promise<boolean> {
+  const res = await requestOsBridge<{ ok?: boolean }>("/focus", "POST", opts);
+  return Boolean(res?.ok);
+}
+
+export async function readOsUiaTreeViaBridge(opts?: {
+  hwnd?: number;
+  title?: string;
+  maxElements?: number;
+}): Promise<OsBridgeUiaSnapshot | null> {
+  return requestOsBridge<OsBridgeUiaSnapshot>("/uia/tree", "POST", {
+    hwnd: opts?.hwnd,
+    title: opts?.title,
+    maxElements: opts?.maxElements ?? 90,
+  });
+}
+
+export async function backgroundClickOsViaBridge(opts: {
+  target: string;
+  hwnd?: number;
+  title?: string;
+}): Promise<OsBridgeBackgroundResult | null> {
+  return requestOsBridge<OsBridgeBackgroundResult>("/uia/click", "POST", opts);
+}
+
+export async function backgroundTypeOsViaBridge(opts: {
+  target: string;
+  text: string;
+  hwnd?: number;
+  title?: string;
+}): Promise<OsBridgeBackgroundResult | null> {
+  return requestOsBridge<OsBridgeBackgroundResult>("/uia/type", "POST", opts);
+}
+
+export async function driveClickOsViaBridge(opts: {
+  x: number;
+  y: number;
+  button?: "left" | "right" | "double";
+  click?: boolean;
+  label?: string;
+}): Promise<OsBridgeDriveResult | null> {
+  return requestOsBridge<OsBridgeDriveResult>("/drive/click", "POST", opts);
+}
+
+export async function driveTypeOsViaBridge(
+  text: string
+): Promise<OsBridgeDriveResult | null> {
+  return requestOsBridge<OsBridgeDriveResult>("/drive/type", "POST", { text });
+}
+
+export async function driveHotkeyOsViaBridge(
+  combo: string
+): Promise<OsBridgeDriveResult | null> {
+  return requestOsBridge<OsBridgeDriveResult>("/drive/hotkey", "POST", { combo });
+}
+
+export async function captureOsScreenViaBridge(opts?: {
+  maxWidth?: number;
+  force?: boolean;
+}): Promise<OsBridgeCaptureResult | null> {
+  return requestOsBridge<OsBridgeCaptureResult>("/capture", "POST", {
+    maxWidth: opts?.maxWidth ?? 1280,
+    force: opts?.force ?? false,
+  });
+}
+
+export async function stopOsEngineViaBridge(): Promise<void> {
+  await requestOsBridge("/stop", "POST", {});
+}

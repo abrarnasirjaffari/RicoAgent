@@ -1,0 +1,248 @@
+use serde_json::{json, Value};
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+use tauri::{AppHandle, Runtime};
+
+use crate::os_control::{capture, input, launcher, safety, uia};
+
+pub const OS_BRIDGE_PORT: u16 = 3011;
+static BRIDGE_STARTED: AtomicBool = AtomicBool::new(false);
+
+fn write_json_response(stream: &mut TcpStream, status: &str, body: &Value) {
+    let payload = body.to_string();
+    let response = format!(
+        "HTTP/1.1 {status}\r\n\
+         Content-Type: application/json\r\n\
+         Access-Control-Allow-Origin: http://127.0.0.1:3000\r\n\
+         Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n\
+         Access-Control-Allow-Headers: Content-Type\r\n\
+         Content-Length: {}\r\n\
+         Connection: close\r\n\r\n{}",
+        payload.len(),
+        payload
+    );
+    let _ = stream.write_all(response.as_bytes());
+    let _ = stream.flush();
+}
+
+fn read_http_request(stream: &mut TcpStream) -> Option<(String, String, Value)> {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+    let mut buf = Vec::with_capacity(4096);
+    let mut chunk = [0u8; 2048];
+    let mut header_end: Option<usize> = None;
+    let mut content_length: usize = 0;
+
+    while buf.len() < 65_536 {
+        let n = match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(_) => break,
+        };
+        buf.extend_from_slice(&chunk[..n]);
+
+        if header_end.is_none() {
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                header_end = Some(pos + 4);
+                let header_text = String::from_utf8_lossy(&buf[..pos]);
+                for line in header_text.lines() {
+                    if let Some((k, v)) = line.split_once(':') {
+                        if k.trim().eq_ignore_ascii_case("content-length") {
+                            content_length = v.trim().parse().unwrap_or(0).min(60_000);
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(end) = header_end {
+            if buf.len() >= end + content_length {
+                break;
+            }
+        }
+    }
+
+    let end = header_end?;
+    let header_text = String::from_utf8_lossy(&buf[..end]);
+    let mut lines = header_text.lines();
+    let request_line = lines.next()?;
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next()?.to_string();
+    let path = parts
+        .next()?
+        .split('?')
+        .next()
+        .unwrap_or("/")
+        .to_string();
+
+    let body_bytes = &buf[end..buf.len().min(end + content_length)];
+    let body_json: Value = if body_bytes.is_empty() {
+        json!({})
+    } else {
+        serde_json::from_slice(body_bytes).unwrap_or_else(|_| json!({}))
+    };
+
+    Some((method, path, body_json))
+}
+
+fn handle_client<R: Runtime>(app: &AppHandle<R>, mut stream: TcpStream) {
+    let Some((method, path, body)) = read_http_request(&mut stream) else {
+        return;
+    };
+
+    if method == "OPTIONS" {
+        write_json_response(&mut stream, "204 No Content", &json!({}));
+        return;
+    }
+
+    let (status, resp) = match (method.as_str(), path.as_str()) {
+        ("GET", "/health") | ("GET", "/status") => (
+            "200 OK",
+            json!({
+                "ok": true,
+                "os": std::env::consts::OS,
+                "port": OS_BRIDGE_PORT,
+                "cursorSpeed": safety::get_cursor_speed().as_str(),
+                "emergencyStopped": safety::is_emergency_stopped(),
+                "userTookOver": safety::is_user_taken_over(),
+            }),
+        ),
+        ("GET", "/windows") => (
+            "200 OK",
+            json!({
+                "ok": true,
+                "windows": uia::list_windows(),
+            }),
+        ),
+        ("POST", "/launch") => {
+            let app_name = body.get("app").and_then(|v| v.as_str()).unwrap_or("");
+            let arg = body.get("arg").and_then(|v| v.as_str());
+            let res = launcher::launch_app(app_name, arg);
+            ("200 OK", json!(res))
+        }
+        ("POST", "/focus") => {
+            let hwnd = body.get("hwnd").and_then(|v| v.as_i64()).map(|n| n as isize);
+            let title = body.get("title").and_then(|v| v.as_str());
+            let result = if let Some(h) = hwnd {
+                uia::focus_window_by_hwnd(h).map(|_| json!({ "ok": true, "hwnd": h }))
+            } else if let Some(t) = title {
+                uia::focus_window_by_title(t).map(|w| json!({ "ok": true, "window": w }))
+            } else {
+                Err("Either hwnd or title is required.".into())
+            };
+            match result {
+                Ok(v) => ("200 OK", v),
+                Err(e) => ("400 Bad Request", json!({ "ok": false, "error": e })),
+            }
+        }
+        ("POST", "/uia/tree") => {
+            let hwnd = body.get("hwnd").and_then(|v| v.as_i64()).map(|n| n as isize);
+            let title = body.get("title").and_then(|v| v.as_str());
+            let max_el = body
+                .get("maxElements")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(90) as usize;
+            let snap = uia::read_ui_tree(hwnd, title, max_el);
+            ("200 OK", json!(snap))
+        }
+        ("POST", "/uia/click") => {
+            let hwnd = body.get("hwnd").and_then(|v| v.as_i64()).map(|n| n as isize);
+            let title = body.get("title").and_then(|v| v.as_str());
+            let target = body.get("target").and_then(|v| v.as_str()).unwrap_or("");
+            let res = uia::background_invoke(hwnd, title, target);
+            ("200 OK", json!(res))
+        }
+        ("POST", "/uia/type") => {
+            let hwnd = body.get("hwnd").and_then(|v| v.as_i64()).map(|n| n as isize);
+            let title = body.get("title").and_then(|v| v.as_str());
+            let target = body.get("target").and_then(|v| v.as_str()).unwrap_or("");
+            let text = body.get("text").and_then(|v| v.as_str()).unwrap_or("");
+            let res = uia::background_set_value(hwnd, title, target, text);
+            ("200 OK", json!(res))
+        }
+        ("POST", "/drive/click") => {
+            let x = body.get("x").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+            let y = body.get("y").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+            let button = body.get("button").and_then(|v| v.as_str()).unwrap_or("left");
+            let click = body.get("click").and_then(|v| v.as_bool()).unwrap_or(true);
+            let label = body.get("label").and_then(|v| v.as_str());
+            let res = input::drive_move_and_click(app, x, y, button, click, label);
+            ("200 OK", json!(res))
+        }
+        ("POST", "/drive/type") => {
+            let text = body.get("text").and_then(|v| v.as_str()).unwrap_or("");
+            let res = input::drive_type_text(app, text);
+            ("200 OK", json!(res))
+        }
+        ("POST", "/drive/hotkey") => {
+            let combo = body.get("combo").and_then(|v| v.as_str()).unwrap_or("");
+            let res = input::drive_hotkey(combo);
+            ("200 OK", json!(res))
+        }
+        ("POST", "/drive/scroll") => {
+            let delta = body.get("deltaY").and_then(|v| v.as_i64()).unwrap_or(-240) as i32;
+            let res = input::drive_scroll(delta);
+            ("200 OK", json!(res))
+        }
+        ("POST", "/capture") => {
+            let max_w = body.get("maxWidth").and_then(|v| v.as_u64()).unwrap_or(1280) as u32;
+            let force = body.get("force").and_then(|v| v.as_bool()).unwrap_or(false);
+            let res = capture::capture_screen(max_w, force);
+            ("200 OK", json!(res))
+        }
+        ("POST", "/speed") => {
+            let speed_raw = body.get("speed").and_then(|v| v.as_str()).unwrap_or("fast");
+            let parsed = safety::CursorSpeed::parse_loose(speed_raw);
+            safety::set_cursor_speed(parsed);
+            (
+                "200 OK",
+                json!({ "ok": true, "cursorSpeed": parsed.as_str() }),
+            )
+        }
+        ("POST", "/stop") => {
+            safety::trigger_emergency_stop(app, "API Stop");
+            ("200 OK", json!({ "ok": true, "emergencyStopped": true }))
+        }
+        ("POST", "/resume") => {
+            safety::clear_emergency_stop();
+            ("200 OK", json!({ "ok": true, "emergencyStopped": false }))
+        }
+        _ => (
+            "404 Not Found",
+            json!({ "ok": false, "error": format!("Unknown endpoint {method} {path}") }),
+        ),
+    };
+
+    write_json_response(&mut stream, status, &resp);
+}
+
+/// Starts Rico's strictly loopback-only (`127.0.0.1:3011`) Whole-PC OS Engine HTTP bridge.
+pub fn start_loopback_bridge<R: Runtime + 'static>(app: AppHandle<R>) {
+    if BRIDGE_STARTED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+
+    std::thread::Builder::new()
+        .name("rico-os-bridge".into())
+        .spawn(move || {
+            let addr = format!("127.0.0.1:{OS_BRIDGE_PORT}");
+            let listener = match TcpListener::bind(&addr) {
+                Ok(l) => l,
+                Err(err) => {
+                    eprintln!("[rico-os] Could not bind loopback bridge {addr}: {err}");
+                    return;
+                }
+            };
+
+            for incoming in listener.incoming() {
+                if let Ok(stream) = incoming {
+                    let app_clone = app.clone();
+                    std::thread::spawn(move || {
+                        handle_client(&app_clone, stream);
+                    });
+                }
+            }
+        })
+        .ok();
+}

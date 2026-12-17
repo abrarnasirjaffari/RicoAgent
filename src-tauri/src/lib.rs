@@ -1,4 +1,5 @@
 pub mod hotkeys;
+pub mod os_control;
 pub mod overlay;
 pub mod platform;
 pub mod sidecar;
@@ -14,10 +15,12 @@ pub struct DesktopRuntimeInfo {
     pub keystore_backend: &'static str,
     pub sidecar_port: u16,
     pub extension_ws_url: String,
+    pub os_bridge_url: String,
     pub summon_shortcut: String,
     pub workspace_shortcut: String,
     pub tray_enabled: bool,
     pub overlay_enabled: bool,
+    pub whole_pc_os_control: bool,
 }
 
 #[tauri::command]
@@ -28,10 +31,12 @@ fn get_runtime_info() -> DesktopRuntimeInfo {
         keystore_backend: platform::keystore_backend_name(),
         sidecar_port: port,
         extension_ws_url: format!("ws://127.0.0.1:{}/ws/extension", port + 10),
+        os_bridge_url: format!("http://127.0.0.1:{}", os_control::bridge::OS_BRIDGE_PORT),
         summon_shortcut: hotkeys::active_summon_shortcut_label(),
         workspace_shortcut: hotkeys::active_workspace_shortcut_label(),
         tray_enabled: true,
         overlay_enabled: true,
+        whole_pc_os_control: cfg!(target_os = "windows"),
     }
 }
 
@@ -54,6 +59,7 @@ pub fn run() {
         .setup(|app| {
             tray::setup_tray(app)?;
             hotkeys::register_default_shortcuts(app)?;
+            os_control::init_os_engine(app.handle().clone());
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -82,6 +88,21 @@ pub fn run() {
             overlay::emit_overlay_draw,
             overlay::emit_overlay_state,
             overlay::emit_overlay_command,
+            os_control::os_get_status,
+            os_control::os_set_cursor_speed,
+            os_control::os_trigger_emergency_stop,
+            os_control::os_clear_emergency_stop,
+            os_control::os_launch_app,
+            os_control::os_list_windows,
+            os_control::os_focus_window,
+            os_control::os_read_ui_tree,
+            os_control::os_background_click,
+            os_control::os_background_type,
+            os_control::os_drive_click,
+            os_control::os_drive_type,
+            os_control::os_drive_hotkey,
+            os_control::os_drive_scroll,
+            os_control::os_capture_screen,
             vault::vault_store_secret,
             vault::vault_delete_secret,
             vault::vault_has_secret

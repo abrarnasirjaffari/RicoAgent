@@ -19,7 +19,17 @@ import {
   VolumeX,
   X,
 } from "lucide-react";
+import type { LiveControlSessionSnapshot } from "@/lib/live/types";
 import { useGeminiLiveVoice } from "@/components/desktop/useGeminiLiveVoice";
+import { isTauriDesktopRuntime } from "@/components/desktop/vaultClient";
+import {
+  osGetStatus,
+  osLaunchApp,
+  osSetCursorSpeed,
+  osTriggerEmergencyStop,
+  parseDirectOsAppCommand,
+  type OsCursorSpeed,
+} from "./osControlClient";
 import {
   dockOverlayPill,
   emitOverlayCommand,
@@ -89,6 +99,7 @@ export function RicoFloatingPill() {
   const [costLabel, setCostLabel] = useState<string>("$0.00 Free Tier");
   const [extensionConnected, setExtensionConnected] = useState(false);
   const [dock, setDock] = useState<OverlayDockPosition>("top-center");
+  const [cursorSpeed, setCursorSpeed] = useState<OsCursorSpeed>("fast");
   const [showDockMenu, setShowDockMenu] = useState(false);
   const [inkActive, setInkActive] = useState(false);
   const [pendingApproval, setPendingApproval] =
@@ -108,23 +119,20 @@ export function RicoFloatingPill() {
     };
   }, []);
 
-  // Poll extension connection status softly
+  // Hydrate OS cursor speed & poll extension connection status softly
   useEffect(() => {
     let cancelled = false;
+    void osGetStatus().then((st) => {
+      if (!cancelled && st?.cursor_speed) {
+        setCursorSpeed(st.cursor_speed);
+      }
+    });
     const probe = async () => {
       try {
         const res = await fetch("/api/desktop/live", { cache: "no-store" });
         if (!res.ok || cancelled) return;
         const data = (await res.json()) as {
-          session?: {
-            extensionConnected?: boolean;
-            pendingApproval?: {
-              id?: string;
-              actionLabel?: string;
-              reason?: string;
-              riskLevel?: string;
-            } | null;
-          };
+          session?: LiveControlSessionSnapshot;
         };
         if (cancelled) return;
         if (typeof data.session?.extensionConnected === "boolean") {
@@ -231,6 +239,7 @@ export function RicoFloatingPill() {
     setPendingMessage(null);
     setInkActive(false);
     liveVoice.disconnect();
+    void osTriggerEmergencyStop("Pill Stop");
     void emitOverlayDraw({ type: "clear_all" });
     void emitOverlayCommand({ action: "emergency_stop" });
     void fetch("/api/desktop/live", {
@@ -239,6 +248,47 @@ export function RicoFloatingPill() {
       body: JSON.stringify({ action: "stop" }),
     }).catch(() => {});
     setAnswerText("Stopped — all active Rico actions halted.");
+  }, [liveVoice]);
+
+  // Listen for OS-wide Esc Esc Emergency Stop & Instant Mouse/Keyboard User Takeover from Rust
+  useEffect(() => {
+    if (!isTauriDesktopRuntime()) return;
+    let disposed = false;
+    const unlisteners: Array<() => void> = [];
+    void (async () => {
+      try {
+        const { listen } = await import("@tauri-apps/api/event");
+        if (disposed) return;
+        const u1 = await listen("rico://emergency-stop", () => {
+          setStatus("idle");
+          setStepSummary(null);
+          setPendingApproval(null);
+          setPendingMessage(null);
+          setInkActive(false);
+          liveVoice.disconnect();
+        });
+        const u2 = await listen<{ detail?: string }>("rico://user-takeover", (ev) => {
+          setStatus("idle");
+          setStepSummary(null);
+          setAnswerText(
+            `Paused — you took control (${ev.payload?.detail || "input detected"}).`
+          );
+        });
+        unlisteners.push(u1, u2);
+      } catch {
+        // ignore
+      }
+    })();
+    return () => {
+      disposed = true;
+      for (const u of unlisteners) {
+        try {
+          u();
+        } catch {
+          // ignore
+        }
+      }
+    };
   }, [liveVoice]);
 
   const handleToggleVoice = useCallback(() => {
@@ -377,7 +427,23 @@ export function RicoFloatingPill() {
       return;
     }
 
-    // Act Mode: route browser/action instructions straight to Live Control Fast Hands,
+    // Act Mode: check 0 ms native Whole-PC App Launcher first ("open chrome", "open whatsapp", "open excel", etc.)
+    const directOsApp = parseDirectOsAppCommand(text);
+    if (directOsApp) {
+      setStatus("acting");
+      setStepSummary(`Opening ${directOsApp.app}…`);
+      const launchRes = await osLaunchApp(directOsApp.app, directOsApp.arg);
+      if (launchRes) {
+        setLatencyMs(Math.round(performance.now() - t0));
+        setCostLabel("$0.00 Local OS");
+        setAnswerText(launchRes.message);
+        setStatus(launchRes.ok ? "idle" : "error");
+        setStepSummary(null);
+        return;
+      }
+    }
+
+    // Route browser/action instructions straight to Live Control Fast Hands,
     // or crisp on-screen Q&A straight to Gemini 4 Hydrogen
     const shouldAct = looksLikeBrowserOrActionGoal(text);
     setStatus(shouldAct ? "acting" : "thinking");
@@ -413,23 +479,7 @@ export function RicoFloatingPill() {
         const data = (await res.json()) as {
           ok?: boolean;
           error?: string;
-          session?: {
-            extensionConnected?: boolean;
-            totalDecisionCostUsd?: number;
-            pendingApproval?: {
-              id: string;
-              actionLabel: string;
-              reason: string;
-              riskLevel?: "financial" | "credential" | "destructive";
-            } | null;
-            steps?: Array<{
-              action?: string;
-              targetLabel?: string;
-              latencyMs?: number;
-              x?: number;
-              y?: number;
-            }>;
-          };
+          session?: LiveControlSessionSnapshot;
         };
 
         const ms = Math.round(performance.now() - t0);
@@ -438,9 +488,49 @@ export function RicoFloatingPill() {
         if (typeof data.session?.extensionConnected === "boolean") {
           setExtensionConnected(data.session.extensionConnected);
         }
-        if (typeof data.session?.totalDecisionCostUsd === "number") {
-          const c = data.session.totalDecisionCostUsd;
+        if (typeof data.session?.metrics?.totalCostUsd === "number") {
+          const c = data.session.metrics.totalCostUsd;
           setCostLabel(c > 0 ? `$${c.toFixed(4)} est.` : "$0.00 Free Tier");
+        }
+
+        const cursor = data.session?.cursor;
+        if (cursor && typeof cursor.x === "number" && typeof cursor.y === "number") {
+          void emitOverlayDraw({
+            type: "cursor_move",
+            x: cursor.x,
+            y: cursor.y,
+            label: cursor.label || "Rico",
+            state: cursor.action === "type" ? "typing" : "clicking",
+          });
+          if (cursor.action === "click") {
+            void emitOverlayDraw({
+              type: "click_ripple",
+              x: cursor.x,
+              y: cursor.y,
+              button: "left",
+              color: "blue",
+            });
+          }
+        }
+
+        if (data.session?.pendingApproval) {
+          const pa = data.session.pendingApproval;
+          setPendingApproval({
+            id: pa.id,
+            title: pa.title || pa.targetLabel || pa.operation || "Sensitive action",
+            detail:
+              pa.reason ||
+              "0 ms Safety Gate paused before executing this action.",
+            riskLevel:
+              pa.category === "sensitive_credential"
+                ? "credential"
+                : pa.category === "destructive_action"
+                  ? "destructive"
+                  : "financial",
+          });
+          setStatus("approval");
+          setStepSummary(null);
+          return;
         }
 
         const lastStep =
@@ -448,46 +538,17 @@ export function RicoFloatingPill() {
             ? data.session.steps[data.session.steps.length - 1]
             : null;
 
-        if (lastStep && typeof lastStep.x === "number" && typeof lastStep.y === "number") {
-          void emitOverlayDraw({
-            type: "cursor_move",
-            x: lastStep.x,
-            y: lastStep.y,
-            label: "Rico",
-            state: "clicking",
-          });
-          void emitOverlayDraw({
-            type: "click_ripple",
-            x: lastStep.x,
-            y: lastStep.y,
-            button: "left",
-            color: "blue",
-          });
-        }
-
-        if (data.session?.pendingApproval) {
-          setPendingApproval({
-            id: data.session.pendingApproval.id,
-            title: data.session.pendingApproval.actionLabel || "Sensitive action",
-            detail:
-              data.session.pendingApproval.reason ||
-              "0 ms Safety Gate paused before executing this action.",
-            riskLevel: data.session.pendingApproval.riskLevel ?? "financial",
-          });
-          setStatus("approval");
-          setStepSummary(null);
-          return;
-        }
-
         if (!res.ok || data.ok === false) {
           setStatus("error");
           setAnswerText(data.error || "Could not execute browser action.");
         } else {
           setStatus("idle");
           setAnswerText(
-            lastStep?.targetLabel
-              ? `Done: ${lastStep.action ?? "acted"} on ${lastStep.targetLabel}.`
-              : `Completed: "${text}".`
+            data.session?.lastMessage ||
+              lastStep?.summary ||
+              (lastStep?.targetLabel
+                ? `Done: ${lastStep.operation} on ${lastStep.targetLabel}.`
+                : `Completed: "${text}".`)
           );
         }
         setStepSummary(null);
@@ -787,28 +848,54 @@ export function RicoFloatingPill() {
         </button>
       </form>
 
-      {/* Quick Dock Strip */}
+      {/* Quick Dock & Cursor Speed Strip */}
       {showDockMenu && (
-        <div className="mt-[8px] rounded-full bg-[#111318]/94 backdrop-blur-xl border border-white/14 px-[10px] py-[5px] flex items-center gap-[6px] shadow-[0_10px_28px_rgba(0,0,0,0.36)]">
-          <span className="text-[11px] text-white/50 px-[4px]">Dock:</span>
+        <div className="mt-[8px] rounded-full bg-[#111318]/94 backdrop-blur-xl border border-white/14 px-[10px] py-[5px] flex flex-wrap items-center justify-center gap-[6px] shadow-[0_10px_28px_rgba(0,0,0,0.36)]">
+          <span className="text-[11px] text-white/50 px-[3px]">Dock:</span>
           {(
             [
-              { id: "top-left", label: "Top Left" },
-              { id: "top-center", label: "Top Center" },
-              { id: "top-right", label: "Top Right" },
+              { id: "top-left", label: "Left" },
+              { id: "top-center", label: "Center" },
+              { id: "top-right", label: "Right" },
             ] as const
           ).map((opt) => (
             <button
               key={opt.id}
               type="button"
               onClick={() => handleDock(opt.id)}
-              className={`h-[24px] px-[9px] rounded-full text-[11.5px] font-medium transition-colors cursor-pointer ${
+              className={`h-[24px] px-[8px] rounded-full text-[11px] font-medium transition-colors cursor-pointer ${
                 dock === opt.id
                   ? "bg-white text-[#111318]"
                   : "text-white/75 hover:bg-white/10"
               }`}
             >
               {opt.label}
+            </button>
+          ))}
+          <span className="w-[1px] h-[14px] bg-white/15 mx-[2px]" />
+          <span className="text-[11px] text-white/50 px-[3px]">Cursor:</span>
+          {(
+            [
+              { id: "deliberate", label: "Deliberate" },
+              { id: "balanced", label: "Balanced" },
+              { id: "fast", label: "Fast" },
+              { id: "turbo", label: "Turbo" },
+            ] as const
+          ).map((sp) => (
+            <button
+              key={sp.id}
+              type="button"
+              onClick={() => {
+                setCursorSpeed(sp.id);
+                void osSetCursorSpeed(sp.id);
+              }}
+              className={`h-[24px] px-[8px] rounded-full text-[11px] font-medium transition-colors cursor-pointer ${
+                cursorSpeed === sp.id
+                  ? "bg-[#38BDF8] text-[#09121F] font-semibold"
+                  : "text-white/75 hover:bg-white/10"
+              }`}
+            >
+              {sp.label}
             </button>
           ))}
         </div>
