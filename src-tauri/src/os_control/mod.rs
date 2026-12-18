@@ -1,3 +1,4 @@
+pub mod background;
 pub mod bridge;
 pub mod capture;
 pub mod input;
@@ -137,16 +138,27 @@ pub fn os_background_type(
 #[tauri::command]
 pub fn os_drive_click(
     app: AppHandle,
-    x: i32,
-    y: i32,
+    x: f64,
+    y: f64,
+    normalized: Option<bool>,
     button: Option<String>,
     click: Option<bool>,
     label: Option<String>,
+    target_hwnd: Option<isize>,
+    target_title: Option<String>,
 ) -> input::DriveActionResult {
+    if uia::ensure_target_window_focused(target_hwnd, target_title.as_deref()).is_some() {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let (px, py) = if normalized.unwrap_or(false) {
+        input::resolve_normalized_primary_xy(x, y)
+    } else {
+        (x.round() as i32, y.round() as i32)
+    };
     input::drive_move_and_click(
         &app,
-        x,
-        y,
+        px,
+        py,
         button.as_deref().unwrap_or("left"),
         click.unwrap_or(true),
         label.as_deref(),
@@ -180,14 +192,17 @@ pub fn os_drive_hotkey(
 
 #[tauri::command]
 pub fn os_drive_scroll(
+    app: AppHandle,
     delta_y: i32,
     target_hwnd: Option<isize>,
     target_title: Option<String>,
 ) -> input::DriveActionResult {
-    if uia::ensure_target_window_focused(target_hwnd, target_title.as_deref()).is_some() {
+    let focused = uia::ensure_target_window_focused(target_hwnd, target_title.as_deref());
+    if focused.is_some() {
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
-    input::drive_scroll(delta_y)
+    let rect = focused.map(|w| (w.x, w.y, w.width, w.height));
+    input::drive_scroll(&app, delta_y, rect)
 }
 
 #[tauri::command]

@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tauri::{AppHandle, Runtime};
 
-use crate::os_control::{capture, input, launcher, safety, uia};
+use crate::os_control::{background, capture, input, launcher, safety, uia};
 use crate::overlay;
 
 pub const OS_BRIDGE_PORT: u16 = 3011;
@@ -182,6 +182,59 @@ fn handle_client<R: Runtime>(app: &AppHandle<R>, mut stream: TcpStream) {
             let res = uia::background_set_value(hwnd, title, target, text);
             ("200 OK", json!(res))
         }
+        ("POST", "/uia/focus") => {
+            let hwnd = body.get("hwnd").and_then(|v| v.as_i64()).map(|n| n as isize);
+            let title = body.get("title").and_then(|v| v.as_str());
+            let target = body.get("target").and_then(|v| v.as_str()).unwrap_or("");
+            let res = uia::background_focus(hwnd, title, target);
+            ("200 OK", json!(res))
+        }
+        ("POST", "/bg/click") => {
+            let hwnd = body.get("hwnd").and_then(|v| v.as_i64()).unwrap_or(0) as isize;
+            let x = body.get("x").and_then(|v| v.as_f64()).unwrap_or(500.0);
+            let y = body.get("y").and_then(|v| v.as_f64()).unwrap_or(500.0);
+            let normalized = body
+                .get("normalized")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            let button = body.get("button").and_then(|v| v.as_str()).unwrap_or("left");
+            let res = background::bg_click(hwnd, x, y, normalized, button);
+            ("200 OK", json!(res))
+        }
+        ("POST", "/bg/scroll") => {
+            let hwnd = body.get("hwnd").and_then(|v| v.as_i64()).unwrap_or(0) as isize;
+            let x = body.get("x").and_then(|v| v.as_f64());
+            let y = body.get("y").and_then(|v| v.as_f64());
+            let normalized = body
+                .get("normalized")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            let delta = body.get("deltaY").and_then(|v| v.as_i64()).unwrap_or(-360) as i32;
+            let res = background::bg_scroll(hwnd, x, y, normalized, delta);
+            ("200 OK", json!(res))
+        }
+        ("POST", "/bg/type") => {
+            let hwnd = body.get("hwnd").and_then(|v| v.as_i64()).unwrap_or(0) as isize;
+            let text = body.get("text").and_then(|v| v.as_str()).unwrap_or("");
+            let press_enter = body
+                .get("pressEnter")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let res = background::bg_type_text(hwnd, text, press_enter);
+            ("200 OK", json!(res))
+        }
+        ("POST", "/bg/key") => {
+            let hwnd = body.get("hwnd").and_then(|v| v.as_i64()).unwrap_or(0) as isize;
+            let key = body.get("key").and_then(|v| v.as_str()).unwrap_or("");
+            let res = background::bg_press_key(hwnd, key);
+            ("200 OK", json!(res))
+        }
+        ("POST", "/capture/window") => {
+            let hwnd = body.get("hwnd").and_then(|v| v.as_i64()).unwrap_or(0) as isize;
+            let max_w = body.get("maxWidth").and_then(|v| v.as_u64()).unwrap_or(960) as u32;
+            let res = background::capture_window_jpeg(hwnd, max_w);
+            ("200 OK", json!(res))
+        }
         ("POST", "/drive/click") => {
             let normalized = body
                 .get("normalized")
@@ -226,13 +279,15 @@ fn handle_client<R: Runtime>(app: &AppHandle<R>, mut stream: TcpStream) {
             ("200 OK", json!(res))
         }
         ("POST", "/drive/scroll") => {
-            let delta = body.get("deltaY").and_then(|v| v.as_i64()).unwrap_or(-240) as i32;
+            let delta = body.get("deltaY").and_then(|v| v.as_i64()).unwrap_or(-480) as i32;
             let target_hwnd = body.get("targetHwnd").and_then(|v| v.as_i64()).map(|n| n as isize);
             let target_title = body.get("targetTitle").and_then(|v| v.as_str());
-            if uia::ensure_target_window_focused(target_hwnd, target_title).is_some() {
+            let focused = uia::ensure_target_window_focused(target_hwnd, target_title);
+            if focused.is_some() {
                 std::thread::sleep(Duration::from_millis(20));
             }
-            let res = input::drive_scroll(delta);
+            let rect = focused.map(|w| (w.x, w.y, w.width, w.height));
+            let res = input::drive_scroll(app, delta, rect);
             ("200 OK", json!(res))
         }
         ("POST", "/drive/paste") => {
@@ -356,6 +411,10 @@ fn handle_client<R: Runtime>(app: &AppHandle<R>, mut stream: TcpStream) {
             let visible = overlay::toggle_overlay(app);
             ("200 OK", json!({ "ok": true, "visible": visible }))
         }
+        ("POST", "/overlay/draw") => match overlay::emit_draw_generic(app, body) {
+            Ok(()) => ("200 OK", json!({ "ok": true })),
+            Err(e) => ("500 Internal Server Error", json!({ "ok": false, "error": e })),
+        },
         _ => (
             "404 Not Found",
             json!({ "ok": false, "error": format!("Unknown endpoint {method} {path}") }),

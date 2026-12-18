@@ -105,8 +105,29 @@ export function parseStreamCommandLine(rawLine: string): ParsedCommandLine | nul
     };
   }
 
-  // 1. click X Y [left|right|double]  OR  click @eN
+  // 1. click X Y [left|right|double]  OR  click @eN  OR  click #N / @uN (Windows UIA!)
   if (verb === "click" || verb === "double" || verb === "double_click" || verb === "right" || verb === "right_click") {
+    const uiaMatch = rest.match(/^(?:#(\d+)|@u(\d+))\b(?:\s+"([^"]*)")?/i);
+    if (uiaMatch) {
+      const num = uiaMatch[1] || uiaMatch[2];
+      const uiaRef = `@u${num}`;
+      const op =
+        verb === "double" || verb === "double_click"
+          ? "double_click"
+          : verb === "right" || verb === "right_click"
+            ? "right_click"
+            : "click";
+      return {
+        raw: cleaned,
+        normalizedKey: `${op}:#${num}`,
+        action: {
+          action: op,
+          uia_ref: uiaRef,
+          label: uiaMatch[3]?.trim() || `${op} #${num}`,
+        },
+      };
+    }
+
     const refMatch = rest.match(/^(@?e\d+)\b(?:\s+"([^"]*)")?/i);
     if (refMatch) {
       const ref = refMatch[1].startsWith("@") ? refMatch[1] : `@${refMatch[1]}`;
@@ -175,8 +196,18 @@ export function parseStreamCommandLine(rawLine: string): ParsedCommandLine | nul
     };
   }
 
-  // 3. press @eN  OR  press KEY[+KEY]
+  // 3. press #N / @uN  OR  press @eN  OR  press KEY[+KEY]
   if (verb === "press" || verb === "hotkey") {
+    const uiaMatch = rest.match(/^(?:#(\d+)|@u(\d+))\b(?:\s+"([^"]*)")?/i);
+    if (uiaMatch) {
+      const num = uiaMatch[1] || uiaMatch[2];
+      const uiaRef = `@u${num}`;
+      return {
+        raw: cleaned,
+        normalizedKey: `click:#${num}`,
+        action: { action: "click", uia_ref: uiaRef, label: uiaMatch[3]?.trim() || `press #${num}` },
+      };
+    }
     const refMatch = rest.match(/^(@?e\d+)\b/i);
     if (refMatch) {
       const ref = refMatch[1].startsWith("@") ? refMatch[1] : `@${refMatch[1]}`;
@@ -200,8 +231,20 @@ export function parseStreamCommandLine(rawLine: string): ParsedCommandLine | nul
     };
   }
 
-  // 4. type [@eN] "text"  OR  paste "text"
+  // 4. type [#N / @uN / @eN] "text"  OR  paste "text"
   if (verb === "type" || verb === "paste") {
+    const uiaType = rest.match(/^(?:#(\d+)|@u(\d+))\s+(.+)$/i);
+    if (uiaType) {
+      const num = uiaType[1] || uiaType[2];
+      const uiaRef = `@u${num}`;
+      const text = extractQuotedString(uiaType[3]);
+      if (text === null) return null;
+      return {
+        raw: cleaned,
+        normalizedKey: `type:#${num}:${text.slice(0, 24)}`,
+        action: { action: "type", uia_ref: uiaRef, text, label: `type into #${num}` },
+      };
+    }
     const refType = rest.match(/^(@?e\d+)\s+(.+)$/i);
     if (refType) {
       const ref = refType[1].startsWith("@") ? refType[1] : `@${refType[1]}`;
@@ -275,8 +318,17 @@ export function parseStreamCommandLine(rawLine: string): ParsedCommandLine | nul
     };
   }
 
-  // 7. focus / minimize / maximize / restore ["Window"]
+  // 7. focus #N / @uN  OR  focus / minimize / maximize / restore ["Window"]
   if (verb === "focus") {
+    const uiaFocus = rest.match(/^(?:#(\d+)|@u(\d+))\b/i);
+    if (uiaFocus) {
+      const num = uiaFocus[1] || uiaFocus[2];
+      return {
+        raw: cleaned,
+        normalizedKey: `focus_el:#${num}`,
+        action: { action: "focus_element", uia_ref: `@u${num}`, label: `focus #${num}` },
+      };
+    }
     const target = extractQuotedString(rest);
     if (!target) return null;
     return {
@@ -342,7 +394,42 @@ export function parseStreamCommandLine(rawLine: string): ParsedCommandLine | nul
     };
   }
 
-  // 11. note "plan or progress" -> general self-memory across 1,000 turns (zero per-task hacks!)
+  // 11. task add "..." | task activate N | task done N (Freefall-style sub-task checklist!)
+  if (verb === "task") {
+    const addMatch = rest.match(/^add\s+(.+)$/i);
+    if (addMatch) {
+      const title = extractQuotedString(addMatch[1]);
+      if (!title) return null;
+      return {
+        raw: cleaned,
+        normalizedKey: `task_add:${title.slice(0, 32).toLowerCase()}`,
+        action: {
+          action: "subtask",
+          subtask_op: "add",
+          text: title,
+          label: title,
+        },
+      };
+    }
+    const idMatch = rest.match(/^(activate|done)\s+#?(\d+)$/i);
+    if (idMatch) {
+      const op = idMatch[1].toLowerCase() as "activate" | "done";
+      const id = Number(idMatch[2]);
+      return {
+        raw: cleaned,
+        normalizedKey: `task_${op}:${id}`,
+        action: {
+          action: "subtask",
+          subtask_op: op,
+          subtask_id: id,
+          label: `task ${op} #${id}`,
+        },
+      };
+    }
+    return null;
+  }
+
+  // 12. note "plan or progress" -> general self-memory across 1,000 turns (zero per-task hacks!)
   if (verb === "note") {
     const noteText = extractQuotedString(rest);
     if (!noteText) return null;

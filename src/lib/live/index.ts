@@ -12,6 +12,8 @@ export * from "./app-notes";
 export * from "./command-stream-parser";
 export * from "./user-intent-guard";
 export * from "./live-brain";
+export * from "./flight-recorder";
+export * from "./computer-use-agent";
 export * from "./visual-desktop-agent";
 export * from "./task-hub";
 export * from "./streaming-planner";

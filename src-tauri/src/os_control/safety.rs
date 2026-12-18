@@ -203,15 +203,63 @@ pub fn start_global_escape_kill_watcher<R: Runtime + 'static>(app: AppHandle<R>)
     }
 }
 
-/// Checks if the user physically pressed a non-modifier keyboard key (or Escape) while
-/// Rico is in Drive Mode.
+#[cfg(target_os = "windows")]
+fn is_foreground_rico_pill() -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetForegroundWindow, GetWindowTextLengthW, GetWindowTextW,
+    };
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.0.is_null() {
+            return false;
+        }
+        let len = GetWindowTextLengthW(fg);
+        if len <= 0 {
+            return false;
+        }
+        let mut buf = vec![0u16; (len + 1) as usize];
+        let copied = GetWindowTextW(fg, &mut buf);
+        if copied <= 0 {
+            return false;
+        }
+        let title = String::from_utf16_lossy(&buf[..copied as usize]);
+        title.trim() == "Rico Live Pill"
+    }
+}
+
+/// Checks if the user physically pressed a non-modifier keyboard key (or mouse button) while
+/// Rico is moving the cursor in Drive Mode.
+/// Allows typing a second task or steering note inside `Rico Live Pill` without killing Task 1!
 #[cfg(target_os = "windows")]
 pub fn detect_user_abort_key() -> bool {
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         GetAsyncKeyState, VK_BACK, VK_ESCAPE, VK_LBUTTON, VK_RBUTTON,
     };
     unsafe {
-        for vk in [VK_ESCAPE.0, VK_LBUTTON.0, VK_RBUTTON.0, VK_BACK.0] {
+        if (GetAsyncKeyState(VK_ESCAPE.0 as i32) as u16 & 0x8000) != 0 {
+            return true;
+        }
+        if is_foreground_rico_pill() {
+            return false;
+        }
+        for vk in [VK_LBUTTON.0, VK_RBUTTON.0, VK_BACK.0] {
+            if (GetAsyncKeyState(vk as i32) as u16 & 0x8000) != 0 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Same as `detect_user_abort_key`, except `VK_LBUTTON` is excluded because Rico itself
+/// intentionally holds the left mouse button down during `drive_drag`!
+#[cfg(target_os = "windows")]
+pub fn detect_user_abort_key_during_drag() -> bool {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        GetAsyncKeyState, VK_BACK, VK_ESCAPE, VK_RBUTTON,
+    };
+    unsafe {
+        for vk in [VK_ESCAPE.0, VK_RBUTTON.0, VK_BACK.0] {
             if (GetAsyncKeyState(vk as i32) as u16 & 0x8000) != 0 {
                 return true;
             }
@@ -222,5 +270,10 @@ pub fn detect_user_abort_key() -> bool {
 
 #[cfg(not(target_os = "windows"))]
 pub fn detect_user_abort_key() -> bool {
+    false
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn detect_user_abort_key_during_drag() -> bool {
     false
 }

@@ -1,5 +1,6 @@
 import type { SemanticDomSnapshot } from "@rico/protocol";
 import { getRelevantAppNotesForContext } from "./app-notes";
+import { getRelevantTaughtSkillsForContext } from "./taught-skills";
 import {
   StreamingCommandLineParser,
   type ParsedCommandLine,
@@ -12,9 +13,11 @@ import {
 import {
   computeStepBudget,
   formatHybridDomForPrompt,
+  formatWindowsUiaForPrompt,
   getUnifiedLiveBrain,
   isBlockedByHardSafetyGate,
   isContinuousOrLongGoal,
+  isMultiStepCompoundGoal,
   isPresentationOrDeckGoal,
   isTerminalCompletionSummary,
   isUrlRelatedToGoal,
@@ -25,16 +28,25 @@ import {
   type GroundedBox2d,
   type UniversalLiveAction,
 } from "./live-brain";
+import {
+  getLiveScreenRadar,
+  isExplicitBrowserChromeQuery,
+} from "./screen-radar";
 import { classifyCloseHotkeySafety } from "./user-intent-guard";
 import {
+  backgroundClickOsViaBridge,
+  backgroundTypeOsViaBridge,
   captureOsScreenViaBridge,
   captureOsZoomViaBridge,
+  captureWindowOsViaBridge,
   driveClickOsViaBridge,
   drivePasteOsViaBridge,
   focusOsWindowViaBridge,
   getActiveOsWindowViaBridge,
   getOsBridgeHealth,
+  readOsUiaTreeViaBridge,
   resumeOsEngineViaBridge,
+  windowActionOsViaBridge,
   type OsBridgeWindowInfo,
 } from "./os-bridge-client";
 
@@ -80,7 +92,12 @@ export interface VisualLoopStep {
 
 export interface VisualTaskResult {
   ok: boolean;
-  status: "completed" | "stopped" | "blocked_safety" | "error";
+  status:
+    | "completed"
+    | "stopped"
+    | "blocked_safety"
+    | "needs_drive_escalation"
+    | "error";
   summary: string;
   steps: VisualLoopStep[];
   totalMs: number;
@@ -383,7 +400,12 @@ export async function* streamFreefallCommandLines(opts: {
         yield cmd;
       }
 
-      return { ok: true, provider: candidate.model, linesYielded: yielded };
+      // If this model returned zero valid command lines (empty/blocked/prose-only),
+      // fail over immediately to the next candidate model instead of returning empty!
+      if (yielded > 0) {
+        return { ok: true, provider: candidate.model, linesYielded: yielded };
+      }
+      continue;
     } catch {
       if (yielded > 0) {
         return { ok: true, provider: candidate.model, linesYielded: yielded };
@@ -407,6 +429,7 @@ async function waitForScreenChangeSmart(opts: {
   waitMs: number;
   waitForChange: boolean;
   settleStableMs?: number;
+  boundHwnd?: number;
   shouldAbort: () => boolean;
   isStale: () => boolean;
 }): Promise<{ changed: boolean; waitedMs: number; lastHash: string }> {
@@ -425,7 +448,9 @@ async function waitForScreenChangeSmart(opts: {
       return { changed: sawChange, waitedMs: Math.round(performance.now() - t0), lastHash };
     }
     if (opts.waitForChange) {
-      const probe = await captureOsScreenViaBridge({ maxWidth: 480, force: false });
+      const probe = opts.boundHwnd
+        ? await captureWindowOsViaBridge({ hwnd: opts.boundHwnd, maxWidth: 480 })
+        : await captureOsScreenViaBridge({ maxWidth: 480, force: false });
       if (probe?.ok && probe.hash) {
         if (probe.hash !== lastHash) {
           lastHash = probe.hash;
@@ -450,19 +475,21 @@ async function waitForScreenChangeSmart(opts: {
 export async function waitForPageLoadOrSettle(opts: {
   beforeHash: string;
   isNavigation: boolean;
+  boundHwnd?: number;
   shouldAbort: () => boolean;
   isStale: () => boolean;
 }): Promise<{ changed: boolean; waitedMs: number }> {
   // Patient 7.5s slow-internet page-load settle for `open_url` / `launch`,
-  // ultra-snappy 180 ms settle for regular clicks/keys (wakes immediately on first DXGI change!).
-  const maxWaitMs = opts.isNavigation ? 7500 : 180;
-  const settleStableMs = opts.isNavigation ? 500 : 60;
+  // ultra-snappy 120 ms settle for regular clicks/keys (wakes immediately on first DXGI change!).
+  const maxWaitMs = opts.isNavigation ? 7500 : 120;
+  const settleStableMs = opts.isNavigation ? 500 : 45;
 
   const firstWait = await waitForScreenChangeSmart({
     beforeHash: opts.beforeHash,
     waitMs: maxWaitMs,
     waitForChange: true,
     settleStableMs,
+    boundHwnd: opts.boundHwnd,
     shouldAbort: opts.shouldAbort,
     isStale: opts.isStale,
   });
@@ -515,94 +542,101 @@ export async function verifyDoneWithDecisionModel(opts: {
     return { completed: true, isLoading: false, probability: 1, reason: "offline" };
   }
 
-  try {
-    const res = await createGeminiDecision({
-      model: "gemini-decision-2",
-      timeoutMs: 9000,
-      input: [
-        {
-          type: "text",
-          text: [
-            `User full goal: ${opts.goal}`,
-            opts.steeringNotes.length ? `Steering: ${opts.steeringNotes.join(" | ")}` : "",
-            `Active window: ${opts.windowTitle}`,
-            `Agent claimed done: ${opts.claimedSummary}`,
-          ]
-            .filter(Boolean)
-            .join("\n"),
-        },
-        {
-          type: "image",
-          mime_type: "image/jpeg",
-          data: opts.frameBase64,
-          resolution: "medium",
-        },
-      ],
-      questions: {
-        is_loading: {
-          type: "noul",
-          instructions:
-            "Is the browser tab, website, app, or game currently still loading (blank white page, skeleton loader, spinner, connecting, progress bar)?",
-          criteria: {
-            true_description: "Page or game is still loading, blank, spinning, or connecting.",
-            false_description: "Content is fully loaded and interactive on screen.",
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    try {
+      const res = await createGeminiDecision({
+        model: "gemini-decision-2",
+        timeoutMs: 9000,
+        input: [
+          {
+            type: "text",
+            text: [
+              `User full goal: ${opts.goal}`,
+              opts.steeringNotes.length ? `Steering: ${opts.steeringNotes.join(" | ")}` : "",
+              `Active window: ${opts.windowTitle}`,
+              `Agent claimed done: ${opts.claimedSummary}`,
+            ]
+              .filter(Boolean)
+              .join("\n"),
+          },
+          {
+            type: "image",
+            mime_type: "image/jpeg",
+            data: opts.frameBase64,
+            resolution: "medium",
+          },
+        ],
+        questions: {
+          is_loading: {
+            type: "noul",
+            instructions:
+              "Is the browser tab, website, app, or game currently still loading (blank white page, skeleton loader, spinner, connecting, progress bar)?",
+            criteria: {
+              true_description: "Page or game is still loading, blank, spinning, or connecting.",
+              false_description: "Content is fully loaded and interactive on screen.",
+            },
+          },
+          step_done: {
+            type: "noul",
+            instructions:
+              "Is EVERY part of the user's full goal 100% visibly completed on screen right now? Answer false if still loading, if only the homepage/app was opened without creating/writing the requested content, if a game is still being played / opponent's turn, or if more steps remain.",
+            criteria: {
+              true_description:
+                "Entire goal is visibly complete (e.g., Victory/Game Over for a game, or the requested document/slides/edits/actions are visibly created and filled).",
+              false_description:
+                "Still loading, only opened homepage/blank screen, game still active, opponent's turn, or remaining steps unfinished.",
+            },
           },
         },
-        step_done: {
-          type: "noul",
-          instructions:
-            "Is EVERY part of the user's full goal 100% visibly completed on screen right now? Answer false if still loading, if a game is still being played / opponent's turn, or if more steps remain.",
-          criteria: {
-            true_description:
-              "Entire goal is visibly complete (e.g., Victory/Game Over for a game, or all requested slides/edits/actions finished).",
-            false_description:
-              "Still loading, game still active, opponent's turn, or remaining steps unfinished.",
-          },
-        },
-      },
-    });
+      });
 
-    const loadAns = res.answers.is_loading;
-    const doneAns = res.answers.step_done;
-    const isLoadingP = loadAns?.type === "noul" ? loadAns.noul : 0;
-    const doneP = doneAns?.type === "noul" ? doneAns.noul : 1;
+      const loadAns = res.answers.is_loading;
+      const doneAns = res.answers.step_done;
+      const isLoadingP = loadAns?.type === "noul" ? loadAns.noul : 0;
+      const doneP = doneAns?.type === "noul" ? doneAns.noul : 1;
 
-    if (isLoadingP >= 0.5) {
+      if (isLoadingP >= 0.5) {
+        return {
+          completed: false,
+          isLoading: true,
+          probability: doneP,
+          reason: `Page is still loading (p_load=${isLoadingP.toFixed(2)}) — waiting for slow internet to finish loading!`,
+        };
+      }
+
+      if (doneP < 0.65) {
+        return {
+          completed: false,
+          isLoading: false,
+          probability: doneP,
+          reason: `Verifier says task is not finished yet (step_done p=${doneP.toFixed(2)}). Check the screen and continue.`,
+        };
+      }
+
       return {
-        completed: false,
-        isLoading: true,
-        probability: doneP,
-        reason: `Page is still loading (p_load=${isLoadingP.toFixed(2)}) — waiting for slow internet to finish loading!`,
-      };
-    }
-
-    if (doneP < 0.65) {
-      return {
-        completed: false,
+        completed: true,
         isLoading: false,
         probability: doneP,
-        reason: `Verifier says task is not finished yet (step_done p=${doneP.toFixed(2)}). Check the screen and continue.`,
+        reason: `Verified complete (p=${doneP.toFixed(2)}).`,
       };
+    } catch {
+      if (attempt === 1) {
+        await sleep(300);
+        continue;
+      }
+      // On slow internet, NEVER fail-open to `completed: true` on a continuous/long task!
+      if (opts.isContinuous) {
+        return {
+          completed: false,
+          isLoading: true,
+          probability: 0,
+          reason: "Verifier timed out on slow connection — keep watching and continuing the task.",
+        };
+      }
+      return { completed: true, isLoading: false, probability: 1, reason: "verifier unavailable" };
     }
-
-    return {
-      completed: true,
-      isLoading: false,
-      probability: doneP,
-      reason: `Verified complete (p=${doneP.toFixed(2)}).`,
-    };
-  } catch {
-    // On slow internet, NEVER fail-open to `completed: true` on a continuous/long task!
-    if (opts.isContinuous) {
-      return {
-        completed: false,
-        isLoading: true,
-        probability: 0,
-        reason: "Verifier timed out on slow connection — keep watching and continuing the task.",
-      };
-    }
-    return { completed: true, isLoading: false, probability: 1, reason: "verifier unavailable" };
   }
+  return { completed: true, isLoading: false, probability: 1, reason: "verifier unavailable" };
 }
 
 /**
@@ -674,13 +708,20 @@ export async function locateElementOnDesktopScreen(opts: {
   }
 
   const winLabel = opts.windowTitle || activeWin?.title || "Desktop";
+  const isBrowser = isChromiumWindow(activeWin);
+  const allowChromeBar = isExplicitBrowserChromeQuery(opts.target);
   const prompt = [
     "You are Rico's ultra-precise UI element locator for Windows desktop & browser apps.",
     `Active window: "${winLabel}" (${shot.screen_width}x${shot.screen_height}).`,
     `Target to locate: "${opts.target}"`,
+    isBrowser && !allowChromeBar
+      ? "CRITICAL: Look strictly INSIDE the webpage / game viewport (ymin >= 115). NEVER return coordinates in Chrome's top tab bar, address bar, bookmarks bar, or extension icons!"
+      : "",
     "Return the TIGHT bounding box `box_2d` = [ymin, xmin, ymax, xmax] in 0..1000 integer scale around the EXACT clickable control. If NOT visible, set `found: false`.",
     'Return STRICT JSON ONLY: {"found": boolean, "box_2d": [ymin, xmin, ymax, xmax] | null, "label": string, "confidence": 0..1, "reason": short string}.',
-  ].join("\n");
+  ]
+    .filter(Boolean)
+    .join("\n");
 
   const vision = await callGeminiVisionJson<{
     found?: boolean;
@@ -707,13 +748,18 @@ export async function locateElementOnDesktopScreen(opts: {
     };
   }
 
-  const box = vision.data.found
+  let box = vision.data.found
     ? parseNormalizedBox2d(
         vision.data.box_2d,
         shot.screen_width || 1366,
         shot.screen_height || 768
       )
     : null;
+
+  // Hard Anti-Extension-Bar Guard: reject top Chrome toolbar/extensions hit when user asked for an in-page control!
+  if (box && isBrowser && !allowChromeBar && box.cyNorm < 110) {
+    box = null;
+  }
 
   return {
     ok: true,
@@ -766,47 +812,209 @@ export async function clickVisualElementOnScreen(opts: {
 
   await resumeOsEngineViaBridge();
 
-  const extBridge = getChromeExtensionBridge();
-  if (extBridge.isConnected()) {
-    try {
-      const activeWin = await getActiveOsWindowViaBridge();
-      if (isChromiumWindow(activeWin)) {
-        const extSnap = await extBridge.snapshotDom();
-        const match = findExactExtensionRef(extSnap, opts.target);
-        if (match && !isBlockedByHardSafetyGate(match.label)) {
-          const actOp =
-            opts.button === "double"
-              ? "double_click"
-              : opts.button === "right"
-                ? "right_click"
-                : "click";
-          const res = await extBridge.act({ action: actOp, elementRef: match.ref });
-          if (res.ok) {
-            if (opts.text) {
-              await extBridge.act({
-                action: "type",
-                elementRef: match.ref,
-                text: opts.text,
-              });
-              if (opts.pressEnter) {
-                await extBridge.act({ action: "press", key: "Enter" });
-              }
-            }
-            return {
-              ok: true,
-              clicked: true,
-              verifiedChanged: true,
-              usedExtensionDom: true,
-              label: match.label,
-              latencyMs: Math.round(performance.now() - t0),
-              message: `Clicked ${match.label} via Chrome Fast Lane (${match.ref}).`,
-            };
+  const [activeWinNow, quickProbe] = await Promise.all([
+    getActiveOsWindowViaBridge().catch(() => null),
+    captureOsScreenViaBridge({ maxWidth: 480, force: false }).catch(() => null),
+  ]);
+  const isBrowserNow = isChromiumWindow(activeWinNow);
+  const allowTopChrome = isExplicitBrowserChromeQuery(opts.target);
+
+  // Tier 0A (< 1 ms!): Proactive Live Screen Radar Cache Hit!
+  // Checks pre-indexed in-page buttons, game Play/Start controls, Chrome DOM, and safe UIA
+  // captured IN ADVANCE while Rico was watching the screen!
+  const radarHit = getLiveScreenRadar().lookup({
+    target: opts.target,
+    currentHash: quickProbe?.hash,
+    isBrowser: isBrowserNow,
+  });
+  if (radarHit) {
+    const el = radarHit.element;
+    const extBridgeRadar = getChromeExtensionBridge();
+    if (el.source === "extension_dom" && el.extRef && extBridgeRadar.isConnected()) {
+      const actOp =
+        opts.button === "double"
+          ? "double_click"
+          : opts.button === "right"
+            ? "right_click"
+            : "click";
+      const res = await extBridgeRadar
+        .act({ action: actOp, elementRef: el.extRef })
+        .catch(() => null);
+      if (res?.ok) {
+        if (opts.text) {
+          await extBridgeRadar
+            .act({ action: "type", elementRef: el.extRef, text: opts.text })
+            .catch(() => null);
+          if (opts.pressEnter) {
+            await extBridgeRadar.act({ action: "press", key: "Enter" }).catch(() => null);
           }
+        }
+        return {
+          ok: true,
+          clicked: true,
+          verifiedChanged: true,
+          usedExtensionDom: true,
+          label: el.label,
+          latencyMs: Math.round(performance.now() - t0),
+          message: `Clicked ${el.label} (${Math.round(performance.now() - t0)} ms via Screen Radar).`,
+        };
+      }
+    } else if (el.box) {
+      const clickRes = await driveClickOsViaBridge({
+        x: el.box.cxNorm,
+        y: el.box.cyNorm,
+        normalized: true,
+        button: opts.button ?? "left",
+        click: true,
+        label: el.label,
+        targetTitle: opts.windowTitle || activeWinNow?.title,
+      });
+      if (clickRes?.ok) {
+        if (opts.text) {
+          await sleep(40);
+          await drivePasteOsViaBridge(opts.text, {
+            pressEnter: Boolean(opts.pressEnter),
+            restoreClipboard: true,
+            targetTitle: opts.windowTitle || activeWinNow?.title,
+          });
+          return {
+            ok: true,
+            clicked: true,
+            verifiedChanged: true,
+            label: el.label,
+            box: el.box,
+            latencyMs: Math.round(performance.now() - t0),
+            message: `Clicked ${el.label} and entered text (${Math.round(performance.now() - t0)} ms).`,
+          };
+        }
+        const settled = quickProbe?.hash
+          ? await waitForScreenChangeSmart({
+              beforeHash: quickProbe.hash,
+              waitMs: 420,
+              waitForChange: true,
+              settleStableMs: 90,
+              shouldAbort: () => false,
+              isStale: () => false,
+            })
+          : { changed: true, waitedMs: 0, lastHash: "" };
+        if (settled.changed) {
+          return {
+            ok: true,
+            clicked: true,
+            verifiedChanged: true,
+            label: el.label,
+            box: el.box,
+            latencyMs: Math.round(performance.now() - t0),
+            message: `Clicked ${el.label} (${Math.round(performance.now() - t0)} ms via Screen Radar).`,
+          };
+        }
+      }
+    }
+  }
+
+  const extBridge = getChromeExtensionBridge();
+  if (extBridge.isConnected() && isBrowserNow) {
+    try {
+      const extSnap = await extBridge.snapshotDom();
+      const match = findExactExtensionRef(extSnap, opts.target);
+      if (match && !isBlockedByHardSafetyGate(match.label)) {
+        const actOp =
+          opts.button === "double"
+            ? "double_click"
+            : opts.button === "right"
+              ? "right_click"
+              : "click";
+        const res = await extBridge.act({ action: actOp, elementRef: match.ref });
+        if (res.ok) {
+          if (opts.text) {
+            await extBridge.act({
+              action: "type",
+              elementRef: match.ref,
+              text: opts.text,
+            });
+            if (opts.pressEnter) {
+              await extBridge.act({ action: "press", key: "Enter" });
+            }
+          }
+          return {
+            ok: true,
+            clicked: true,
+            verifiedChanged: true,
+            usedExtensionDom: true,
+            label: match.label,
+            latencyMs: Math.round(performance.now() - t0),
+            message: `Clicked ${match.label} via Chrome Fast Lane (${match.ref}).`,
+          };
         }
       }
     } catch {
       // Fall through cleanly to crisp visual grounding
     }
+  }
+
+  // Tier 0B: Native Windows UI Automation exact element match (~80 ms, background-safe!)
+  // STRICT Anti-Extension-Bar Guard: on Chromium browsers, NEVER match TabItems or top
+  // browser chrome / extension icons (rect.y < 118) unless user explicitly asked for them!
+  try {
+    const uiaSnap = await readOsUiaTreeViaBridge({
+      title: opts.windowTitle,
+      maxElements: 60,
+    });
+    if (uiaSnap?.ok && uiaSnap.elements.length > 0) {
+      const q = opts.target.trim().toLowerCase();
+      const qWords = q.split(/\s+/).filter((t) => t.length >= 2);
+      const bestUia = uiaSnap.elements.find((el) => {
+        if (el.is_sensitive || el.is_offscreen || !el.is_enabled) return false;
+        if (isBrowserNow && !allowTopChrome) {
+          if (el.control_type === "TabItem" || el.rect.y < 118) return false;
+        }
+        const nameL = (el.name || "").trim().toLowerCase();
+        if (!nameL) return false;
+        if (nameL === q) return true;
+        // Word-boundary match on concise labels only (never match a long page/tab title!)
+        const nameWords = nameL.replace(/[^a-z0-9\s]/g, " ").split(/\s+/).filter(Boolean);
+        if (qWords.length === 1 && nameWords.length <= 3 && nameWords.includes(qWords[0])) {
+          return true;
+        }
+        return qWords.length >= 2 && nameWords.length <= 6 && qWords.every((t) => nameWords.includes(t));
+      });
+      if (bestUia && !isBlockedByHardSafetyGate(bestUia.name)) {
+        if (opts.text && bestUia.supports_value) {
+          const typed = await backgroundTypeOsViaBridge({
+            target: bestUia.ref_id,
+            text: opts.text,
+            hwnd: uiaSnap.window_hwnd,
+          });
+          if (typed?.ok) {
+            return {
+              ok: true,
+              clicked: true,
+              verifiedChanged: true,
+              label: bestUia.name,
+              latencyMs: Math.round(performance.now() - t0),
+              message: `Entered text in "${bestUia.name}" via Windows UIA (${bestUia.ref_id}).`,
+            };
+          }
+        } else if (!opts.text && bestUia.supports_invoke && (opts.button ?? "left") === "left") {
+          const invoked = await backgroundClickOsViaBridge({
+            target: bestUia.ref_id,
+            hwnd: uiaSnap.window_hwnd,
+          });
+          if (invoked?.ok) {
+            return {
+              ok: true,
+              clicked: true,
+              verifiedChanged: true,
+              label: bestUia.name,
+              latencyMs: Math.round(performance.now() - t0),
+              message: `Clicked "${bestUia.name}" via Windows UIA (${bestUia.ref_id}).`,
+            };
+          }
+        }
+      }
+    }
+  } catch {
+    // Fall through cleanly to crisp visual grounding
   }
 
   let lastBox: GroundedBox | undefined;
@@ -1020,39 +1228,51 @@ export function buildFreefallSystemPrompt(opts: {
   isContinuous: boolean;
   wantsFromScratch: boolean;
   hasExtensionDom: boolean;
+  hasWindowsUia?: boolean;
+  isBackgroundMode?: boolean;
   isPresentation?: boolean;
+  isMultiStep?: boolean;
 }): string {
   return [
     "You are Rico, a general-purpose Windows desktop & browser agent operating at Skydive speed. Each line executes the instant you finish writing it.",
     "Reply with command lines ONLY — one command per line, NO prose, NO JSON, NO numbering, NO markdown fences.",
     "",
-    "Commands (coordinates are integers on a 0-1000 grid over the screenshot: 0 0 top-left, 1000 1000 bottom-right):",
-    'clickbox YMIN XMIN YMAX XMAX "label"   (tight [ymin, xmin, ymax, xmax] box around the exact visible target)',
+    "Commands (coordinates are integers on a 0-1000 grid over the attached image: 0 0 top-left, 1000 1000 bottom-right):",
+    opts.hasWindowsUia
+      ? 'press #N | type #N "text" | focus #N   (PREFERRED exact Windows UI element control — zero miss & background-safe!)'
+      : "",
+    opts.hasExtensionDom
+      ? 'press @eN | type @eN "text"            (PREFERRED instant Chrome DOM click/fill when element is in the DOM list)'
+      : "",
+    'clickbox YMIN XMIN YMAX XMAX "label"   (tight [ymin, xmin, ymax, xmax] box around visible target when not in #N/@eN)',
     'doublebox YMIN XMIN YMAX XMAX "label"  (double-click tight box)',
     'drag X1 Y1 X2 Y2                       (drag from start to end)',
     'scroll down|up [420]                   (scroll vertically)',
     'type "short text"                      (real keystrokes for short inputs, words, or games)',
     'paste "long text or bullets"           (instant clipboard Ctrl+V for > 2 words or multiline text)',
     'press KEY[+KEY]                        (e.g. press ctrl+a, press enter, press escape, press alt+left, press t)',
-    opts.hasExtensionDom
-      ? 'press @eN | type @eN "text"            (instant Chrome DOM click/fill when element is in the DOM list)'
-      : "",
     'open "https://..." | open "App"        (open URL directly or launch/focus native app)',
     'minimize ["App"] | maximize ["App"]    (native OS minimize/maximize window)',
     'wait MS                                (max 10000; waits for page loads, animations, or opponent turns)',
     'inspect X Y W H                        (high-res zoom crop of small UI controls for next turn)',
+    'task add "step" | task activate N | task done N  (track every step of a multi-step goal)',
     'note "plan or progress"                (save your own checklist/progress across turns)',
-    'done "short summary"                   (ONLY when 100% of the user\'s ENTIRE goal is visibly complete)',
+    'done "short summary"                   (ONLY when 100% of the user\'s ENTIRE goal and all subtasks are complete)',
     "",
-    "General Principles (apply to EVERY app & task):",
-    "1. VISUAL CONTINUITY: Compare your previous screenshot(s) and actions against the current screenshot. Verify every action took effect before moving on, and NEVER repeat the same click/type blindly.",
-    "2. FINISH EACH UNIT BEFORE CREATING THE NEXT: For any multi-item task (slides, form pages, emails, files, rounds), complete the current item with real content BEFORE adding or moving to the next item. Use `note \"...\"` to track your own progress (e.g. \"Done 2/10\").",
-    "3. OBSTACLES & RECOVERY: Dismiss blocking popups/modals via their visible close button (`clickbox` or `press escape` — NEVER `alt+f4`, `ctrl+shift+w`, or `ctrl+w` on popups). If you clicked the wrong link, immediately `press alt+left` to go back. If an ad opens an unwanted new tab, `press ctrl+w` once.",
-    "4. LOADING & WAITING: If a page/app is blank, spinning, or waiting on another turn, emit `wait 3000` — NEVER emit `done` while loading or mid-task.",
-    "5. SPEED BATCHING: Emit up to 6 confident lines in one turn when targets are already visible on screen; stop the turn after navigation (`open` or clicking a link).",
+    opts.isBackgroundMode
+      ? "BACKGROUND MODE ACTIVE: You are operating inside a bound background Windows app while the user keeps their mouse and keyboard free. Prefer `press #N`, `type #N \"...\"`, `focus #N`, `clickbox`, `type`, `scroll`, and single keys (`enter`, `tab`, `escape`). Do NOT use system-wide shortcuts (`win`, `alt+tab`) — they do not reach background windows."
+      : "",
+    "General Human Mouse & Keyboard Principles (apply to EVERY app & website on Windows):",
+    "1. EXACT ELEMENTS FIRST, THEN MOUSE/KEYBOARD: Whenever the target button/field appears in WINDOWS UI ELEMENTS (`#N`) or CHROME DOM (`@eN`), prefer `press #N` / `type #N \"...\"` or `press @eN` — they never miss! Otherwise operate like a smart human: click text boxes BEFORE typing, use `ctrl+a` then `paste` to replace text, `scroll down`/`up` to reveal hidden controls, `enter` to submit, `escape` to dismiss popups.",
+    "2. VISUAL CONTINUITY & ADAPTATION: Always compare your previous screenshot(s) against the current screenshot. If an action didn't change the screen, NEVER repeat it blindly — switch to `#N` UIA / `@eN` DOM, zoom (`inspect`), scroll, click to focus, or try a keyboard shortcut.",
+    "3. FULL END-TO-END EXECUTION: Never stop after just opening an app or URL! On Turn 1 of any multi-step request, emit `task add \"...\"` lines for each phase, then immediately emit the first action. Emit `task done N` as each phase finishes, and keep going until EVERY part of the request is 100% visibly complete.",
+    "4. FINISH EACH UNIT BEFORE CREATING THE NEXT: For any multi-item task (docs, slides, form pages, emails, files, rounds), complete the current item with real content BEFORE adding or moving to the next item. Use `note \"...\"` to track your own progress.",
+    "5. OBSTACLES & RECOVERY: Dismiss blocking popups/modals via their visible close button (`press #N` / `clickbox` or `press escape` — NEVER `alt+f4`, `ctrl+shift+w`, or `ctrl+w` on popups). If you clicked the wrong link, immediately `press alt+left` to go back. If an ad opens an unwanted new tab, `press ctrl+w` once.",
+    "6. LOADING & WAITING: If a page/app is blank, spinning, or waiting on another turn, emit `wait 3000` — NEVER emit `done` while loading or mid-task.",
+    "7. SPEED BATCHING: Emit up to 6 confident UI actions in one turn when targets are already visible on screen; stop the turn after navigation (`open` or clicking a link).",
     opts.wantsFromScratch
-      ? "6. FROM SCRATCH: User asked for blank/from-scratch creation — never pick pre-made templates."
-      : "6. OBEDIENCE & SAFETY: Only do what the user explicitly asked; never click ads/unrelated bookmarks, and never pay, transfer money, enter secrets, or send unrequested messages.",
+      ? "8. FROM SCRATCH: User asked for blank/from-scratch creation — never pick pre-made templates."
+      : "8. OBEDIENCE & SAFETY: Only do what the user explicitly asked; never click ads/unrelated bookmarks, and never pay, transfer money, enter secrets, or send unrequested messages.",
   ]
     .filter(Boolean)
     .join("\n");
@@ -1071,12 +1291,20 @@ export async function runVisualDesktopTask(opts: {
   goal: string;
   maxSteps?: number;
   windowTitle?: string;
+  /** "background" binds to `boundHwnd` via PrintWindow + UIA + PostMessage (zero cursor hijack!). */
+  executionMode?: "background" | "drive";
+  boundHwnd?: number;
+  tabId?: number;
   onStep?: (step: VisualLoopStep) => void;
+  onNote?: (note: string) => void;
   shouldAbort?: () => boolean;
   getSteeringNotes?: () => string[];
 }): Promise<VisualTaskResult> {
   const totalStart = performance.now();
-  globalVisualAbort.__ricoVisualTaskAbort = false;
+  const isBgWindow = opts.executionMode === "background" && Boolean(opts.boundHwnd);
+  if (!isBgWindow) {
+    globalVisualAbort.__ricoVisualTaskAbort = false;
+  }
   await resumeOsEngineViaBridge();
 
   const brain = getUnifiedLiveBrain();
@@ -1084,6 +1312,7 @@ export async function runVisualDesktopTask(opts: {
 
   const initialSteering = opts.getSteeringNotes?.() ?? [];
   let isContinuous = isContinuousOrLongGoal(`${opts.goal} ${initialSteering.join(" ")}`);
+  const isMultiStep = isMultiStepCompoundGoal(`${opts.goal} ${initialSteering.join(" ")}`);
   const maxSteps = computeStepBudget(`${opts.goal} ${initialSteering.join(" ")}`, opts.maxSteps);
   const ledger = new LongTaskProgressLedger(opts.goal);
   const steps: VisualLoopStep[] = [];
@@ -1091,6 +1320,11 @@ export async function runVisualDesktopTask(opts: {
   /** True stateful multi-turn visual trajectory (model sees its own previous actions + last 3 frames!). */
   const conversationHistory: GeminiConversationTurn[] = [];
   const agentNotes: string[] = [];
+  /** Freefall-style multi-step subtask checklist (`task add`, `task activate N`, `task done N`). */
+  const subtasks: Array<{ id: number; title: string; status: "active" | "pending" | "done" }> = [];
+
+  const isAborted = () =>
+    Boolean(opts.shouldAbort?.() || (!isBgWindow && globalVisualAbort.__ricoVisualTaskAbort));
 
   const pushStepBounded = (rec: VisualLoopStep, actionsCount: number) => {
     steps.push(rec);
@@ -1110,16 +1344,25 @@ export async function runVisualDesktopTask(opts: {
   };
 
   let consecutiveNoChange = 0;
+  let consecutiveHotkeyNoChange = 0;
   let consecutiveApiErrors = 0;
+  let consecutiveCaptureErrors = 0;
   let repeatStreak = 0;
   let prevTurnKeys: string[] = [];
   let totalActionsExecuted = 0;
+  let hadNonNavContentAction = false;
   let pendingZoomRegion: [number, number, number, number] | null = null;
+  let lastTurnClickedBox: [number, number, number, number] | null = null;
   let lastVerifierRejectedHash = "";
   let verifierRejectionsOnSameHash = 0;
-  /** Tracks recently entered texts per task so prompts/messages are NEVER typed 2–3 times! */
+  let lastInjectedArtifactTs = brain.getLatestArtifact()?.ts ?? 0;
+  let lastNotesContextKey = "";
+  let cachedGuidanceBlock = "";
+  /** Tracks recently opened URLs in this task so Rico NEVER spawns 2-3 duplicate tabs! */
+  const openedUrlsInTask = new Set<string>();
+  /** Tracks verified entered texts (ONLY committed when screen actually changed!) */
   const recentlyEnteredTexts: Array<{ norm: string; step: number }> = [];
-  /** Tracks consecutive clicks on the same spot/button without adding content (universal loop guard). */
+  /** Tracks consecutive unchanged clicks on the same spot/button (never blocks progress clicks!). */
   const clickZoneRef: { current: { cx: number; cy: number; label: string; streak: number } | null } = {
     current: null,
   };
@@ -1128,15 +1371,13 @@ export async function runVisualDesktopTask(opts: {
     `${opts.goal} ${initialSteering.join(" ")}`
   );
 
-  // Read per-app custom notes ONCE at task start (zero disk I/O inside the hot loop!)
-  const cachedAppNotes = await getRelevantAppNotesForContext(opts.goal).catch(() => []);
-  const appNotesBlock =
-    cachedAppNotes.length > 0
-      ? `App notes:\n${cachedAppNotes.map((n) => `- ${n.app}: ${n.instructions}`).join("\n")}`
-      : "";
+  // Only keep initial windowTitle pinned until the task launches/opens/focuses another window;
+  // never force focus back to Rico's own window or a stale pre-navigation window!
+  let pinnedWindowTitle: string | undefined =
+    opts.windowTitle && !/\brico\b/i.test(opts.windowTitle) ? opts.windowTitle : undefined;
 
   for (let stepNum = 1; stepNum <= maxSteps; stepNum++) {
-    if (globalVisualAbort.__ricoVisualTaskAbort || opts.shouldAbort?.()) {
+    if (isAborted()) {
       return {
         ok: false,
         status: "stopped",
@@ -1160,44 +1401,100 @@ export async function runVisualDesktopTask(opts: {
     pendingZoomRegion = null;
 
     const recoveryTier = getRecoveryTier(consecutiveNoChange);
-    // Speed + Quality Balance (live-measured 2.1x faster!):
-    // - Use fast `gemini-3.5-flash-lite` + crisp 768px single-tile (`MEDIA_RESOLUTION_MEDIUM`, ~955 ms warm!)
-    //   for reflex UI turns & Turn 1 speed
-    // - Auto-escalate to `gemini-4-hydrogen` (`LOW` thinking) for reasoning/puzzles (Wordle/Chess/Debug)
-    //   or when stuck/recovering!
+    const fullGoalAndSteer = `${opts.goal} ${steeringNotes.join(" ")}`;
+    const isDeductionPuzzle = /\b(wordle|chess|sudoku|crossword|puzzle|riddle|debug|fix\s+the\s+bug)\b/i.test(
+      fullGoalAndSteer
+    );
     const useStrongSystem2 =
       recoveryTier === "system2_recover" ||
+      consecutiveNoChange >= 2 ||
       repeatStreak >= 2 ||
-      needsReasoningBrain(`${opts.goal} ${steeringNotes.join(" ")}`);
-
-    if (useStrongSystem2 && opts.windowTitle) {
-      await focusOsWindowViaBridge({ title: opts.windowTitle }).catch(() => false);
-      await sleep(60);
-    }
+      consecutiveHotkeyNoChange >= 2 ||
+      isDeductionPuzzle ||
+      (stepNum === 1 && needsReasoningBrain(fullGoalAndSteer));
 
     const extBridge = getChromeExtensionBridge();
     const extConnected = extBridge.isConnected();
 
-    // 768px fits into 1 native 768x768 Gemini vision tile (2.1x faster TTFT at full MEDIA_RESOLUTION_MEDIUM!),
-    // while zoomed `inspect` crops & recovery turns use full 1024px!
     const captureWidth = activeZoomRegion || recoveryTier === "high_res_recover" || useStrongSystem2 ? 1024 : 768;
 
-    const [health, shot, activeWin, extDomSnapshot] = await Promise.all([
+    // Fetch health, frame (private window PrintWindow in bg mode OR full screen DXGI),
+    // live Windows UIA `#1..#42` controls, active window, and Chrome DOM ALL IN PARALLEL!
+    const [health, winShot, screenShot, activeWin, uiaSnap, extDomSnapshot] = await Promise.all([
       getOsBridgeHealth(),
-      activeZoomRegion
-        ? captureOsZoomViaBridge({
-            ymin: activeZoomRegion[0],
-            xmin: activeZoomRegion[1],
-            ymax: activeZoomRegion[2],
-            xmax: activeZoomRegion[3],
-            maxWidth: 1024,
-          })
-        : captureOsScreenViaBridge({ maxWidth: captureWidth, force: true }),
+      isBgWindow && opts.boundHwnd
+        ? captureWindowOsViaBridge({ hwnd: opts.boundHwnd, maxWidth: captureWidth })
+        : Promise.resolve(null),
+      !isBgWindow
+        ? activeZoomRegion
+          ? captureOsZoomViaBridge({
+              ymin: activeZoomRegion[0],
+              xmin: activeZoomRegion[1],
+              ymax: activeZoomRegion[2],
+              xmax: activeZoomRegion[3],
+              maxWidth: 1024,
+            })
+          : captureOsScreenViaBridge({ maxWidth: captureWidth, force: true })
+        : Promise.resolve(null),
       getActiveOsWindowViaBridge(),
-      extConnected ? extBridge.snapshotDom().catch(() => null) : Promise.resolve(null),
+      readOsUiaTreeViaBridge({
+        hwnd: isBgWindow ? opts.boundHwnd : undefined,
+        title: isBgWindow ? pinnedWindowTitle : undefined,
+        maxElements: 48,
+      }).catch(() => null),
+      extConnected && !isBgWindow
+        ? extBridge.snapshotDom(opts.tabId).catch(() => null)
+        : Promise.resolve(null),
     ]);
 
-    if (health?.emergencyStopped || health?.userTookOver) {
+    // Normalize frame from either private window capture (Background Mode) or full desktop capture
+    let shot: {
+      ok: boolean;
+      hash: string;
+      base64: string | null;
+      screen_width: number;
+      screen_height: number;
+      originX: number;
+      originY: number;
+    } | null = null;
+
+    if (isBgWindow && winShot?.ok && winShot.base64) {
+      shot = {
+        ok: true,
+        hash: winShot.hash,
+        base64: winShot.base64,
+        screen_width: winShot.window_width,
+        screen_height: winShot.window_height,
+        originX: winShot.window_x,
+        originY: winShot.window_y,
+      };
+    } else if (screenShot?.ok && screenShot.base64) {
+      shot = {
+        ok: true,
+        hash: screenShot.hash,
+        base64: screenShot.base64,
+        screen_width: screenShot.screen_width || 1366,
+        screen_height: screenShot.screen_height || 768,
+        originX: 0,
+        originY: 0,
+      };
+    }
+
+    if (
+      !isBgWindow &&
+      useStrongSystem2 &&
+      pinnedWindowTitle &&
+      activeWin?.title &&
+      !activeWin.title.toLowerCase().includes(pinnedWindowTitle.toLowerCase()) &&
+      /\brico\b/i.test(activeWin.title)
+    ) {
+      await focusOsWindowViaBridge({ title: pinnedWindowTitle }).catch(() => false);
+      await sleep(60);
+    }
+
+    // Background Mode lets the user keep moving their mouse & typing in other apps!
+    // Only Esc Esc (`emergencyStopped`) stops background tasks; user mouse/key takeover pauses Drive tasks.
+    if (health?.emergencyStopped || (!isBgWindow && health?.userTookOver)) {
       return {
         ok: false,
         status: "stopped",
@@ -1213,15 +1510,21 @@ export async function runVisualDesktopTask(opts: {
     }
 
     if (!shot?.ok || !shot.base64) {
-      consecutiveApiErrors += 1;
-      if (consecutiveApiErrors <= 3 && stepNum < maxSteps) {
-        await sleep(450 * consecutiveApiErrors);
+      consecutiveCaptureErrors += 1;
+      if (isBgWindow && opts.boundHwnd && consecutiveCaptureErrors === 1) {
+        // Bound background window may have been minimized — try restoring it once!
+        await windowActionOsViaBridge({ action: "restore", hwnd: opts.boundHwnd }).catch(() => null);
+      }
+      if (consecutiveCaptureErrors <= 8 && stepNum < maxSteps) {
+        await sleep(Math.min(2500, 350 * consecutiveCaptureErrors));
         continue;
       }
       return {
         ok: false,
-        status: "error",
-        summary: "Could not capture screen for visual task.",
+        status: isBgWindow ? "needs_drive_escalation" : "error",
+        summary: isBgWindow
+          ? "Background window could not be captured privately — escalating to Drive Mode."
+          : "Could not capture screen after 8 retries.",
         steps,
         totalMs: Math.round(performance.now() - totalStart),
         totalStepsExecuted: ledger.totalSteps,
@@ -1229,36 +1532,100 @@ export async function runVisualDesktopTask(opts: {
         milestones: ledger.getMilestones(),
       };
     }
+    consecutiveCaptureErrors = 0;
 
-    const effectiveExtDom = isChromiumWindow(activeWin) ? extDomSnapshot : null;
+    const effectiveExtDom = !isBgWindow && isChromiumWindow(activeWin) ? extDomSnapshot : null;
 
-    const winLabel = opts.windowTitle || activeWin?.title || "Active Window";
+    const activeIsRico = Boolean(activeWin?.title && /\brico\b/i.test(activeWin.title));
+    const winLabel = isBgWindow
+      ? pinnedWindowTitle || uiaSnap?.window_title || "Background Window"
+      : (!activeIsRico && activeWin?.title) || pinnedWindowTitle || "Active Window";
     const hybridDomBlock = formatHybridDomForPrompt(effectiveExtDom, 36);
+    const windowsUiaBlock = formatWindowsUiaForPrompt(
+      uiaSnap,
+      shot.screen_width || 1366,
+      shot.screen_height || 768,
+      { x: shot.originX, y: shot.originY },
+      40
+    );
     const wantsFromScratch =
       /\b(from\s+scratch|blank|empty|without\s+template|no\s+template|start\s+fresh)\b/i.test(
         `${opts.goal} ${steeringNotes.join(" ")}`
       );
 
+    // Dynamically load App Notes + User-Taught Skills whenever the active app/URL changes
+    // (zero redundant disk I/O while staying in the same app!)
+    const notesContextKey = `${winLabel}|${activeWin?.process_name || ""}|${effectiveExtDom?.url || ""}`;
+    if (stepNum === 1 || notesContextKey !== lastNotesContextKey) {
+      lastNotesContextKey = notesContextKey;
+      const [relevantNotes, relevantSkills] = await Promise.all([
+        getRelevantAppNotesForContext(
+          `${opts.goal} ${steeringNotes.join(" ")}`,
+          `${winLabel} ${activeWin?.process_name || ""} ${effectiveExtDom?.url || ""}`
+        ).catch(() => []),
+        getRelevantTaughtSkillsForContext(
+          `${opts.goal} ${steeringNotes.join(" ")}`,
+          `${winLabel} ${activeWin?.process_name || ""}`,
+          effectiveExtDom?.url
+        ).catch(() => []),
+      ]);
+      const sections: string[] = [];
+      if (relevantSkills.length > 0) {
+        sections.push(
+          `USER-TAUGHT RULES & WORKFLOWS (FOLLOW STRICTLY):\n${relevantSkills
+            .map((s) => `- [${s.app}] ${s.title}: ${s.instructions}`)
+            .join("\n")}`
+        );
+      }
+      if (relevantNotes.length > 0) {
+        sections.push(
+          `App notes:\n${relevantNotes.map((n) => `- ${n.app}: ${n.instructions}`).join("\n")}`
+        );
+      }
+      cachedGuidanceBlock = sections.join("\n");
+    }
+
+    // Check if a parallel background worker published a fresh result while this task was running!
+    const latestArtifact = brain.getLatestArtifact();
+    let freshArtifactBlock = "";
+    if (latestArtifact && latestArtifact.ts > lastInjectedArtifactTs) {
+      lastInjectedArtifactTs = latestArtifact.ts;
+      freshArtifactBlock = `NEW PARALLEL BACKGROUND RESULT READY TO USE ("${latestArtifact.title}"):\n${latestArtifact.content.slice(0, 900)}`;
+    }
+
     const systemPrompt = buildFreefallSystemPrompt({
       isContinuous,
       wantsFromScratch,
       hasExtensionDom: Boolean(hybridDomBlock),
+      hasWindowsUia: Boolean(windowsUiaBlock),
+      isBackgroundMode: isBgWindow,
       isPresentation,
+      isMultiStep,
     });
+
+    const subtasksBlock =
+      subtasks.length > 0
+        ? `SUBTASKS CHECKLIST:\n${subtasks
+            .map((s) => `#${s.id} [${s.status}] ${s.title}`)
+            .join("\n")}`
+        : "";
 
     const recentFeedback = feedbackQueue.splice(0, 4);
     const userContext = [
       stepNum === 1 ? `Task: ${opts.goal}` : `Continue Task: ${opts.goal}`,
       steeringNotes.length > 0 ? `User steering (highest priority): ${steeringNotes.join(" | ")}` : "",
-      `Active window: "${winLabel}" (${shot.screen_width}x${shot.screen_height})`,
+      `${isBgWindow ? "Bound background window" : "Active window"}: "${winLabel}" (${shot.screen_width}x${shot.screen_height})`,
       activeZoomRegion
         ? `ZOOMED CROP ACTIVE: region [${activeZoomRegion.join(", ")}] — write coordinates in 0-1000 relative to THIS zoomed image.`
         : "",
+      subtasksBlock,
       agentNotes.length > 0 ? `Your saved notes: ${agentNotes.slice(-4).join(" | ")}` : "",
       ledger.formatForPrompt(700),
       recentFeedback.length > 0 ? `Feedback: ${recentFeedback.join(" | ")}` : "",
+      freshArtifactBlock,
       stepNum === 1 ? brain.buildWorkingMemoryPrompt(500) : "",
-      stepNum === 1 ? appNotesBlock : "",
+      cachedGuidanceBlock,
+      windowsUiaBlock,
       hybridDomBlock,
       `Turn ${stepNum} of ${maxSteps}. Reply with command lines only.`,
     ]
@@ -1273,11 +1640,7 @@ export async function runVisualDesktopTask(opts: {
       history: conversationHistory,
       preferStrongModel: useStrongSystem2,
       shouldAbort: () =>
-        Boolean(
-          globalVisualAbort.__ricoVisualTaskAbort ||
-            opts.shouldAbort?.() ||
-            brain.isRevisionStale(turnRevision)
-        ),
+        Boolean(isAborted() || (!isBgWindow && brain.isRevisionStale(turnRevision))),
     });
 
     let turnActionCount = 0;
@@ -1286,12 +1649,15 @@ export async function runVisualDesktopTask(opts: {
     let turnDoneSummary: string | null = null;
     let turnBlockedSafety: string | null = null;
     let turnStoppedMsg: string | null = null;
+    let turnNeedsDriveEscalation = false;
     let turnUsedExtDom = false;
     let turnUsedFastPaste = false;
     let turnLabels: string[] = [];
     const turnRawLines: string[] = [];
     const turnActionKeys: string[] = [];
+    const turnPendingTypedTexts: string[] = [];
     let streamLinesCount = 0;
+    let uiLinesCount = 0;
     let lastHashBeforeSettle = shot.hash;
 
     while (true) {
@@ -1307,15 +1673,48 @@ export async function runVisualDesktopTask(opts: {
 
       const cmd = next.value;
       streamLinesCount += 1;
-      if (streamLinesCount > 6) break; // Freefall rule: up to 6 confident streamed lines per turn
       turnRawLines.push(cmd.raw);
 
       // Handle universal `note "..."` self-planning memory (0 ms, works on ANY app!)
       if (cmd.action.action === "note" && cmd.action.text) {
-        agentNotes.push(cmd.action.text.slice(0, 140));
+        const savedNote = cmd.action.text.slice(0, 160);
+        agentNotes.push(savedNote);
         if (agentNotes.length > 8) agentNotes.shift();
+        opts.onNote?.(savedNote);
         continue;
       }
+
+      // Handle Freefall-style `task add "..."` | `task activate N` | `task done N` (0 ms!)
+      if (cmd.action.action === "subtask") {
+        if (cmd.action.subtask_op === "add" && cmd.action.text) {
+          const nextId = subtasks.length + 1;
+          const hasActive = subtasks.some((s) => s.status === "active");
+          subtasks.push({
+            id: nextId,
+            title: cmd.action.text.slice(0, 120),
+            status: hasActive ? "pending" : "active",
+          });
+        } else if (cmd.action.subtask_op === "activate" && cmd.action.subtask_id) {
+          for (const st of subtasks) {
+            if (st.status === "active") st.status = "pending";
+            if (st.id === cmd.action.subtask_id && st.status !== "done") {
+              st.status = "active";
+            }
+          }
+        } else if (cmd.action.subtask_op === "done" && cmd.action.subtask_id) {
+          for (const st of subtasks) {
+            if (st.id === cmd.action.subtask_id) st.status = "done";
+          }
+          if (!subtasks.some((s) => s.status === "active")) {
+            const nextPending = subtasks.find((s) => s.status === "pending");
+            if (nextPending) nextPending.status = "active";
+          }
+        }
+        continue;
+      }
+
+      uiLinesCount += 1;
+      if (uiLinesCount > 6) break; // Freefall rule: up to 6 confident UI actions per turn (meta lines never count against UI cap!)
 
       // Instant < 1 ms stale-click check before firing EVERY streamed line!
       if (brain.isRevisionStale(turnRevision)) {
@@ -1432,6 +1831,32 @@ export async function runVisualDesktopTask(opts: {
           );
           continue;
         }
+        const normOpenKey = act.url.trim().toLowerCase().replace(/^https?:\/\/(www\.)?/, "").replace(/\/+$/, "");
+        if (openedUrlsInTask.has(normOpenKey)) {
+          feedbackQueue.push(
+            `REFUSED duplicate tab: You ALREADY opened "${act.url}"! Do NOT open another tab — wait for the current tab or click directly inside the page!`
+          );
+          continue;
+        }
+        openedUrlsInTask.add(normOpenKey);
+      }
+
+      // Hard Anti-Extension-Bar Guard inside visual loop: never let stray clicks hit Chrome's
+      // top extensions/bookmarks/tab strip unless the user explicitly asked for tabs/extensions!
+      if (
+        (act.action === "click" || act.action === "double_click") &&
+        isChromiumWindow(activeWin) &&
+        !isExplicitBrowserChromeQuery(`${opts.goal} ${steeringNotes.join(" ")} ${act.label || ""}`) &&
+        Array.isArray(act.box_2d) &&
+        act.box_2d.length === 4
+      ) {
+        const cyClick = (Number(act.box_2d[0]) + Number(act.box_2d[2])) / 2;
+        if (cyClick < 110) {
+          feedbackQueue.push(
+            `REFUSED click at y=${Math.round(cyClick)} (top Chrome toolbar/extensions area!). Look INSIDE the webpage viewport (y >= 115) for "${act.label || "target"}"!`
+          );
+          continue;
+        }
       }
 
       // Hard Guard on Chrome's "New Tab" page: NEVER let a random click hit Chrome's
@@ -1462,14 +1887,13 @@ export async function runVisualDesktopTask(opts: {
           );
           if (dup) {
             feedbackQueue.push(
-              `REFUSED duplicate text entry: You ALREADY typed/pasted "${act.text.slice(0, 40)}" at Step ${dup.step}! Do NOT type or send it again — press Enter/Send ONCE if not sent yet, or move to the next step / done.`
+              `REFUSED duplicate text entry: You ALREADY verified typing/pasting "${act.text.slice(0, 40)}" at Step ${dup.step}! Do NOT type or send it again — press Enter/Send ONCE if not sent yet, or move to the next step / done.`
             );
             continue;
           }
-          recentlyEnteredTexts.push({ norm: normText, step: stepNum });
-          if (recentlyEnteredTexts.length > 16) recentlyEnteredTexts.shift();
+          // Defer committing until we confirm the screen ACTUALLY changed (so unfocused typing can always retry!)
+          turnPendingTypedTexts.push(normText);
         }
-        // Adding real text/content resets any repeated-click loop tracker!
         clickZoneRef.current = null;
       }
 
@@ -1518,18 +1942,41 @@ export async function runVisualDesktopTask(opts: {
         }
       }
 
+      // Clear stale initial window pin whenever the agent opens a URL, launches/focuses an app, or minimizes!
+      if (act.action === "open_url") {
+        pinnedWindowTitle = undefined;
+      } else if ((act.action === "launch" || act.action === "focus") && act.app) {
+        pinnedWindowTitle = act.app;
+      } else if (act.action === "minimize") {
+        pinnedWindowTitle = undefined;
+      }
+
       // Execute this command line IMMEDIATELY via Unified Live Brain!
+      const effectiveTargetTitle = isBgWindow
+        ? pinnedWindowTitle || uiaSnap?.window_title || undefined
+        : (!activeIsRico && activeWin?.title) || pinnedWindowTitle || undefined;
+      const effectiveTargetHwnd = isBgWindow
+        ? opts.boundHwnd
+        : !activeIsRico
+          ? activeWin?.hwnd
+          : undefined;
       const outcome = await brain.executeUniversalBatch({
         actions: [act],
-        expectedRevision: turnRevision,
+        expectedRevision: isBgWindow ? brain.getSteeringRevision() : turnRevision,
         screenWidth: shot.screen_width || 1366,
         screenHeight: shot.screen_height || 768,
-        targetHwnd: activeWin?.hwnd,
-        targetTitle: opts.windowTitle || activeWin?.title,
-        extensionConnected: extConnected && isChromiumWindow(activeWin),
-        shouldAbort: () => Boolean(globalVisualAbort.__ricoVisualTaskAbort || opts.shouldAbort?.()),
+        targetHwnd: effectiveTargetHwnd,
+        targetTitle: effectiveTargetTitle,
+        extensionConnected: !isBgWindow && extConnected && isChromiumWindow(activeWin),
+        tabId: opts.tabId,
+        executionMode: isBgWindow ? "background" : "drive",
+        shouldAbort: isAborted,
       });
 
+      if (outcome.needsDriveEscalation && isBgWindow) {
+        turnNeedsDriveEscalation = true;
+        break;
+      }
       if (outcome.status === "blocked_safety") {
         turnBlockedSafety = outcome.message;
         break;
@@ -1549,10 +1996,34 @@ export async function runVisualDesktopTask(opts: {
       turnActionKeys.push(cmd.normalizedKey);
       turnLabels.push(act.label || cmd.raw);
 
+      if (
+        (act.action === "click" || act.action === "double_click" || act.action === "right_click") &&
+        Array.isArray(act.box_2d) &&
+        act.box_2d.length === 4
+      ) {
+        lastTurnClickedBox = act.box_2d.map(Number) as [number, number, number, number];
+      }
+      if (act.action !== "open_url" && act.action !== "launch" && act.action !== "focus") {
+        hadNonNavContentAction = true;
+      }
+
       if (act.action === "open_url" || act.action === "launch") {
         turnHadNavigation = true;
         break; // Freefall rule: end turn after opening a URL/app so page loads before next step!
       }
+    }
+
+    if (turnNeedsDriveEscalation) {
+      return {
+        ok: false,
+        status: "needs_drive_escalation",
+        summary: `Escalating "${opts.goal.slice(0, 48)}" to Drive Mode for full mouse/shortcut support.`,
+        steps,
+        totalMs: Math.round(performance.now() - totalStart),
+        totalStepsExecuted: ledger.totalSteps,
+        totalActionsExecuted,
+        milestones: ledger.getMilestones(),
+      };
     }
 
     if (turnBlockedSafety) {
@@ -1581,24 +2052,25 @@ export async function runVisualDesktopTask(opts: {
       };
     }
 
-    // Transient API error retry with abort-aware backoff
+    // Transient API error retry with abort-aware backoff (tolerates up to 12 brief blips on hour-long runs!)
     if (consecutiveApiErrors > 0 && streamLinesCount === 0) {
-      if (consecutiveApiErrors <= 3 && stepNum < maxSteps) {
-        const backoffMs = consecutiveApiErrors === 1 ? 500 : consecutiveApiErrors === 2 ? 1200 : 2500;
+      if (consecutiveApiErrors <= 12 && stepNum < maxSteps) {
+        const backoffMs = Math.min(8000, 450 * Math.pow(1.6, consecutiveApiErrors - 1));
         ledger.totalRecoveries += 1;
         await waitForScreenChangeSmart({
           beforeHash: shot.hash,
           waitMs: backoffMs,
           waitForChange: false,
-          shouldAbort: () => Boolean(globalVisualAbort.__ricoVisualTaskAbort || opts.shouldAbort?.()),
-          isStale: () => brain.isRevisionStale(turnRevision),
+          boundHwnd: isBgWindow ? opts.boundHwnd : undefined,
+          shouldAbort: isAborted,
+          isStale: () => !isBgWindow && brain.isRevisionStale(turnRevision),
         });
         continue;
       }
       return {
         ok: false,
         status: "error",
-        summary: "Vision planner could not read the screen after 3 retries.",
+        summary: "Vision planner could not read the screen after 12 retries.",
         steps,
         totalMs: Math.round(performance.now() - totalStart),
         totalStepsExecuted: ledger.totalSteps,
@@ -1637,8 +2109,9 @@ export async function runVisualDesktopTask(opts: {
       const settled = await waitForPageLoadOrSettle({
         beforeHash: shot.hash,
         isNavigation: turnHadNavigation,
-        shouldAbort: () => Boolean(globalVisualAbort.__ricoVisualTaskAbort || opts.shouldAbort?.()),
-        isStale: () => brain.isRevisionStale(turnRevision),
+        boundHwnd: isBgWindow ? opts.boundHwnd : undefined,
+        shouldAbort: isAborted,
+        isStale: () => !isBgWindow && brain.isRevisionStale(turnRevision),
       });
       turnChangedScreen = settled.changed;
 
@@ -1665,25 +2138,76 @@ export async function runVisualDesktopTask(opts: {
         `${combinedLabel} (${turnChangedScreen ? "ok" : "unchanged"})`
       );
 
-      // Freefall's `_after_repeat` smart guard (NEVER counts changing dice clicks as stuck!)
+      // Freefall's `_after_repeat` smart guard + alternating hotkey-no-change detector!
+      const allTurnHotkeys =
+        turnActionKeys.length > 0 && turnActionKeys.every((k) => k.startsWith("hotkey:"));
+
       if (turnChangedScreen) {
+        // ONLY commit typed texts & reset click-zone guard when the screen ACTUALLY changed!
+        for (const normText of turnPendingTypedTexts) {
+          recentlyEnteredTexts.push({ norm: normText, step: stepNum });
+          if (recentlyEnteredTexts.length > 16) recentlyEnteredTexts.shift();
+        }
+        // Legitimate progress clicks (e.g., clicking "Next" across 5 wizard pages) NEVER trigger click-loop guard!
+        if (!isPresentation) {
+          clickZoneRef.current = null;
+        }
         consecutiveNoChange = 0;
+        consecutiveHotkeyNoChange = 0;
         repeatStreak = 0;
+        lastTurnClickedBox = null;
       } else {
         consecutiveNoChange += 1;
+        // If background window ignored 3 consecutive actions, cleanly escalate to Drive Mode!
+        if (isBgWindow && consecutiveNoChange >= 3) {
+          return {
+            ok: false,
+            status: "needs_drive_escalation",
+            summary: `Background app "${winLabel}" did not respond to background input — escalating to Drive Mode.`,
+            steps,
+            totalMs: Math.round(performance.now() - totalStart),
+            totalStepsExecuted: ledger.totalSteps,
+            totalActionsExecuted,
+            milestones: ledger.getMilestones(),
+          };
+        }
+        if (allTurnHotkeys) {
+          consecutiveHotkeyNoChange += 1;
+        } else {
+          consecutiveHotkeyNoChange = 0;
+        }
         const sameAsPrev =
           turnActionKeys.length > 0 &&
           turnActionKeys.length === prevTurnKeys.length &&
           turnActionKeys.every((k, i) => k === prevTurnKeys[i]);
-        if (sameAsPrev) {
+
+        // NEVER give up or blindly repeat after 1 missed click!
+        if (consecutiveNoChange === 1 && lastTurnClickedBox && !activeZoomRegion && !isBgWindow) {
+          const [ymin, xmin, ymax, xmax] = lastTurnClickedBox;
+          const cy = (ymin + ymax) / 2;
+          const cx = (xmin + xmax) / 2;
+          pendingZoomRegion = [
+            Math.max(0, Math.round(cy - 170)),
+            Math.max(0, Math.round(cx - 170)),
+            Math.min(1000, Math.round(cy + 170)),
+            Math.min(1000, Math.round(cx + 170)),
+          ];
+          feedbackQueue.push(
+            `RETRY WITH ZOOM: Your click on "${combinedLabel}" did NOT change the screen. A zoomed-in crop is attached — prefer \`press #N\` from WINDOWS UI ELEMENTS if listed, or click the EXACT control center!`
+          );
+        } else if (consecutiveHotkeyNoChange >= 2) {
+          feedbackQueue.push(
+            `STOP pressing keys — your last ${consecutiveHotkeyNoChange} keyboard turns (${combinedLabel}) changed NOTHING on screen! Click inside the target control (\`press #N\` or \`clickbox\`) FIRST, or use \`drag X1 Y1 X2 Y2\`!`
+          );
+        } else if (sameAsPrev || consecutiveNoChange >= 2) {
           repeatStreak += 1;
           feedbackQueue.push(
-            `No visible screen change after repeating "${combinedLabel}". If a page is still loading or it is an opponent's turn, emit wait 2500; otherwise try another control or inspect.`
+            `STRATEGY SWITCH (attempt #${consecutiveNoChange}): "${combinedLabel}" changed NOTHING on screen. Do NOT repeat the exact same failed action — try a DIFFERENT approach (\`press #N\` / \`type #N\`, click to focus, scroll to reveal the button, use a keyboard shortcut, or open via menu/URL)!`
           );
         } else {
           repeatStreak = 0;
           feedbackQueue.push(
-            `No visible screen change after "${combinedLabel}". Verify coordinates, wait if still loading/opponent's turn, or try another control.`
+            `No visible screen change after "${combinedLabel}". Prefer \`press #N\` / \`type #N\` from WINDOWS UI ELEMENTS, click to focus, or try another control.`
           );
         }
       }
@@ -1692,6 +2216,27 @@ export async function runVisualDesktopTask(opts: {
 
     // Freefall-Style Fast `done` Verification Gate (`_verify_done` using 280 ms `gemini-decision-2`!)
     if (turnDoneSummary !== null) {
+      // Check -2 (0 ms): On any multi-step goal ("open canva and create a doc"), NEVER allow done
+      // after only opening/navigating with zero content actions yet!
+      if ((isMultiStep || isContinuous) && !hadNonNavContentAction && stepNum < maxSteps) {
+        ledger.prematureDoneRejections += 1;
+        feedbackQueue.push(
+          "You only opened/navigated so far — you have NOT completed the user's actual request yet! Continue executing ALL remaining steps until the task is 100% done."
+        );
+        continue;
+      }
+
+      // Check -1 (0 ms): if the model's own subtask checklist still has unfinished items, reject done!
+      const unfinishedSubtasks = subtasks.filter((s) => s.status !== "done");
+      if (unfinishedSubtasks.length > 0 && stepNum < maxSteps) {
+        const nextRemaining = unfinishedSubtasks[0];
+        nextRemaining.status = "active";
+        feedbackQueue.push(
+          `You still have ${unfinishedSubtasks.length} unfinished subtask(s) (next: #${nextRemaining.id} "${nextRemaining.title}"). Complete all remaining subtasks and emit \`task done ${nextRemaining.id}\` before emitting \`done\`!`
+        );
+        continue;
+      }
+
       // Check 0 (0 ms — Freefall loop.py #624): done after an unchanged action is NOT done!
       if (turnActionCount > 0 && !turnChangedScreen && stepNum < maxSteps) {
         feedbackQueue.push(
@@ -1717,15 +2262,19 @@ export async function runVisualDesktopTask(opts: {
           beforeHash: shot.hash,
           waitMs: 1200,
           waitForChange: true,
-          shouldAbort: () => Boolean(globalVisualAbort.__ricoVisualTaskAbort || opts.shouldAbort?.()),
-          isStale: () => brain.isRevisionStale(turnRevision),
+          boundHwnd: isBgWindow ? opts.boundHwnd : undefined,
+          shouldAbort: isAborted,
+          isStale: () => !isBgWindow && brain.isRevisionStale(turnRevision),
         });
         consecutiveNoChange = 0;
         continue;
       }
 
       // Check 2 (~280 ms `gemini-decision-2`): check `is_loading` + `step_done` on a fresh frame!
-      const freshShot = await captureOsScreenViaBridge({ maxWidth: 1024, force: true });
+      const freshShot =
+        isBgWindow && opts.boundHwnd
+          ? await captureWindowOsViaBridge({ hwnd: opts.boundHwnd, maxWidth: 1024 })
+          : await captureOsScreenViaBridge({ maxWidth: 1024, force: true });
       const verifyFrame = freshShot?.ok && freshShot.base64 ? freshShot : shot;
       const sameHashRepeat =
         verifyFrame.hash === lastVerifierRejectedHash ? verifierRejectionsOnSameHash : 0;
@@ -1768,8 +2317,9 @@ export async function runVisualDesktopTask(opts: {
             await waitForPageLoadOrSettle({
               beforeHash: verifyFrame.hash,
               isNavigation: true,
-              shouldAbort: () => Boolean(globalVisualAbort.__ricoVisualTaskAbort || opts.shouldAbort?.()),
-              isStale: () => brain.isRevisionStale(turnRevision),
+              boundHwnd: isBgWindow ? opts.boundHwnd : undefined,
+              shouldAbort: isAborted,
+              isStale: () => !isBgWindow && brain.isRevisionStale(turnRevision),
             });
           }
           consecutiveNoChange = 0;

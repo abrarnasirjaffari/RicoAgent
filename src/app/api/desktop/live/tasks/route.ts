@@ -66,6 +66,9 @@ interface TaskActionPayload {
   taskId?: string;
   windowTitle?: string;
   maxSteps?: number;
+  preferBackgroundWindow?: boolean;
+  deepMode?: boolean;
+  guideMode?: boolean;
 }
 
 export async function POST(req: NextRequest) {
@@ -87,6 +90,9 @@ export async function POST(req: NextRequest) {
           url: body.url,
           windowTitle: body.windowTitle,
           maxSteps: body.maxSteps,
+          preferBackgroundWindow: body.preferBackgroundWindow,
+          deepMode: body.deepMode,
+          guideMode: body.guideMode,
         });
         return NextResponse.json({
           ok: true,

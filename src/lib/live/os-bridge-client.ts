@@ -71,6 +71,33 @@ export interface OsBridgeBackgroundResult {
   message: string;
 }
 
+export interface OsBridgeBackgroundRawResult {
+  ok: boolean;
+  mode: string;
+  action: string;
+  hwnd: number;
+  needs_drive_mode: boolean;
+  message: string;
+}
+
+export interface OsBridgeWindowCaptureResult {
+  ok: boolean;
+  backend: string;
+  hwnd: number;
+  window_x: number;
+  window_y: number;
+  window_width: number;
+  window_height: number;
+  width: number;
+  height: number;
+  hash: string;
+  mime_type: string;
+  base64: string | null;
+  byte_size: number;
+  capture_ms: number;
+  error: string | null;
+}
+
 export interface OsBridgeDriveResult {
   ok: boolean;
   action: string;
@@ -240,6 +267,59 @@ export async function backgroundTypeOsViaBridge(opts: {
   return requestOsBridge<OsBridgeBackgroundResult>("/uia/type", "POST", opts);
 }
 
+export async function backgroundFocusUiaOsViaBridge(opts: {
+  target: string;
+  hwnd?: number;
+  title?: string;
+}): Promise<OsBridgeBackgroundResult | null> {
+  return requestOsBridge<OsBridgeBackgroundResult>("/uia/focus", "POST", opts);
+}
+
+export async function backgroundPointClickOsViaBridge(opts: {
+  hwnd: number;
+  x: number;
+  y: number;
+  normalized?: boolean;
+  button?: "left" | "right" | "double";
+}): Promise<OsBridgeBackgroundRawResult | null> {
+  return requestOsBridge<OsBridgeBackgroundRawResult>("/bg/click", "POST", opts);
+}
+
+export async function backgroundScrollOsViaBridge(opts: {
+  hwnd: number;
+  x?: number;
+  y?: number;
+  normalized?: boolean;
+  deltaY: number;
+}): Promise<OsBridgeBackgroundRawResult | null> {
+  return requestOsBridge<OsBridgeBackgroundRawResult>("/bg/scroll", "POST", opts);
+}
+
+export async function backgroundTypeRawOsViaBridge(opts: {
+  hwnd: number;
+  text: string;
+  pressEnter?: boolean;
+}): Promise<OsBridgeBackgroundRawResult | null> {
+  return requestOsBridge<OsBridgeBackgroundRawResult>("/bg/type", "POST", opts);
+}
+
+export async function backgroundKeyOsViaBridge(opts: {
+  hwnd: number;
+  key: string;
+}): Promise<OsBridgeBackgroundRawResult | null> {
+  return requestOsBridge<OsBridgeBackgroundRawResult>("/bg/key", "POST", opts);
+}
+
+export async function captureWindowOsViaBridge(opts: {
+  hwnd: number;
+  maxWidth?: number;
+}): Promise<OsBridgeWindowCaptureResult | null> {
+  return requestOsBridge<OsBridgeWindowCaptureResult>("/capture/window", "POST", {
+    hwnd: opts.hwnd,
+    maxWidth: opts.maxWidth ?? 960,
+  });
+}
+
 export async function driveClickOsViaBridge(opts: {
   x: number;
   y: number;
@@ -366,6 +446,17 @@ export async function setOverlayCaptureVisibilityViaBridge(
     "/overlay/capture-visibility",
     "POST",
     { excluded }
+  );
+}
+
+export async function drawOverlayOsViaBridge(
+  payload: Record<string, unknown>
+): Promise<{ ok: boolean; error?: string } | null> {
+  return requestOsBridge<{ ok: boolean; error?: string }>(
+    "/overlay/draw",
+    "POST",
+    payload,
+    2000
   );
 }
 

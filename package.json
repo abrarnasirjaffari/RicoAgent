@@ -33,6 +33,7 @@
     "test:browser": "tsx src/lib/browser/test.ts",
     "test:browser-v2": "tsx src/lib/browser/semantic-v2.test.ts",
     "test:live": "tsx src/lib/live/test.ts",
+    "test:computer-use": "tsx --env-file=.env.local src/lib/live/test-computer-use.ts",
     "test:live-extension": "tsx src/lib/live/test-extension-bridge.ts",
     "test:planner": "tsx --env-file=.env.local src/lib/live/test-planner.ts",
     "test:task6": "tsx --env-file=.env.local src/lib/live/test-task6.ts",

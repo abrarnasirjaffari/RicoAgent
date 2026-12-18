@@ -16,6 +16,7 @@ import {
   launchChromeWithExtensionViaBridge,
   launchOsAppViaBridge,
   readOsUiaTreeViaBridge,
+  resumeOsEngineViaBridge,
   stopOsEngineViaBridge,
   type OsBridgeUiaNode,
 } from "./os-bridge-client";
@@ -666,6 +667,9 @@ class ContinuousStreamingPlanner {
     this.extensionConnected = extBridge.getStatus().connected;
     const osHealth = await getOsBridgeHealth();
     this.osBridgeAvailable = Boolean(osHealth?.ok);
+    if (this.osBridgeAvailable) {
+      await resumeOsEngineViaBridge();
+    }
 
     // Launch background async execution (non-blocking for live polling + steering!)
     void this.executePlanLoop(opts);

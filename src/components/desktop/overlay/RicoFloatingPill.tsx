@@ -5,6 +5,7 @@ import Image from "next/image";
 import {
   ArrowUp,
   Check,
+  Copy,
   Eraser,
   ExternalLink,
   Keyboard,
@@ -21,17 +22,27 @@ import {
 } from "lucide-react";
 import type { LiveControlSessionSnapshot } from "@/lib/live/types";
 import type { ManagedTaskSnapshot } from "@/lib/live/task-hub";
+import {
+  classifySteeringVsNewTask,
+  isMultiStepCompoundGoal,
+  parseTeachCommand,
+  splitCompoundParallelGoal,
+  splitMultiTasks,
+} from "@/lib/live/user-intent-guard";
 import { useGeminiLiveVoice } from "@/components/desktop/useGeminiLiveVoice";
 import { isTauriDesktopRuntime } from "@/components/desktop/vaultClient";
 import {
   executeDirectOsAction,
+  isContinuousScrollActive,
   osCaptureScreen,
+  osDrivePaste,
   osGetActiveWindow,
   osGetStatus,
   osListWindows,
   osSetCursorSpeed,
   osTriggerEmergencyStop,
   parseDirectOsActionCommand,
+  stopContinuousScroll,
   type DesktopWindowInfo,
   type OsCursorSpeed,
 } from "./osControlClient";
@@ -103,27 +114,9 @@ function looksLikeVisualScreenEditGoal(text: string): boolean {
 }
 
 function isLongOrContinuousPrompt(text: string): boolean {
-  return /\b(play|keep\s+playing|keep\s+going|continue|don'?t\s+stop|until|ludo|chess|game|rounds?|turns?|dice|all\s+slides|full\s+presentation|entire\s+deck|complete\s+(?:the\s+)?(?:whole|entire|full)|end\s+to\s+end|apply\s+to|fill\s+(?:out\s+)?(?:all|the\s+entire)|organize\s+all)\b/i.test(
+  return /\b(play|keep\s+playing|keep\s+going|continue|don'?t\s+stop|until|ludo|chess|game|rounds?|turns?|dice|all\s+slides|full\s+presentation|entire\s+deck|create\s+(?:a\s+)?(?:doc|document|report|presentation|deck|design|spreadsheet)|make\s+(?:a\s+)?(?:doc|document|report|presentation|deck|design)|build\s+(?:a\s+)?(?:doc|presentation|deck|report)|complete\s+(?:the\s+)?(?:whole|entire|full)|end\s+to\s+end|apply\s+to|fill\s+(?:out\s+)?(?:all|the\s+entire)|organize\s+all)\b/i.test(
     text
   );
-}
-
-function looksLikeMultiStepPlanGoal(text: string): boolean {
-  const clean = text.trim();
-  if (/\bwhats\s?app\b/i.test(clean) && /\b(message|write|send|text|say)\b/i.test(clean)) {
-    return true;
-  }
-  // Only route Canva to template-search planner when user EXPLICITLY asks to search/browse templates;
-  // all blank creation, slide building, and Canva Docs styling flows directly into the Unified Live Brain!
-  if (
-    /\bcanva\b/i.test(clean) &&
-    /\b(template|templates)\b/i.test(clean) &&
-    /\b(search|find|browse|look\s+for)\b/i.test(clean) &&
-    !/\b(from\s+scratch|blank|empty|no\s+template|without\s+template)\b/i.test(clean)
-  ) {
-    return true;
-  }
-  return false;
 }
 
 export function RicoFloatingPill() {
@@ -142,6 +135,12 @@ export function RicoFloatingPill() {
   const [cursorSpeed, setCursorSpeed] = useState<OsCursorSpeed>("turbo");
   const [showMoreMenu, setShowMoreMenu] = useState(false);
   const [showAppNotes, setShowAppNotes] = useState(false);
+  const [showTeachPanel, setShowTeachPanel] = useState(false);
+  const [taughtSkills, setTaughtSkills] = useState<
+    Array<{ id: string; title: string; app: string; instructions: string }>
+  >([]);
+  const [teachAppDraft, setTeachAppDraft] = useState("Canva");
+  const [teachDraft, setTeachDraft] = useState("");
   const [appNotesMap, setAppNotesMap] = useState<
     Record<string, { app: string; instructions: string }>
   >({});
@@ -172,6 +171,8 @@ export function RicoFloatingPill() {
   const burstSignalRef = useRef({ micLevel: 0, activeTasks: 0 });
   const [answerHovered, setAnswerHovered] = useState(false);
 
+  const lastRadarHashRef = useRef<string>("");
+
   const refreshDesktopContext = useCallback(
     async (opts?: { forceFrame?: boolean; knownActive?: DesktopWindowInfo | null }) => {
       if (opts?.knownActive) {
@@ -182,12 +183,11 @@ export function RicoFloatingPill() {
         opts?.knownActive ? Promise.resolve(opts.knownActive) : osGetActiveWindow().catch(() => null),
         osCaptureScreen({ maxWidth: 960, force: Boolean(opts?.forceFrame) }).catch(() => null),
       ]);
+      const resolvedActive =
+        aw ?? (wins.length > 0 ? wins.find((w) => w.is_foreground) ?? wins[0] : null);
       if (wins.length > 0) setOpenWindows(wins);
-      if (aw) {
-        setActiveWindow(aw);
-      } else if (wins.length > 0) {
-        setActiveWindow(wins.find((w) => w.is_foreground) ?? wins[0]);
-      }
+      if (resolvedActive) setActiveWindow(resolvedActive);
+
       if (shot?.ok && shot.base64) {
         setLiveDesktopFrame({
           base64: shot.base64,
@@ -195,6 +195,26 @@ export function RicoFloatingPill() {
           screenWidth: shot.screen_width || 1920,
           screenHeight: shot.screen_height || 1080,
         });
+
+        // PROACTIVE MILLISECOND SCREEN RADAR:
+        // Whenever the screen hash changes while Rico is active, pre-index all visible
+        // buttons, game Play/Start controls, DOM & UIA controls IN ADVANCE in the background
+        // so saying "click play" hits the cache in < 1 ms and clicks dead-center immediately!
+        if (shot.hash && shot.hash !== lastRadarHashRef.current) {
+          lastRadarHashRef.current = shot.hash;
+          void fetch("/api/desktop/live/radar", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              hash: shot.hash,
+              base64: shot.base64,
+              screenWidth: shot.screen_width || 1920,
+              screenHeight: shot.screen_height || 1080,
+              windowTitle: resolvedActive?.title || "",
+              processName: resolvedActive?.process_name || "",
+            }),
+          }).catch(() => {});
+        }
       }
     },
     []
@@ -250,6 +270,9 @@ export function RicoFloatingPill() {
       ? { width: liveDesktopFrame.screenWidth, height: liveDesktopFrame.screenHeight }
       : null,
     extensionConnected,
+    hasActiveScreenTask: managedTasks.some(
+      (t) => t.lane === "screen" && t.status === "running"
+    ),
     onUserTranscript: (spoken) => {
       setHeardText(spoken);
       setAnswerText(null);
@@ -297,7 +320,10 @@ export function RicoFloatingPill() {
     pauseListening,
     resumeListening,
     warmUpToken,
+    sendSilentNote,
   } = liveVoice;
+  const sendSilentNoteRef = useRef(sendSilentNote);
+  sendSilentNoteRef.current = sendSilentNote;
 
   // Pre-warm a 1-slot ephemeral token on mount so first Ctrl+Space connects in < 2 ms!
   useEffect(() => {
@@ -345,6 +371,7 @@ export function RicoFloatingPill() {
             setPillVisible(true);
             setShowMoreMenu(false);
             setShowAppNotes(false);
+            setShowTeachPanel(false);
             setTypingMode(false);
             setHeardText(null);
             void refreshDesktopContext({
@@ -357,6 +384,7 @@ export function RicoFloatingPill() {
             pauseListening();
             setShowMoreMenu(false);
             setShowAppNotes(false);
+            setShowTeachPanel(false);
           }
         });
 
@@ -399,24 +427,29 @@ export function RicoFloatingPill() {
     };
   }, [disconnectVoice, pauseListening, refreshDesktopContext, resumeListening]);
 
-  // Adaptive Burst FPS desktop watcher (2.5 FPS for 3.5s after any action/speech, 1 FPS idle,
-  // always change-gated at 6 ms DXGI cost!) so Rico is genuinely watching in real time like Skydive!
+  // Continuous Always-Watching Live Screen + Proactive Radar Loop:
+  // Polls change-gated DXGI every 250 ms (only ~0-6 ms when unchanged!) the ENTIRE time
+  // the pill is visible so Gemini Live ALWAYS sees your live screen in real time and
+  // Live Screen Radar pre-indexes clickable buttons in advance before you even speak!
   useEffect(() => {
     if (!pillVisible) return;
-    if (liveVoice.status !== "connected" && liveVoice.status !== "speaking") return;
     let cancelled = false;
     let timer: number | null = null;
+    let lastForcedAt = Date.now();
     void refreshDesktopContext({ forceFrame: true });
     const schedule = () => {
       if (cancelled) return;
       const inBurst =
-        Date.now() - lastToolResultAtRef.current < 3500 ||
-        burstSignalRef.current.micLevel > 0.03 ||
+        Date.now() - lastToolResultAtRef.current < 4500 ||
+        burstSignalRef.current.micLevel > 0.015 ||
         burstSignalRef.current.activeTasks > 0;
-      const delayMs = inBurst ? 400 : 1000;
+      const delayMs = inBurst ? 240 : 420;
       timer = window.setTimeout(async () => {
         if (cancelled) return;
-        await refreshDesktopContext({ forceFrame: false });
+        const now = Date.now();
+        const shouldForceRefresh = now - lastForcedAt >= 2500;
+        if (shouldForceRefresh) lastForcedAt = now;
+        await refreshDesktopContext({ forceFrame: shouldForceRefresh });
         schedule();
       }, delayMs);
     };
@@ -425,7 +458,7 @@ export function RicoFloatingPill() {
       cancelled = true;
       if (timer !== null) window.clearTimeout(timer);
     };
-  }, [liveVoice.status, pillVisible, refreshDesktopContext]);
+  }, [pillVisible, refreshDesktopContext]);
 
   // Focus text input automatically whenever typing mode opens
   useEffect(() => {
@@ -489,7 +522,7 @@ export function RicoFloatingPill() {
 
       if (p.status === "running") {
         setStatus("acting");
-        setStepSummary(`Step ${p.currentStep}/${p.maxSteps} · ${p.lastMessage}`);
+        setStepSummary("Working…");
       } else if (p.status === "paused_message" && p.pendingMessage) {
         setPlanRunning(false);
         setPendingMessage(p.pendingMessage);
@@ -586,6 +619,29 @@ export function RicoFloatingPill() {
     };
   }, [showAppNotes, selectedNoteApp]);
 
+  // Load user-taught rules & workflows when Teach panel opens
+  useEffect(() => {
+    if (!showTeachPanel) return;
+    let cancelled = false;
+    void fetch("/api/desktop/teach", { cache: "no-store" })
+      .then((r) => (r.ok ? r.json() : null))
+      .then(
+        (
+          data: {
+            skills?: Array<{ id: string; title: string; app: string; instructions: string }>;
+          } | null
+        ) => {
+          if (!cancelled && data?.skills) {
+            setTaughtSkills(data.skills);
+          }
+        }
+      )
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [showTeachPanel]);
+
   // Auto-collapse short confirmation toasts back to the sleek compact pill after 4.5s
   // (pauses while hovering, never auto-dismisses errors or long multi-sentence answers)
   useEffect(() => {
@@ -600,6 +656,7 @@ export function RicoFloatingPill() {
 
   // Subscribe to Rico's Real-Time Parallel Multi-Task Hub via SSE (0 ms lag!)
   const prevTaskStatusRef = useRef<Record<string, string>>({});
+  const [copiedTaskId, setCopiedTaskId] = useState<string | null>(null);
   useEffect(() => {
     const es = new EventSource("/api/desktop/live/tasks?stream=1");
     es.onmessage = (ev) => {
@@ -612,16 +669,30 @@ export function RicoFloatingPill() {
         const list = snap.tasks ?? [];
         setManagedTasks(list);
 
-        // Surface freshly completed/errored task summaries automatically
+        // Surface freshly completed/errored task summaries automatically & notify Live Voice silently!
         for (const t of list) {
           const prev = prevTaskStatusRef.current[t.id];
           if (
             (prev === "running" || prev === "queued") &&
-            (t.status === "completed" || t.status === "error") &&
+            (t.status === "completed" || t.status === "error" || t.status === "stopped") &&
             t.resultSummary
           ) {
-            setAnswerText(t.resultSummary);
-            setStatus(t.status === "error" ? "error" : "idle");
+            const anyScreenStillRunning = list.some(
+              (other) => other.id !== t.id && other.lane === "screen" && other.status === "running"
+            );
+            // If a foreground screen task is still running while a background task finished,
+            // keep the completed background card in the Multi-Task Stack (with Copy/Paste)
+            // instead of hijacking the screen task's live status card!
+            if (
+              !(anyScreenStillRunning && t.lane === "background") &&
+              (t.status !== "stopped" || /yielded|halted|blocked/i.test(t.resultSummary))
+            ) {
+              setAnswerText(t.resultSummary);
+              setStatus(t.status === "error" ? "error" : "idle");
+            }
+            sendSilentNoteRef.current(
+              `[Rico note — status only, do NOT start new actions unless asked]: Task "${t.title}" (${t.status}): ${t.resultSummary}`
+            );
           }
           prevTaskStatusRef.current[t.id] = t.status;
         }
@@ -637,6 +708,21 @@ export function RicoFloatingPill() {
   const activeManagedTasks = managedTasks.filter(
     (t) => t.status === "running" || t.status === "queued"
   );
+  const completedBgTasks = managedTasks
+    .filter(
+      (t) =>
+        (t.lane === "background" || t.lane === "bg_window" || t.lane === "chrome_tab") &&
+        (t.status === "completed" || t.status === "error") &&
+        Boolean(t.resultSummary)
+    )
+    .slice(-2);
+  // Keep the pill ultra-sleek & unobtrusive during a single foreground task:
+  // ONLY expand the Multi-Task Stack when 2+ tasks are running/queued OR a parallel background
+  // result is ready to Copy/Paste (never block the user's app with single-task step spam!).
+  const shouldShowTaskStack = activeManagedTasks.length > 1 || completedBgTasks.length > 0;
+  const visibleTaskCards = shouldShowTaskStack
+    ? [...activeManagedTasks, ...completedBgTasks]
+    : [];
   burstSignalRef.current = {
     micLevel: liveVoice.micLevel,
     activeTasks: activeManagedTasks.length,
@@ -644,11 +730,12 @@ export function RicoFloatingPill() {
 
   // Dynamically size & keep the native Tauri pill window compact and centered
   useEffect(() => {
-    const hasTaskStack = activeManagedTasks.length > 0;
+    const hasTaskStack = visibleTaskCards.length > 0;
     const needsWide =
       typingMode ||
       showMoreMenu ||
       showAppNotes ||
+      showTeachPanel ||
       hasTaskStack ||
       Boolean(pendingApproval) ||
       Boolean(pendingMessage) ||
@@ -661,36 +748,37 @@ export function RicoFloatingPill() {
       targetHeight = 224;
     } else if (pendingMessage) {
       targetHeight = 198;
+    } else if (showTeachPanel) {
+      targetHeight = Math.min(340, 210 + Math.min(3, taughtSkills.length) * 34);
     } else if (showAppNotes) {
       targetHeight = 244;
     } else if (showMoreMenu) {
       targetHeight = 226;
     } else if (answerText) {
       const lines = Math.min(5, Math.ceil(answerText.length / 60));
-      targetHeight = 148 + lines * 18 + (hasTaskStack ? Math.min(3, activeManagedTasks.length) * 38 + 20 : 0);
+      targetHeight = 148 + lines * 18 + (hasTaskStack ? Math.min(3, visibleTaskCards.length) * 38 + 18 : 0);
     } else if (hasTaskStack) {
-      targetHeight = 96 + Math.min(4, activeManagedTasks.length) * 38;
+      targetHeight = 92 + Math.min(4, visibleTaskCards.length) * 38;
     } else if (liveVoice.error && !typingMode) {
       targetHeight = 122;
-    } else if (stepSummary && status !== "idle") {
-      targetHeight = 112;
     }
 
     void resizeOverlayPill(targetWidth, targetHeight);
   }, [
-    activeManagedTasks.length,
+    visibleTaskCards.length,
     answerText,
     liveVoice.error,
     pendingApproval,
     pendingMessage,
     showAppNotes,
     showMoreMenu,
-    status,
-    stepSummary,
+    showTeachPanel,
+    taughtSkills.length,
     typingMode,
   ]);
 
   const handleEmergencyStop = useCallback(() => {
+    stopContinuousScroll();
     setPlanRunning(false);
     setStatus("idle");
     setStepSummary(null);
@@ -743,6 +831,7 @@ export function RicoFloatingPill() {
     pauseListening();
     setShowMoreMenu(false);
     setShowAppNotes(false);
+    setShowTeachPanel(false);
     void hideLiveOverlay();
   }, [pauseListening]);
 
@@ -768,6 +857,8 @@ export function RicoFloatingPill() {
         lastEscRef.current = now;
         if (showMoreMenu) {
           setShowMoreMenu(false);
+        } else if (showTeachPanel) {
+          setShowTeachPanel(false);
         } else if (showAppNotes) {
           setShowAppNotes(false);
         } else if (typingMode && !input.trim()) {
@@ -795,7 +886,7 @@ export function RicoFloatingPill() {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [handleEmergencyStop, handleToggleVoice, input, showAppNotes, showMoreMenu, typingMode]);
+  }, [handleEmergencyStop, handleToggleVoice, input, showAppNotes, showMoreMenu, showTeachPanel, typingMode]);
 
   const handleDock = (nextDock: OverlayDockPosition) => {
     setDock(nextDock);
@@ -823,10 +914,61 @@ export function RicoFloatingPill() {
     }
 
     setInput("");
+    setTypingMode(false);
+    inputRef.current?.blur();
     setHeardText(text);
     setShowMoreMenu(false);
+    setShowAppNotes(false);
+    setShowTeachPanel(false);
     setPendingApproval(null);
     const t0 = performance.now();
+
+    // Instant stop for continuous scroll or running tasks when user types "stop" / "stop scrolling"
+    if (/^(?:stop(?:\s+scrolling|\s+everything|\s+all)?|halt)$/i.test(text)) {
+      if (isContinuousScrollActive()) {
+        stopContinuousScroll();
+        setAnswerText("Stopped scrolling.");
+        setStatus("idle");
+        return;
+      }
+      handleEmergencyStop();
+      return;
+    }
+
+    // Natural Teach Command ("Remember for Canva: ...", "Teach Rico: ...")
+    const parsedTeach = parseTeachCommand(text, activeWindow?.title);
+    if (parsedTeach) {
+      try {
+        const res = await fetch("/api/desktop/teach", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            action: "save",
+            app: parsedTeach.app,
+            title: parsedTeach.title,
+            triggers: parsedTeach.triggers,
+            instructions: parsedTeach.instructions,
+            source: "user_taught",
+          }),
+        });
+        const data = (await res.json().catch(() => ({}))) as {
+          ok?: boolean;
+          skill?: { app: string; title: string };
+          error?: string;
+        };
+        setLatencyMs(Math.round(performance.now() - t0));
+        setAnswerText(
+          data.ok
+            ? `Learned (${data.skill?.app || parsedTeach.app}): ${data.skill?.title || parsedTeach.title}`
+            : data.error || "Could not save rule."
+        );
+        setStatus(data.ok ? "idle" : "error");
+      } catch {
+        setStatus("error");
+        setAnswerText("Could not save taught rule.");
+      }
+      return;
+    }
 
     if (mode === "guide") {
       setStatus("guiding");
@@ -967,13 +1109,29 @@ export function RicoFloatingPill() {
     }
 
     // Act Mode: 0 ms Local OS & Active-Browser-Profile Router
-    // Handles "in this profile open new tab", "close tab", "go back", "scroll down",
-    // "open chrome", "open youtube.com" directly in < 25 ms — NEVER spawning Playwright Chrome!
-    const directAction = parseDirectOsActionCommand(text, {
-      activeWindow,
-      openWindows,
-      extensionConnected,
-    });
+    // Handles single 1-step commands ("in this profile open new tab", "close tab", "go back",
+    // "scroll down", "keep scrolling", "open chrome") — NEVER hijacks multi-task prompts or
+    // rips focus away from an already-running foreground screen task!
+    const multiSplit = splitMultiTasks(text);
+    const hasRunningScreenNow = activeManagedTasks.some(
+      (t) => t.lane === "screen" && t.status === "running"
+    );
+    const isCompoundGoal = isMultiStepCompoundGoal(text) || Boolean(multiSplit);
+    const rawDirectAction = isCompoundGoal
+      ? null
+      : parseDirectOsActionCommand(text, {
+          activeWindow,
+          openWindows,
+          extensionConnected,
+        });
+    const directAction =
+      hasRunningScreenNow &&
+      rawDirectAction &&
+      rawDirectAction.kind !== "continuous_scroll" &&
+      rawDirectAction.kind !== "scroll" &&
+      rawDirectAction.kind !== "window_action"
+        ? null
+        : rawDirectAction;
     if (directAction) {
       setStatus("acting");
       setStepSummary(directAction.summary);
@@ -989,14 +1147,54 @@ export function RicoFloatingPill() {
       return;
     }
 
-    // Compound True Parallel Multi-Tasking: "<screen task> while <background task>" OR
-    // "<screen task> and in the background <background task>" -> launch BOTH concurrently!
-    const dualTaskMatch = text.match(
-      /^(.+?)\s+(?:and\s+)?(?:in\s+the\s+background|in\s+parallel|while\s+(?:also\s+)?(?:you\s+)?|meanwhile[,\s]+)(.+)$/i
-    );
-    if (dualTaskMatch && dualTaskMatch[1].trim().length >= 4 && dualTaskMatch[2].trim().length >= 4) {
-      const screenGoal = dualTaskMatch[1].trim();
-      const bgGoal = dualTaskMatch[2].trim();
+    // Universal Multi-Tasking Dispatch:
+    // - Launches ALL parallel background lookups/research simultaneously (up to 4 concurrent workers!)
+    // - Launches/queues ALL screen tasks cleanly so they never fight over the mouse!
+    if (multiSplit && multiSplit.screenTasks.length + multiSplit.backgroundTasks.length >= 2) {
+      setStatus("idle");
+      setAnswerText(null);
+      try {
+        const dispatches: Array<Promise<Response>> = [
+          ...multiSplit.backgroundTasks.map((bgGoal) =>
+            fetch("/api/desktop/live/tasks", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                action: "start",
+                kind: "background",
+                goal: bgGoal,
+              }),
+            })
+          ),
+          ...multiSplit.screenTasks.map((scGoal) =>
+            fetch("/api/desktop/live/tasks", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                action: "start",
+                kind: "visual",
+                goal: scGoal,
+                maxSteps: isLongOrContinuousPrompt(scGoal) ? 2500 : 400,
+                windowTitle: activeWindow?.title,
+              }),
+            })
+          ),
+        ];
+        await Promise.all(dispatches);
+        setLatencyMs(Math.round(performance.now() - t0));
+        setCostLabel(
+          `${multiSplit.screenTasks.length + multiSplit.backgroundTasks.length} Tasks`
+        );
+      } catch {
+        setStatus("error");
+        setAnswerText("Could not start parallel tasks.");
+      }
+      return;
+    }
+
+    // Compound True Parallel Multi-Tasking fallback
+    const dualTask = splitCompoundParallelGoal(text);
+    if (dualTask) {
       setStatus("idle");
       setAnswerText(null);
       try {
@@ -1007,8 +1205,8 @@ export function RicoFloatingPill() {
             body: JSON.stringify({
               action: "start",
               kind: "visual",
-              goal: screenGoal,
-              maxSteps: isLongOrContinuousPrompt(screenGoal) ? 1000 : 150,
+              goal: dualTask.screenGoal,
+              maxSteps: isLongOrContinuousPrompt(dualTask.screenGoal) ? 2500 : 400,
               windowTitle: activeWindow?.title,
             }),
           }),
@@ -1018,7 +1216,7 @@ export function RicoFloatingPill() {
             body: JSON.stringify({
               action: "start",
               kind: "background",
-              goal: bgGoal,
+              goal: dualTask.backgroundGoal,
             }),
           }),
         ]);
@@ -1061,35 +1259,52 @@ export function RicoFloatingPill() {
       return;
     }
 
-    // Live Mid-Task Steering ONLY when the user's message is actually a steering correction
-    // (NOT a brand-new parallel/queued task — fixing real multi-tasking in the Floating Pill!)
+    // When a screen task is already running: steer, run in parallel in silent RICO-Browser,
+    // or queue cleanly on the screen lane (NEVER hijack new tasks or fight over the mouse!).
     const runningVisualTask = activeManagedTasks.find(
       (t) => t.lane === "screen" && t.status === "running"
     );
-    const looksLikeSteering =
-      /^(?:actually|instead|change|make\s+it|use\s+|no[,\s]|not\s+that|faster|slower|wait|skip|try\s+|keep\s+playing|keep\s+going|continue|stop\s+doing)/i.test(
-        text
-      );
-    if (runningVisualTask && looksLikeSteering) {
-      setStepSummary(`Steering: “${text}”…`);
-      try {
-        await fetch("/api/desktop/live/tasks", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            action: "steer",
-            instruction: text,
-            taskId: runningVisualTask.id,
-          }),
-        });
-      } catch {
-        // ignore steer error
+    if (runningVisualTask) {
+      const route = classifySteeringVsNewTask(text, true);
+      if (route === "steer") {
+        setStepSummary(`Steering: “${text}”…`);
+        try {
+          await fetch("/api/desktop/live/tasks", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              action: "steer",
+              instruction: text,
+              taskId: runningVisualTask.id,
+            }),
+          });
+        } catch {
+          // ignore steer error
+        }
+        return;
       }
-      return;
-    }
-    // If a visual task IS already running and user typed a research/draft/non-UI task,
-    // immediately run it IN PARALLEL in the background lane while the screen task keeps going!
-    if (runningVisualTask && !looksLikeBrowserOrActionGoal(text)) {
+
+      if (route === "parallel_bg") {
+        setStatus("idle");
+        try {
+          await fetch("/api/desktop/live/tasks", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              action: "start",
+              kind: "background",
+              goal: text,
+            }),
+          });
+          setLatencyMs(Math.round(performance.now() - t0));
+          setCostLabel("Parallel BG");
+        } catch {
+          // ignore
+        }
+        return;
+      }
+
+      // route === "queue_screen" -> queue cleanly in TaskHub!
       setStatus("idle");
       try {
         await fetch("/api/desktop/live/tasks", {
@@ -1097,18 +1312,42 @@ export function RicoFloatingPill() {
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
             action: "start",
-            kind: "background",
+            kind: "visual",
             goal: text,
+            maxSteps: isLongOrContinuousPrompt(text) ? 2500 : 400,
+            windowTitle: activeWindow?.title,
           }),
         });
-        setCostLabel("Parallel BG");
+        setLatencyMs(Math.round(performance.now() - t0));
+        setCostLabel("Queued Screen");
       } catch {
-        // ignore
+        setStatus("error");
+        setAnswerText("Could not queue next screen task.");
       }
       return;
     }
 
     if (planRunning || pendingMessage) {
+      const planRoute = classifySteeringVsNewTask(text, true);
+      if (planRoute === "parallel_bg") {
+        setStatus("idle");
+        try {
+          await fetch("/api/desktop/live/tasks", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              action: "start",
+              kind: "background",
+              goal: text,
+            }),
+          });
+          setLatencyMs(Math.round(performance.now() - t0));
+          setCostLabel("Parallel BG");
+        } catch {
+          // ignore
+        }
+        return;
+      }
       setStepSummary(`Steering: “${text}”…`);
       try {
         const res = await fetch("/api/desktop/live/plan", {
@@ -1135,47 +1374,54 @@ export function RicoFloatingPill() {
       return;
     }
 
-    // Multi-step Whole-PC + Real Chrome Streaming Planner
-    if (looksLikeMultiStepPlanGoal(text)) {
+    // Fast Millisecond Single-Button Click ("click play", "click start", "click sign in")
+    // Hits the proactive Live Screen Radar cache in < 1 ms (clicks dead-center in ~25 ms!)
+    const quickClickMatch = !isCompoundGoal
+      ? text.match(/^(?:click|press|tap|hit)\s+(?:on\s+)?(?:the\s+)?(.{2,48}?)(?:\s+button)?$/i)
+      : null;
+    if (
+      quickClickMatch &&
+      !/\b(and|then|ctrl|alt|shift|enter|escape|tab|space|key)\b/i.test(quickClickMatch[1])
+    ) {
+      const targetLabel = quickClickMatch[1].trim();
       setStatus("acting");
       setAnswerText(null);
-      setStepSummary(`Starting: “${text}”…`);
-      void emitOverlayDraw({
-        type: "drive_status",
-        active: true,
-        mode: extensionConnected ? "background" : "drive",
-        label: "Rico is working · Esc Esc to stop",
-      });
       try {
-        const res = await fetch("/api/desktop/live/plan", {
+        const res = await fetch("/api/desktop/live/visual-act", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
-            action: "start",
-            goal: text,
-            maxSteps: 25,
+            mode: "click_element",
+            target: targetLabel,
+            windowTitle: activeWindow?.title,
           }),
         });
-        if (res.ok) {
-          setPlanRunning(true);
-        } else {
-          setStatus("error");
-          setAnswerText("Could not start multi-step plan.");
-        }
+        const data = (await res.json().catch(() => ({}))) as {
+          ok?: boolean;
+          message?: string;
+        };
+        setLatencyMs(Math.round(performance.now() - t0));
+        setCostLabel("Screen Radar");
+        setStatus(data.ok ? "idle" : "error");
+        setAnswerText(data.message || (data.ok ? `Clicked ${targetLabel}.` : `Could not find ${targetLabel}.`));
+        void refreshDesktopContext({ forceFrame: true });
       } catch {
         setStatus("error");
-        setAnswerText("Could not connect to local streaming planner.");
+        setAnswerText(`Could not click ${targetLabel}.`);
       }
       return;
     }
 
-    // Visual Desktop & Active-Window Closed-Loop Agent (NON-BLOCKING Multi-Task Dispatch!)
-    // Dispatches immediately (< 10 ms) so you can keep typing/talking/running parallel tasks!
-    const shouldUseVisualLoop =
+    // ONE Unified Brain Path for ALL desktop, browser, and multi-step actions:
+    // - Single task -> uses the WHOLE screen/window at maximum speed (UIA `#N` + Chrome `@eN` + Vision + Turbo Drive)
+    // - Concurrent multi-task -> TaskHub automatically schedules separate open Windows apps (`bg_window`),
+    //   logged-in Chrome tabs (`chrome_tab`), and web research (`background`) in parallel!
+    const shouldAct =
+      isCompoundGoal ||
       looksLikeVisualScreenEditGoal(text) ||
-      (!extensionConnected && looksLikeBrowserOrActionGoal(text));
+      looksLikeBrowserOrActionGoal(text);
 
-    if (shouldUseVisualLoop) {
+    if (shouldAct) {
       setStatus("acting");
       setAnswerText(null);
       try {
@@ -1186,7 +1432,7 @@ export function RicoFloatingPill() {
             action: "start",
             kind: "visual",
             goal: text,
-            maxSteps: isLongOrContinuousPrompt(text) ? 1000 : 150,
+            maxSteps: isLongOrContinuousPrompt(text) ? 2500 : 400,
             windowTitle: activeWindow?.title,
           }),
         });
@@ -1197,10 +1443,10 @@ export function RicoFloatingPill() {
           error?: string;
         };
         setLatencyMs(Math.round(performance.now() - t0));
-        setCostLabel("Multi-Task");
+        setCostLabel("Unified Brain");
         if (!res.ok || !data.ok) {
           setStatus("error");
-          setAnswerText(data.error || "Could not start visual task.");
+          setAnswerText(data.error || "Could not start task.");
         } else {
           setStatus("idle");
           setStepSummary(null);
@@ -1209,124 +1455,15 @@ export function RicoFloatingPill() {
         setStatus("error");
         setStepSummary(null);
         setAnswerText(
-          err instanceof Error ? err.message : "Could not dispatch visual task."
+          err instanceof Error ? err.message : "Could not dispatch task."
         );
       }
       return;
     }
 
-    // Browser action vs Crisp Q&A
-    const shouldAct = looksLikeBrowserOrActionGoal(text);
-    setStatus(shouldAct ? "acting" : "thinking");
-    setStepSummary(shouldAct ? "Working in Chrome…" : "Thinking…");
-
-    if (shouldAct) {
-      void emitOverlayCommand({ action: "run_goal", goal: text, mode: "act" });
-      void emitOverlayDraw({
-        type: "drive_status",
-        active: true,
-        mode: extensionConnected ? "background" : "drive",
-        label: extensionConnected
-          ? "Rico Chrome Fast Lane · Your mouse stays free"
-          : "Rico Live Control · Esc Esc to stop",
-      });
-
-      try {
-        const res = await fetch("/api/desktop/live", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            action: "run",
-            goal: text,
-            maxSteps: 6,
-          }),
-        });
-        const data = (await res.json()) as {
-          ok?: boolean;
-          error?: string;
-          session?: LiveControlSessionSnapshot;
-        };
-
-        setLatencyMs(Math.round(performance.now() - t0));
-
-        if (typeof data.session?.extensionConnected === "boolean") {
-          setExtensionConnected(data.session.extensionConnected);
-        }
-        if (typeof data.session?.metrics?.totalCostUsd === "number") {
-          const c = data.session.metrics.totalCostUsd;
-          setCostLabel(c > 0 ? `$${c.toFixed(4)}` : "Free Tier");
-        }
-
-        const cursor = data.session?.cursor;
-        if (cursor && typeof cursor.x === "number" && typeof cursor.y === "number") {
-          void emitOverlayDraw({
-            type: "cursor_move",
-            x: cursor.x,
-            y: cursor.y,
-            label: cursor.label || "Rico",
-            state: cursor.action === "type" ? "typing" : "clicking",
-          });
-          if (cursor.action === "click") {
-            void emitOverlayDraw({
-              type: "click_ripple",
-              x: cursor.x,
-              y: cursor.y,
-              button: "left",
-              color: "blue",
-            });
-          }
-        }
-
-        if (data.session?.pendingApproval) {
-          const pa = data.session.pendingApproval;
-          setPendingApproval({
-            id: pa.id,
-            title: pa.title || pa.targetLabel || pa.operation || "Sensitive action",
-            detail:
-              pa.reason ||
-              "0 ms Safety Gate paused before executing this action.",
-            riskLevel:
-              pa.category === "sensitive_credential"
-                ? "credential"
-                : pa.category === "destructive_action"
-                  ? "destructive"
-                  : "financial",
-          });
-          setStatus("approval");
-          setStepSummary(null);
-          return;
-        }
-
-        const lastStep =
-          data.session?.steps && data.session.steps.length > 0
-            ? data.session.steps[data.session.steps.length - 1]
-            : null;
-
-        if (!res.ok || data.ok === false) {
-          setStatus("error");
-          setAnswerText(data.error || "Could not execute browser action.");
-        } else {
-          setStatus("idle");
-          setAnswerText(
-            data.session?.lastMessage ||
-              lastStep?.summary ||
-              (lastStep?.targetLabel
-                ? `Done: ${lastStep.operation} on ${lastStep.targetLabel}.`
-                : `Done: “${text}”.`)
-          );
-        }
-        setStepSummary(null);
-        void emitOverlayDraw({ type: "drive_status", active: false });
-      } catch (err) {
-        setStatus("error");
-        setStepSummary(null);
-        setAnswerText(
-          err instanceof Error ? err.message : "Live Control request failed."
-        );
-        void emitOverlayDraw({ type: "drive_status", active: false });
-      }
-      return;
-    }
+    // Pure question with no action -> Crisp SSE Q&A
+    setStatus("thinking");
+    setStepSummary("Thinking…");
 
     // Crisp Streaming Text-First Answer (SSE + MINIMAL thinking / Flash Lite -> ~250–400 ms TTFT)
     try {
@@ -1460,15 +1597,19 @@ export function RicoFloatingPill() {
   const themeStyle = ANSWER_THEME_STYLES[answerTheme];
   const activeTranscript = liveVoice.latestUserTranscript || heardText;
 
-  // Clean center label in compact Voice Mode
+  // Clean, calm center label in compact Voice Mode (NO noisy internal step logs!)
   const voiceCenterLabel = (() => {
     if (activeManagedTasks.length > 1) {
       return `${activeManagedTasks.length} tasks running · speak anytime`;
     }
     if (activeManagedTasks.length === 1) {
-      return activeManagedTasks[0].stepSummary || activeManagedTasks[0].title;
+      return `Working · ${activeManagedTasks[0].title}`;
     }
-    if (isActing && stepSummary) return stepSummary;
+    if (isActing) {
+      if (status === "guiding" && stepSummary) return stepSummary;
+      if (stepSummary?.startsWith("Steering:")) return stepSummary;
+      return "Working…";
+    }
     if (liveVoice.status === "connecting") return "Connecting mic…";
     if (liveVoice.status === "error") return "Mic unavailable · click to retry or type";
     if (liveVoice.isMuted && liveVoice.isConnected) return "Muted · click mic or type";
@@ -1487,7 +1628,7 @@ export function RicoFloatingPill() {
           typingMode ||
           showMoreMenu ||
           showAppNotes ||
-          activeManagedTasks.length > 0 ||
+          visibleTaskCards.length > 0 ||
           answerText ||
           pendingApproval ||
           pendingMessage
@@ -1722,57 +1863,119 @@ export function RicoFloatingPill() {
         </div>
       </form>
 
-      {/* Active Parallel Multi-Task Stack (Skydive-style non-blocking jobs) */}
-      {activeManagedTasks.length > 0 && !showMoreMenu && !showAppNotes && !pendingApproval && !pendingMessage && (
+      {/* Active & Completed Parallel Multi-Task Stack (Skydive-style non-blocking jobs) */}
+      {visibleTaskCards.length > 0 && !showMoreMenu && !showAppNotes && !showTeachPanel && !pendingApproval && !pendingMessage && (
         <div
           style={{ backgroundColor: "rgba(17, 19, 25, 0.95)" }}
           className="mt-[7px] w-full max-w-[524px] rounded-[14px] border border-white/15 px-[11px] py-[7px] text-white shadow-[0_10px_28px_rgba(0,0,0,0.42)] flex flex-col gap-[5px]"
         >
-          {activeManagedTasks.slice(0, 4).map((task) => (
-            <div
-              key={task.id}
-              className="flex items-center justify-between gap-[8px] text-[12px]"
-            >
-              <div className="flex items-center gap-[7px] min-w-0">
-                <span
-                  className={`w-[7px] h-[7px] rounded-full shrink-0 ${
-                    task.status === "running"
-                      ? task.lane === "background"
-                        ? "bg-[#34D399] rico-live-dot"
-                        : "bg-[#38BDF8] rico-live-dot"
-                      : "bg-[#FBBF24]"
-                  }`}
-                />
-                <span className="font-semibold text-white/95 truncate max-w-[180px]">
-                  {task.title}
-                </span>
-                <span className="text-white/55 truncate">{task.stepSummary}</span>
+          {visibleTaskCards.slice(0, 4).map((task) => {
+            const isFinishedBg =
+              (task.lane === "background" ||
+                task.lane === "bg_window" ||
+                task.lane === "chrome_tab") &&
+              (task.status === "completed" || task.status === "error");
+            const isParallelLane =
+              task.lane === "background" ||
+              task.lane === "bg_window" ||
+              task.lane === "chrome_tab";
+            return (
+              <div
+                key={task.id}
+                className="flex items-center justify-between gap-[8px] text-[12px]"
+              >
+                <div className="flex items-center gap-[7px] min-w-0">
+                  <span
+                    className={`w-[7px] h-[7px] rounded-full shrink-0 ${
+                      task.status === "running"
+                        ? isParallelLane
+                          ? "bg-[#34D399] rico-live-dot"
+                          : "bg-[#38BDF8] rico-live-dot"
+                        : task.status === "completed"
+                          ? "bg-[#34D399]"
+                          : task.status === "error"
+                            ? "bg-[#FB7185]"
+                            : "bg-[#FBBF24]"
+                    }`}
+                  />
+                  <span className="font-semibold text-white/95 truncate max-w-[200px]">
+                    {task.title}
+                  </span>
+                  {isFinishedBg && task.resultSummary && (
+                    <span className="text-white/60 truncate">
+                      {task.resultSummary}
+                    </span>
+                  )}
+                </div>
+                <div className="flex items-center gap-[4px] shrink-0">
+                  {isFinishedBg && task.resultSummary && task.status === "completed" ? (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          void navigator.clipboard?.writeText(task.resultSummary || "");
+                          setCopiedTaskId(task.id);
+                          window.setTimeout(() => setCopiedTaskId((c) => (c === task.id ? null : c)), 1500);
+                        }}
+                        title="Copy background result"
+                        className="rounded-full bg-white/10 hover:bg-white/20 px-[6px] py-[1px] text-[10px] text-white/85 inline-flex items-center gap-[3px] cursor-pointer"
+                      >
+                        {copiedTaskId === task.id ? (
+                          <Check className="w-[10px] h-[10px] text-[#34D399]" />
+                        ) : (
+                          <Copy className="w-[10px] h-[10px]" />
+                        )}
+                        {copiedTaskId === task.id ? "Copied" : "Copy"}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          void osDrivePaste(task.resultSummary || "", {
+                            restoreClipboard: true,
+                            targetHwnd: activeWindow?.hwnd,
+                            targetTitle: activeWindow?.title,
+                          });
+                        }}
+                        title="Paste directly into active window"
+                        className="rounded-full bg-[#38BDF8]/20 hover:bg-[#38BDF8]/35 px-[6px] py-[1px] text-[10px] text-[#7DD3FC] font-medium cursor-pointer"
+                      >
+                        Paste
+                      </button>
+                    </>
+                  ) : (
+                    <span className="rounded-full bg-white/10 px-[7px] py-[1px] text-[10px] text-white/75">
+                      {task.status === "queued"
+                        ? "Queued"
+                        : task.lane === "bg_window"
+                          ? "BG App"
+                          : task.lane === "chrome_tab"
+                            ? "Chrome Tab"
+                            : task.lane === "background"
+                              ? "Parallel"
+                              : "Working"}
+                    </span>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      void fetch("/api/desktop/live/tasks", {
+                        method: "POST",
+                        headers: { "Content-Type": "application/json" },
+                        body: JSON.stringify({
+                          action: isFinishedBg ? "dismiss" : "stop",
+                          taskId: task.id,
+                        }),
+                      }).catch(() => {});
+                    }}
+                    title={isFinishedBg ? "Dismiss" : "Stop this task"}
+                    className="text-white/50 hover:text-white p-[2px] rounded-full hover:bg-white/10 cursor-pointer"
+                  >
+                    <X className="w-[12px] h-[12px]" />
+                  </button>
+                </div>
               </div>
-              <div className="flex items-center gap-[5px] shrink-0">
-                <span className="rounded-full bg-white/10 px-[6px] py-[1px] text-[10px] text-white/70">
-                  {task.status === "queued"
-                    ? "Queued"
-                    : task.lane === "background"
-                      ? "Parallel"
-                      : `${task.stepsDone}/${task.maxSteps}`}
-                </span>
-                <button
-                  type="button"
-                  onClick={() => {
-                    void fetch("/api/desktop/live/tasks", {
-                      method: "POST",
-                      headers: { "Content-Type": "application/json" },
-                      body: JSON.stringify({ action: "stop", taskId: task.id }),
-                    }).catch(() => {});
-                  }}
-                  title="Stop this task"
-                  className="text-white/50 hover:text-white p-[2px] rounded-full hover:bg-white/10 cursor-pointer"
-                >
-                  <X className="w-[12px] h-[12px]" />
-                </button>
-              </div>
-            </div>
-          ))}
+            );
+          })}
         </div>
       )}
 
@@ -1917,6 +2120,18 @@ export function RicoFloatingPill() {
                 type="button"
                 onClick={() => {
                   setShowMoreMenu(false);
+                  setShowAppNotes(false);
+                  setShowTeachPanel(true);
+                }}
+                className="h-[22px] px-[8px] rounded-full text-[10.5px] font-medium bg-[#34D399]/20 text-[#6EE7B7] hover:bg-[#34D399]/30 cursor-pointer ml-[2px]"
+              >
+                Teach
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setShowMoreMenu(false);
+                  setShowTeachPanel(false);
                   setShowAppNotes(true);
                 }}
                 className="h-[22px] px-[8px] rounded-full text-[10.5px] font-medium bg-white/10 text-white hover:bg-white/20 cursor-pointer ml-[2px]"
@@ -1925,6 +2140,127 @@ export function RicoFloatingPill() {
               </button>
             </div>
           </div>
+        </div>
+      )}
+
+      {/* Quick Teach Panel — Teach Rico permanent rules & workflows (taught-skills.json) */}
+      {showTeachPanel && (
+        <div
+          style={{ backgroundColor: "rgba(17, 19, 25, 0.96)" }}
+          className="mt-[8px] w-full max-w-[536px] rounded-[16px] border border-white/15 px-[14px] py-[11px] text-white shadow-[0_16px_38px_rgba(0,0,0,0.48)] flex flex-col gap-[8px]"
+        >
+          <div className="flex items-center justify-between gap-[8px]">
+            <div className="flex items-center gap-[5px] flex-wrap">
+              <span className="text-[11px] font-semibold text-[#6EE7B7] mr-[3px]">
+                Teach Rico:
+              </span>
+              {["Canva", "WhatsApp", "Chrome", "Gmail", "Global"].map((appLabel) => (
+                <button
+                  key={appLabel}
+                  type="button"
+                  onClick={() => setTeachAppDraft(appLabel)}
+                  className={`h-[21px] px-[8px] rounded-full text-[10.5px] font-medium cursor-pointer transition-colors ${
+                    teachAppDraft === appLabel
+                      ? "bg-[#34D399] text-[#052E16] font-semibold"
+                      : "bg-white/10 text-white/75 hover:bg-white/15"
+                  }`}
+                >
+                  {appLabel}
+                </button>
+              ))}
+            </div>
+            <button
+              type="button"
+              onClick={() => setShowTeachPanel(false)}
+              className="text-white/60 hover:text-white p-[2px] cursor-pointer"
+              aria-label="Close teach panel"
+            >
+              <X className="w-[13.5px] h-[13.5px]" />
+            </button>
+          </div>
+          <div className="flex items-center gap-[8px]">
+            <input
+              type="text"
+              value={teachDraft}
+              onChange={(e) => setTeachDraft(e.target.value)}
+              placeholder={`Teach ${teachAppDraft} workflow (e.g. click Create, pick Doc, write headings)…`}
+              className="flex-1 h-[34px] rounded-[10px] bg-white/10 border border-white/15 px-[10px] text-[12.5px] text-white placeholder:text-white/40 focus:outline-none focus:border-[#34D399]"
+            />
+            <button
+              type="button"
+              onClick={() => {
+                const instr = teachDraft.trim();
+                if (!instr) return;
+                void fetch("/api/desktop/teach", {
+                  method: "POST",
+                  headers: { "Content-Type": "application/json" },
+                  body: JSON.stringify({
+                    action: "save",
+                    app: teachAppDraft,
+                    instructions: instr,
+                    source: "user_taught",
+                  }),
+                })
+                  .then((r) => (r.ok ? r.json() : null))
+                  .then(
+                    (
+                      data: {
+                        ok?: boolean;
+                        skills?: Array<{ id: string; title: string; app: string; instructions: string }>;
+                      } | null
+                    ) => {
+                      if (data?.skills) setTaughtSkills(data.skills);
+                      setTeachDraft("");
+                      setAnswerText(`Learned (${teachAppDraft}): ${instr.slice(0, 48)}`);
+                    }
+                  )
+                  .catch(() => {});
+              }}
+              className="h-[34px] px-[12px] rounded-[10px] bg-[#34D399] hover:bg-[#10B981] text-[#052E16] text-[12px] font-semibold cursor-pointer shrink-0"
+            >
+              Teach
+            </button>
+          </div>
+          {taughtSkills.length > 0 && (
+            <div className="flex flex-col gap-[4px] max-h-[108px] overflow-y-auto pt-[2px]">
+              {taughtSkills.slice(0, 6).map((sk) => (
+                <div
+                  key={sk.id}
+                  className="flex items-center justify-between gap-[8px] rounded-[8px] bg-white/5 px-[8px] py-[4px] text-[11.5px]"
+                >
+                  <div className="min-w-0 truncate">
+                    <span className="text-[#6EE7B7] font-semibold mr-[5px]">[{sk.app}]</span>
+                    <span className="text-white/85">{sk.instructions}</span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      void fetch("/api/desktop/teach", {
+                        method: "POST",
+                        headers: { "Content-Type": "application/json" },
+                        body: JSON.stringify({ action: "delete", id: sk.id }),
+                      })
+                        .then((r) => (r.ok ? r.json() : null))
+                        .then(
+                          (
+                            data: {
+                              skills?: Array<{ id: string; title: string; app: string; instructions: string }>;
+                            } | null
+                          ) => {
+                            if (data?.skills) setTaughtSkills(data.skills);
+                          }
+                        )
+                        .catch(() => {});
+                    }}
+                    title="Forget this rule"
+                    className="text-white/45 hover:text-white p-[2px] cursor-pointer shrink-0"
+                  >
+                    <X className="w-[11px] h-[11px]" />
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
         </div>
       )}
 
@@ -2131,7 +2467,7 @@ export function RicoFloatingPill() {
       )}
 
       {/* Crisp On-Screen Confirmation / Text Answer Card */}
-      {!pendingApproval && !pendingMessage && !showMoreMenu && !showAppNotes && answerText && (
+      {!pendingApproval && !pendingMessage && !showMoreMenu && !showAppNotes && !showTeachPanel && answerText && (
         <div
           onMouseEnter={() => setAnswerHovered(true)}
           onMouseLeave={() => setAnswerHovered(false)}

@@ -11,12 +11,17 @@ import {
 import {
   canonicalOpenDedupeKey,
   classifyCloseHotkeySafety,
+  classifySteeringVsNewTask,
   hasValidUserInstruction,
+  isMultiStepCompoundGoal,
   isUrlRelatedToGoal,
+  splitCompoundParallelGoal,
+  splitMultiTasks,
 } from "./user-intent-guard";
 import {
   computeStepBudget,
   formatHybridDomForPrompt,
+  formatWindowsUiaForPrompt,
   getUnifiedLiveBrain,
   isContinuousOrLongGoal,
   isPresentationOrDeckGoal,
@@ -25,10 +30,26 @@ import {
   remapZoomBoxToFullScreen,
   type UniversalLiveAction,
 } from "./live-brain";
+import {
+  getLiveScreenRadar,
+  isExplicitBrowserChromeQuery,
+} from "./screen-radar";
 import { parseCanvaGoal } from "./streaming-planner";
-import { closeBackgroundBrowserPool, getMultiTaskHub } from "./task-hub";
+import { getLocalTaskBook } from "./task-book";
+import {
+  closeBackgroundBrowserPool,
+  extractTargetDesktopAppFromGoal,
+  getMultiTaskHub,
+} from "./task-hub";
+import {
+  deleteTaughtSkill,
+  getRelevantTaughtSkillsForContext,
+  parseTeachCommand,
+  upsertTaughtSkill,
+} from "./taught-skills";
 import {
   buildBoundedVisualHistory,
+  buildFreefallSystemPrompt,
   getRecoveryTier,
   shouldRejectPrematureDone,
   type GeminiConversationTurn,
@@ -256,11 +277,12 @@ async function runTask7Tests() {
   assert.equal(isContinuousOrLongGoal("apply to AWS Activate and fill out the entire form"), true);
   assert.equal(isContinuousOrLongGoal("click the bold button"), false);
 
-  assert.equal(computeStepBudget("open online ludo game and play it"), 1000);
-  assert.equal(computeStepBudget("build all slides in the presentation"), 1000);
-  assert.equal(computeStepBudget("click the bold button"), 150);
+  assert.equal(computeStepBudget("open online ludo game and play it"), 2500);
+  assert.equal(computeStepBudget("build all slides in the presentation"), 2500);
+  assert.equal(computeStepBudget("open canva and create a doc about startup growth"), 2500);
+  assert.equal(computeStepBudget("click the bold button"), 400);
   assert.equal(computeStepBudget("marathon task", 1800), 1800);
-  assert.equal(computeStepBudget("marathon task", 9999), 2000);
+  assert.equal(computeStepBudget("marathon task", 9999), 5000);
 
   // Stress-test LongTaskProgressLedger across a full 1,000-step run!
   const ledger = new LongTaskProgressLedger("Play Ludo until victory");
@@ -477,8 +499,379 @@ async function runTask7Tests() {
     "PASS  [Native Minimize/Maximize + Loud-Video Tail-Command + Canonical Open Dedupe + Stateful Visual History] Verified"
   );
 
+  // 11. Full Multi-Step Compound Goals + Freefall Subtask Checklist + Parallel Multitasking Routing
+  assert.equal(isMultiStepCompoundGoal("open youtube"), false);
+  assert.equal(isMultiStepCompoundGoal("open a new tab here"), false);
+  assert.equal(
+    isMultiStepCompoundGoal("open youtube, search lo-fi beats, play the first video, and minimize chrome"),
+    true
+  );
+  assert.equal(
+    isMultiStepCompoundGoal("go to github and find freefall and read the install steps"),
+    true
+  );
+  assert.equal(
+    needsReasoningBrain("go to github, find freefall, and summarize the install steps"),
+    true,
+    "Compound multi-step goals must automatically engage gemini-4-hydrogen reasoning brain"
+  );
+
+  const taskAddCmd = parseStreamCommandLine('task add "Search lo-fi beats on YouTube"');
+  assert.ok(
+    taskAddCmd &&
+      taskAddCmd.action.action === "subtask" &&
+      taskAddCmd.action.subtask_op === "add" &&
+      taskAddCmd.action.text === "Search lo-fi beats on YouTube"
+  );
+  const taskDoneCmd = parseStreamCommandLine("task done 2");
+  assert.ok(
+    taskDoneCmd &&
+      taskDoneCmd.action.action === "subtask" &&
+      taskDoneCmd.action.subtask_op === "done" &&
+      taskDoneCmd.action.subtask_id === 2
+  );
+
+  const split1 = splitCompoundParallelGoal(
+    "create a 3-slide deck in canva while checking Stripe pricing"
+  );
+  assert.ok(split1 && split1.screenGoal.includes("canva") && split1.backgroundGoal.includes("Stripe"));
+
+  const split2 = splitCompoundParallelGoal(
+    "make a pitch deck in canva and also check github pricing"
+  );
+  assert.ok(split2 && split2.screenGoal.includes("canva") && split2.backgroundGoal.includes("github"));
+
+  assert.equal(classifySteeringVsNewTask("actually make it dark blue", true), "steer");
+  assert.equal(classifySteeringVsNewTask("use Chrome to check GitHub", true), "parallel_bg");
+  assert.equal(classifySteeringVsNewTask("check Stripe pricing", true), "parallel_bg");
+  assert.equal(classifySteeringVsNewTask("what is the capital of France?", true), "parallel_bg");
+  assert.equal(classifySteeringVsNewTask("open Excel and format the sheet", true), "queue_screen");
+
+  // Natural two-lane parallel splits (without splitting single cohesive screen flows!)
+  const split3 = splitCompoundParallelGoal(
+    "open Canva and create a doc, and check Stripe pricing"
+  );
+  assert.ok(
+    split3 &&
+      split3.screenGoal.toLowerCase().includes("create a doc") &&
+      split3.backgroundGoal.toLowerCase().includes("stripe pricing"),
+    "Must split natural '<screen creation>, and <web lookup>' into 2 parallel lanes"
+  );
+  const splitSingle = splitCompoundParallelGoal("open canva and create a doc");
+  assert.equal(
+    splitSingle,
+    null,
+    "Single cohesive flow 'open canva and create a doc' must stay ONE end-to-end screen task"
+  );
+  assert.equal(
+    shouldRejectPrematureDone({
+      isContinuous: true,
+      summary: "Opened Canva homepage.",
+      stepNum: 2,
+      maxSteps: 2500,
+    }),
+    true,
+    "Must reject premature done when only Canva homepage was opened"
+  );
+  assert.equal(
+    shouldRejectPrematureDone({
+      isContinuous: true,
+      summary: "Created and formatted the Canva doc with all requested sections.",
+      stepNum: 18,
+      maxSteps: 2500,
+    }),
+    false,
+    "Must accept done when Canva doc is genuinely created and filled"
+  );
+
+  // 12. Teaching Rico (Natural Teach Command + Persistence + Dynamic App Context Matching)
+  const parsedTeach = parseTeachCommand(
+    "Remember for Canva: always press T to add text and use dark headings"
+  );
+  assert.ok(
+    parsedTeach &&
+      parsedTeach.app === "Canva" &&
+      parsedTeach.instructions.includes("press T"),
+    "Must parse natural teach command for Canva"
+  );
+  assert.equal(
+    parseTeachCommand("open canva and create a doc"),
+    null,
+    "Normal task must never be mistaken for a teach command"
+  );
+  const savedSkill = await upsertTaughtSkill({
+    app: "Canva",
+    title: "Test Canva Doc Rule",
+    instructions: "Always press T for headings and format cleanly.",
+    source: "user_taught",
+  });
+  try {
+    const matched = await getRelevantTaughtSkillsForContext(
+      "make this heading bold",
+      "Untitled design - Canva - Google Chrome",
+      "https://www.canva.com/design/123"
+    );
+    assert.ok(
+      matched.some((s) => s.id === savedSkill.skill.id),
+      "Taught Canva rule must match dynamically via active window title even when 'Canva' is not in the user prompt!"
+    );
+  } finally {
+    await deleteTaughtSkill(savedSkill.skill.id);
+  }
+
+  // Continuous scroll & Universal Multi-Task Splitter tests
+  const keepScrollCmd = parseDirectOsActionCommand("keep scrolling");
+  assert.ok(
+    keepScrollCmd && keepScrollCmd.kind === "continuous_scroll" && keepScrollCmd.direction === "down",
+    "Must parse 'keep scrolling' as continuous_scroll down"
+  );
+  const scrollTopCmd = parseDirectOsActionCommand("scroll to the top");
+  assert.ok(
+    scrollTopCmd && scrollTopCmd.kind === "continuous_scroll" && scrollTopCmd.direction === "up" && scrollTopCmd.fast,
+    "Must parse 'scroll to the top' as fast continuous_scroll up"
+  );
+
+  const multiBg = splitMultiTasks("check Stripe pricing and check Vercel pricing");
+  assert.ok(
+    multiBg && multiBg.screenTasks.length === 0 && multiBg.backgroundTasks.length === 2,
+    "Must launch 2 independent lookups simultaneously in parallel background"
+  );
+  const multiScreen = splitMultiTasks(
+    "open Canva and create a doc, and open Gmail and draft an email"
+  );
+  assert.ok(
+    multiScreen && multiScreen.screenTasks.length === 2,
+    "Must split 2 distinct app workflows into 2 clean screen tasks"
+  );
+  const multiSingle = splitMultiTasks("open canva and create a doc");
+  assert.equal(
+    multiSingle,
+    null,
+    "Single cohesive workflow 'open canva and create a doc' must NOT split"
+  );
+
+  console.log(
+    "PASS  [Full Multi-Step Compound Goals + Continuous Scroll + Universal Multi-Tasking + 1-Hour Budgets + Taught Skills] Verified"
+  );
+
+  // 13. Task 9: Freefall UIA `#N` Element Commands, Windows UIA Table, Target App Extractor,
+  //     Full-Window Fast Mode vs Background Mode Prompt, and Persistent TaskBook
+  const uiaPress = parseStreamCommandLine('press #4 "Send"');
+  assert.ok(
+    uiaPress && uiaPress.action.action === "click" && uiaPress.action.uia_ref === "@u4",
+    "Must parse `press #4` into Windows UIA `@u4` click"
+  );
+  const uiaType = parseStreamCommandLine('type #2 "Hey Wasiq, Rico is ready"');
+  assert.ok(
+    uiaType &&
+      uiaType.action.action === "type" &&
+      uiaType.action.uia_ref === "@u2" &&
+      uiaType.action.text === "Hey Wasiq, Rico is ready",
+    "Must parse `type #2 \"...\"` into Windows UIA `@u2` type"
+  );
+  const uiaFocus = parseStreamCommandLine("focus #7");
+  assert.ok(
+    uiaFocus && uiaFocus.action.action === "focus_element" && uiaFocus.action.uia_ref === "@u7",
+    "Must parse `focus #7` into Windows UIA focus_element"
+  );
+
+  const formattedUia = formatWindowsUiaForPrompt(
+    {
+      ok: true,
+      window_hwnd: 12345,
+      window_title: "Untitled - Notepad",
+      process_name: "Notepad.exe",
+      captured_ms: 42,
+      error: null,
+      elements: [
+        {
+          ref_id: "@u1",
+          name: "File",
+          control_type: "MenuItem",
+          automation_id: "File",
+          rect: { x: 10, y: 10, width: 40, height: 24 },
+          value: null,
+          is_enabled: true,
+          is_offscreen: false,
+          is_sensitive: false,
+          supports_invoke: true,
+          supports_value: false,
+        },
+        {
+          ref_id: "@u2",
+          name: "Password",
+          control_type: "Edit",
+          automation_id: "pw",
+          rect: { x: 100, y: 100, width: 200, height: 30 },
+          value: "[REDACTED]",
+          is_enabled: true,
+          is_offscreen: false,
+          is_sensitive: true,
+          supports_invoke: false,
+          supports_value: true,
+        },
+      ],
+    },
+    1000,
+    1000
+  );
+  assert.ok(
+    formattedUia.includes('#1 [MenuItem] "File"') && !formattedUia.includes("Password"),
+    "Windows UIA prompt table must expose `#1` controls and strip sensitive password fields"
+  );
+
+  assert.equal(
+    extractTargetDesktopAppFromGoal("in Notepad write my meeting notes"),
+    "notepad",
+    "Must detect Notepad target for parallel background window binding"
+  );
+  assert.equal(
+    extractTargetDesktopAppFromGoal("in VS Code open package.json"),
+    "code",
+    "Must map VS Code to code process hint"
+  );
+  assert.equal(
+    extractTargetDesktopAppFromGoal("open WhatsApp and reply to Wasiq"),
+    "whatsapp",
+    "Must detect WhatsApp target"
+  );
+
+  const fullWindowPrompt = buildFreefallSystemPrompt({
+    isContinuous: false,
+    wantsFromScratch: false,
+    hasExtensionDom: true,
+    hasWindowsUia: true,
+    isBackgroundMode: false,
+  });
+  assert.ok(
+    fullWindowPrompt.includes("press #N") && !fullWindowPrompt.includes("BACKGROUND MODE ACTIVE"),
+    "Single-task full-window fast mode must include `#N` UIA controls WITHOUT background-mode restrictions"
+  );
+  const bgPrompt = buildFreefallSystemPrompt({
+    isContinuous: false,
+    wantsFromScratch: false,
+    hasExtensionDom: false,
+    hasWindowsUia: true,
+    isBackgroundMode: true,
+  });
+  assert.ok(
+    bgPrompt.includes("BACKGROUND MODE ACTIVE") && bgPrompt.includes("press #N"),
+    "Per-task parallel background mode must activate background window guidance"
+  );
+
+  const book = getLocalTaskBook();
+  const testTaskId = `test-book-${Date.now()}`;
+  book.upsert({
+    id: testTaskId,
+    title: "Notepad notes",
+    goal: "in Notepad write release notes",
+    lane: "bg_window",
+    kind: "bg_window",
+    status: "completed",
+    boundWindowTitle: "Untitled - Notepad",
+    notes: [],
+    resultSummary: "Saved release notes.",
+    retryCount: 0,
+    createdAt: Date.now(),
+    updatedAt: Date.now(),
+  });
+  book.addNote(testTaskId, "Verified paragraph written");
+  assert.ok(
+    book.recent(5).some((t) => t.id === testTaskId && t.notes.includes("Verified paragraph written")),
+    "Persistent LocalTaskBook must record tasks and per-task notes cleanly"
+  );
+  console.log(
+    "PASS  [Task 9: Freefall UIA `#N` + Windows Background Engine + Full-Window Fast Mode + TaskBook] Verified"
+  );
+
+  // 14. Proactive Live Screen Radar + Anti-Extension-Bar Guard ("click play" NEVER clicks Chrome extensions!)
+  assert.equal(
+    isExplicitBrowserChromeQuery("Play"),
+    false,
+    "'Play' must NOT unlock Chrome top toolbar/extensions!"
+  );
+  assert.equal(
+    isExplicitBrowserChromeQuery("click Extensions icon"),
+    true,
+    "'click Extensions icon' must explicitly allow top toolbar access"
+  );
+  const radar = getLiveScreenRadar();
+  // Inject a synthetic browser screen snapshot containing BOTH a Chrome top tab/extension with "Play"
+  // at y=35 AND the real game "Play" button inside the viewport at y=480!
+  (radar as unknown as { latest: unknown }).latest = {
+    hash: "leveldevil-hash-1",
+    updatedAt: Date.now(),
+    windowTitle: "Level Devil - Play on Poki - Google Chrome",
+    isBrowser: true,
+    screenWidth: 1920,
+    screenHeight: 1080,
+    visionIndexed: true,
+    elements: [
+      {
+        id: "uia:@u1",
+        label: "Level Devil - Play on Poki",
+        aliases: [],
+        source: "windows_uia",
+        uiaRef: "@u1",
+        cxNorm: 140,
+        cyNorm: 24,
+        isTopChrome: true,
+        controlType: "TabItem",
+      },
+      {
+        id: "uia:@u2",
+        label: "Play Extensions",
+        aliases: [],
+        source: "windows_uia",
+        uiaRef: "@u2",
+        cxNorm: 880,
+        cyNorm: 52,
+        isTopChrome: true,
+        controlType: "Button",
+      },
+      {
+        id: "vis:0:play",
+        label: "Play",
+        aliases: ["Play Now", "Start"],
+        source: "vision_prescan",
+        box: {
+          ymin: 440,
+          xmin: 440,
+          ymax: 520,
+          xmax: 560,
+          cxNorm: 500,
+          cyNorm: 480,
+          pixelX: 960,
+          pixelY: 518,
+          screenWidth: 1920,
+          screenHeight: 1080,
+        },
+        cxNorm: 500,
+        cyNorm: 480,
+        isTopChrome: false,
+      },
+    ],
+  };
+  const radarT0 = performance.now();
+  const playHit = radar.lookup({
+    target: "click play",
+    currentHash: "leveldevil-hash-1",
+    isBrowser: true,
+  });
+  const radarLookupMs = performance.now() - radarT0;
+  assert.ok(
+    playHit &&
+      playHit.element.id === "vis:0:play" &&
+      playHit.element.cyNorm === 480 &&
+      radarLookupMs < 5,
+    `Screen Radar must match in-page 'Play' button (y=480) in < 5ms and NEVER match Chrome top tab/extension! Got: ${JSON.stringify(playHit)}`
+  );
+  console.log(
+    `PASS  [Proactive Live Screen Radar + Anti-Extension-Bar Guard] Matched 'Play' @ (500, 480) in ${radarLookupMs.toFixed(2)}ms (skipped Chrome tab/extension at y=24/52!)`
+  );
+
   await closeBackgroundBrowserPool();
-  console.log("\n🎉 All Task 7 Unified Brain, Speed & Parallel Multi-Tasking tests PASSED!");
+  console.log("\n🎉 All Task 7–9 Unified Brain, Speed & Parallel Multi-Tasking tests PASSED!");
 }
 
 runTask7Tests().catch(async (err) => {

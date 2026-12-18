@@ -70,11 +70,26 @@ struct CachedUiaEntry {
     is_sensitive: bool,
 }
 
-static REF_CACHE: OnceLock<Mutex<HashMap<String, CachedUiaEntry>>> = OnceLock::new();
+static REF_CACHE: OnceLock<Mutex<HashMap<(isize, String), CachedUiaEntry>>> = OnceLock::new();
 static LAST_TARGET_WINDOW: OnceLock<Mutex<Option<DesktopWindowInfo>>> = OnceLock::new();
 
-fn ref_cache() -> &'static Mutex<HashMap<String, CachedUiaEntry>> {
+fn ref_cache() -> &'static Mutex<HashMap<(isize, String), CachedUiaEntry>> {
     REF_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn normalize_uia_ref(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some(num) = trimmed.strip_prefix('#') {
+        if !num.is_empty() && num.chars().all(|c| c.is_ascii_digit()) {
+            return format!("@u{num}");
+        }
+    }
+    if let Some(num) = trimmed.strip_prefix('u') {
+        if !num.is_empty() && num.chars().all(|c| c.is_ascii_digit()) {
+            return format!("@u{num}");
+        }
+    }
+    trimmed.to_string()
 }
 
 fn last_target_window_store() -> &'static Mutex<Option<DesktopWindowInfo>> {
@@ -87,7 +102,7 @@ fn is_rico_own_window(title: &str, process_name: &str) -> bool {
         return true;
     }
     let p = process_name.to_ascii_lowercase();
-    p == "rico-desktop.exe" && (t == "Rico" || t.starts_with("Rico "))
+    p == "rico-desktop.exe" || p == "rico-desktop"
 }
 
 #[cfg(target_os = "windows")]
@@ -247,13 +262,70 @@ mod win_impl {
         list_windows().into_iter().next()
     }
 
-    /// Ensures the user's target window (explicit HWND/title, or remembered active
-    /// non-Rico window if Rico's pill currently holds focus) is focused before sending
-    /// OS hotkeys, keystrokes, or scroll events.
+    /// Ensures a real non-Rico target window is focused before sending OS mouse/keyboard input.
+    ///
+    /// Priority (prevents stale React `activeWindow` handles from stealing focus away from
+    /// whatever window the user is currently looking at!):
+    /// 1. If the live foreground window is ALREADY a real non-Rico window and `target_hwnd`
+    ///    isn't forcing a switch to a different named app, keep the live foreground window!
+    /// 2. If the foreground window IS Rico (e.g. Floating Pill), focus the explicit `target_hwnd`
+    ///    or `last_target_window_store()` (the exact window active before `Ctrl+Space`).
+    /// 3. If an explicit `target_title` was requested and doesn't match foreground, focus it.
     pub fn ensure_target_window_focused(
         target_hwnd: Option<isize>,
         target_title: Option<&str>,
     ) -> Option<DesktopWindowInfo> {
+        let fg = unsafe { GetForegroundWindow() };
+        let fg_title = window_title(fg);
+        let fg_proc = process_name_for_hwnd(fg);
+        let fg_is_rico = is_rico_own_window(&fg_title, &fg_proc);
+
+        if !fg_is_rico {
+            if let Some(live_fg) = inspect_hwnd(fg, true) {
+                if let Ok(mut guard) = last_target_window_store().lock() {
+                    *guard = Some(live_fg.clone());
+                }
+                // Only switch away from a real live foreground window if caller explicitly
+                // asked for a DIFFERENT window by title (e.g. "focus WhatsApp")
+                let requested_title = target_title.map(|s| s.trim()).filter(|s| !s.is_empty());
+                if let Some(q) = requested_title {
+                    let ql = q.to_ascii_lowercase();
+                    let matches_live = live_fg.title.to_ascii_lowercase().contains(&ql)
+                        || live_fg.process_name.to_ascii_lowercase().contains(&ql);
+                    if !matches_live && target_hwnd.is_none() {
+                        if let Ok(win) = focus_window_by_title(q) {
+                            return Some(win);
+                        }
+                    }
+                }
+                return Some(live_fg);
+            }
+        }
+
+        // Foreground IS Rico (or desktop/taskbar): restore the user's real active window!
+        if let Some(target) = get_active_target_window() {
+            if let Some(h) = target_hwnd {
+                if h == target.hwnd {
+                    let _ = focus_window_by_hwnd(h);
+                    return inspect_hwnd(HWND(h as *mut core::ffi::c_void), true).or(Some(target));
+                }
+            }
+            if let Some(q) = target_title.map(|s| s.trim()).filter(|s| !s.is_empty()) {
+                let ql = q.to_ascii_lowercase();
+                if target.title.to_ascii_lowercase().contains(&ql)
+                    || target.process_name.to_ascii_lowercase().contains(&ql)
+                {
+                    let _ = focus_window_by_hwnd(target.hwnd);
+                    return Some(target);
+                }
+                if let Ok(win) = focus_window_by_title(q) {
+                    return Some(win);
+                }
+            }
+            let _ = focus_window_by_hwnd(target.hwnd);
+            return Some(target);
+        }
+
         if let Some(h) = target_hwnd {
             let _ = focus_window_by_hwnd(h);
             return inspect_hwnd(HWND(h as *mut core::ffi::c_void), true);
@@ -262,21 +334,6 @@ mod win_impl {
             if let Ok(win) = focus_window_by_title(q) {
                 return Some(win);
             }
-        }
-
-        let fg = unsafe { GetForegroundWindow() };
-        let fg_title = window_title(fg);
-        let fg_proc = process_name_for_hwnd(fg);
-        if is_rico_own_window(&fg_title, &fg_proc) {
-            if let Some(target) = get_active_target_window() {
-                let _ = focus_window_by_hwnd(target.hwnd);
-                return Some(target);
-            }
-        } else if let Some(info) = inspect_hwnd(fg, true) {
-            if let Ok(mut guard) = last_target_window_store().lock() {
-                *guard = Some(info.clone());
-            }
-            return Some(info);
         }
         None
     }
@@ -840,7 +897,15 @@ mod win_impl {
             };
 
         if let Ok(mut guard) = ref_cache().lock() {
-            *guard = new_cache;
+            // Keep per-window UIA entries isolated so parallel background tasks on Window A
+            // and Window B never overwrite each other's `#1..#N` / `@u1..@uN` refs!
+            guard.retain(|(h, _), _| *h != target.hwnd);
+            if guard.len() > 800 {
+                guard.clear();
+            }
+            for (k, v) in new_cache {
+                guard.insert((target.hwnd, k), v);
+            }
         }
 
         UiaTreeSnapshot {
@@ -859,11 +924,15 @@ mod win_impl {
         hwnd_raw: isize,
         target_ref_or_name: &str,
     ) -> Result<(IUIAutomationElement, UiRect, bool), String> {
-        let clean = target_ref_or_name.trim();
-        let cached = ref_cache()
-            .lock()
-            .ok()
-            .and_then(|g| g.get(clean).cloned());
+        let normalized = normalize_uia_ref(target_ref_or_name);
+        let clean = normalized.as_str();
+        let cached = ref_cache().lock().ok().and_then(|g| {
+            g.get(&(hwnd_raw, clean.to_string())).cloned().or_else(|| {
+                g.iter()
+                    .find(|((_, k), _)| k == clean)
+                    .map(|(_, v)| v.clone())
+            })
+        });
 
         let effective_hwnd = cached.as_ref().map(|c| c.hwnd).unwrap_or(hwnd_raw);
         let hwnd = HWND(effective_hwnd as *mut core::ffi::c_void);
@@ -1200,13 +1269,99 @@ mod win_impl {
             ),
         }
     }
+
+    pub fn background_focus(
+        window_hwnd: Option<isize>,
+        window_title_query: Option<&str>,
+        target_ref_or_name: &str,
+    ) -> BackgroundActionResult {
+        if safety::is_emergency_stopped() {
+            return BackgroundActionResult {
+                ok: false,
+                mode: "background_uia".into(),
+                action: "focus".into(),
+                target: target_ref_or_name.to_string(),
+                window_title: String::new(),
+                fallback_rect: None,
+                message: "Blocked — Emergency Stop is active.".into(),
+            };
+        }
+
+        let target_win = match resolve_target_window(window_hwnd, window_title_query) {
+            Ok(w) => w,
+            Err(err) => {
+                return BackgroundActionResult {
+                    ok: false,
+                    mode: "background_uia".into(),
+                    action: "focus".into(),
+                    target: target_ref_or_name.to_string(),
+                    window_title: String::new(),
+                    fallback_rect: None,
+                    message: err,
+                };
+            }
+        };
+
+        let uia = match create_uia() {
+            Ok(u) => u,
+            Err(err) => {
+                return BackgroundActionResult {
+                    ok: false,
+                    mode: "background_uia".into(),
+                    action: "focus".into(),
+                    target: target_ref_or_name.to_string(),
+                    window_title: target_win.title,
+                    fallback_rect: None,
+                    message: err,
+                };
+            }
+        };
+
+        let (el, rect, _sensitive) =
+            match locate_uia_element(&uia, target_win.hwnd, target_ref_or_name) {
+                Ok(v) => v,
+                Err(err) => {
+                    return BackgroundActionResult {
+                        ok: false,
+                        mode: "background_uia".into(),
+                        action: "focus".into(),
+                        target: target_ref_or_name.to_string(),
+                        window_title: target_win.title,
+                        fallback_rect: None,
+                        message: err,
+                    };
+                }
+            };
+
+        if unsafe { el.SetFocus() }.is_ok() {
+            return BackgroundActionResult {
+                ok: true,
+                mode: "background_uia".into(),
+                action: "focus".into(),
+                target: target_ref_or_name.to_string(),
+                window_title: target_win.title,
+                fallback_rect: Some(rect),
+                message: format!("Focused '{target_ref_or_name}' via Windows UIA."),
+            };
+        }
+
+        BackgroundActionResult {
+            ok: false,
+            mode: "background_uia".into(),
+            action: "focus".into(),
+            target: target_ref_or_name.to_string(),
+            window_title: target_win.title,
+            fallback_rect: Some(rect),
+            message: format!("Could not SetFocus on '{target_ref_or_name}'."),
+        }
+    }
 }
 
 #[cfg(target_os = "windows")]
 pub use win_impl::{
-    background_invoke, background_set_value, ensure_target_window_focused, focus_window_by_hwnd,
-    focus_window_by_title, get_active_target_window, list_windows, read_ui_tree,
-    remember_foreground_target_window, window_state_action,
+    background_focus, background_invoke, background_set_value, ensure_target_window_focused,
+    focus_window_by_hwnd, focus_window_by_title, get_active_target_window, list_windows,
+    read_ui_tree, remember_foreground_target_window, window_state_action,
 };
 
 #[cfg(not(target_os = "windows"))]
@@ -1300,5 +1455,22 @@ pub fn background_set_value(
         window_title: String::new(),
         fallback_rect: None,
         message: "Windows UIA background set_value is available on Windows.".into(),
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn background_focus(
+    _window_hwnd: Option<isize>,
+    _window_title_query: Option<&str>,
+    target_ref_or_name: &str,
+) -> BackgroundActionResult {
+    BackgroundActionResult {
+        ok: false,
+        mode: "background_uia".into(),
+        action: "focus".into(),
+        target: target_ref_or_name.to_string(),
+        window_title: String::new(),
+        fallback_rect: None,
+        message: "Windows UIA background focus is available on Windows.".into(),
     }
 }

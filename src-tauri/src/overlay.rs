@@ -20,6 +20,10 @@ static CURRENT_PILL_DOCK: Mutex<Option<String>> = Mutex::new(None);
 /// Win32 `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)` so vision sees a 100%
 /// unobstructed desktop (Canva/Chrome top toolbars never covered).
 static OVERLAY_EXCLUDED_FROM_CAPTURE: AtomicBool = AtomicBool::new(true);
+static PILL_CLICK_THROUGH_DEPTH: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+#[cfg(target_os = "windows")]
+static PILL_SAVED_EX_STYLE: Mutex<Option<(isize, isize)>> = Mutex::new(None);
 
 pub fn is_overlay_excluded_from_capture() -> bool {
     OVERLAY_EXCLUDED_FROM_CAPTURE.load(Ordering::SeqCst)
@@ -216,6 +220,162 @@ pub fn set_overlay_capture_excluded<R: Runtime>(app: &AppHandle<R>, excluded: bo
     excluded
 }
 
+/// RAII guard that makes `overlay-pill` temporarily click-through (`WS_EX_TRANSPARENT | WS_EX_NOACTIVATE`)
+/// whenever Rico's own `SendInput` cursor clicks or drags inside the pill's physical screen rectangle.
+///
+/// Because `WDA_EXCLUDEFROMCAPTURE` hides the pill from screenshots, vision sees Chrome tabs,
+/// URL bars, YouTube search bars, and Canva toolbars underneath the pill. Without this guard,
+/// Windows would physically deliver Rico's own click to `overlay-pill` instead of the app underneath!
+pub struct PillClickThroughGuard<R: Runtime> {
+    app: AppHandle<R>,
+    active: bool,
+}
+
+impl<R: Runtime> PillClickThroughGuard<R> {
+    pub fn enter_for_points(app: &AppHandle<R>, points: &[(i32, i32)]) -> Self {
+        #[cfg(target_os = "windows")]
+        {
+            use windows_sys::Win32::Foundation::{HWND, RECT};
+            use windows_sys::Win32::UI::WindowsAndMessaging::{
+                GetWindowLongPtrW, GetWindowRect, SetWindowLongPtrW, SetWindowPos, GWL_EXSTYLE,
+                SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+                WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TRANSPARENT,
+            };
+
+            if let Some(pill) = app.get_webview_window(PILL_WINDOW_LABEL) {
+                if pill.is_visible().unwrap_or(false) {
+                    if let Ok(hwnd_handle) = pill.hwnd() {
+                        let hwnd = hwnd_handle.0 as HWND;
+                        let mut rect = RECT {
+                            left: 0,
+                            top: 0,
+                            right: 0,
+                            bottom: 0,
+                        };
+                        let has_rect = unsafe { GetWindowRect(hwnd, &mut rect) != 0 };
+                        if has_rect {
+                            let pad = 16;
+                            let min_x = points.iter().map(|p| p.0).min().unwrap_or(i32::MAX);
+                            let max_x = points.iter().map(|p| p.0).max().unwrap_or(i32::MIN);
+                            let min_y = points.iter().map(|p| p.1).min().unwrap_or(i32::MAX);
+                            let max_y = points.iter().map(|p| p.1).max().unwrap_or(i32::MIN);
+                            let padded_l = rect.left - pad;
+                            let padded_t = rect.top - pad;
+                            let padded_r = rect.right + pad;
+                            let padded_b = rect.bottom + pad;
+
+                            let intersects = !points.is_empty()
+                                && max_x >= padded_l
+                                && min_x <= padded_r
+                                && max_y >= padded_t
+                                && min_y <= padded_b;
+
+                            if intersects {
+                                let prev_depth =
+                                    PILL_CLICK_THROUGH_DEPTH.fetch_add(1, Ordering::SeqCst);
+                                if prev_depth == 0 {
+                                    let prev_ex = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) };
+                                    if let Ok(mut saved) = PILL_SAVED_EX_STYLE.lock() {
+                                        *saved = Some((hwnd_handle.0 as isize, prev_ex));
+                                    }
+                                    let next_ex = prev_ex
+                                        | (WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE)
+                                            as isize;
+                                    unsafe {
+                                        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next_ex);
+                                        SetWindowPos(
+                                            hwnd,
+                                            std::ptr::null_mut(),
+                                            0,
+                                            0,
+                                            0,
+                                            0,
+                                            SWP_NOMOVE
+                                                | SWP_NOSIZE
+                                                | SWP_NOZORDER
+                                                | SWP_NOACTIVATE
+                                                | SWP_FRAMECHANGED,
+                                        );
+                                    }
+                                    let _ = pill.set_ignore_cursor_events(true);
+                                    // Brief settle so Windows hit-testing routes the click straight underneath
+                                    std::thread::sleep(std::time::Duration::from_millis(8));
+                                }
+                                return Self {
+                                    app: app.clone(),
+                                    active: true,
+                                };
+                            }
+                        }
+                    }
+                }
+            }
+            Self {
+                app: app.clone(),
+                active: false,
+            }
+        }
+
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = points;
+            Self {
+                app: app.clone(),
+                active: false,
+            }
+        }
+    }
+}
+
+impl<R: Runtime> Drop for PillClickThroughGuard<R> {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        let prev_depth = PILL_CLICK_THROUGH_DEPTH.fetch_sub(1, Ordering::SeqCst);
+        if prev_depth != 1 {
+            return;
+        }
+        #[cfg(target_os = "windows")]
+        {
+            use windows_sys::Win32::Foundation::HWND;
+            use windows_sys::Win32::UI::WindowsAndMessaging::{
+                SetWindowLongPtrW, SetWindowPos, GWL_EXSTYLE, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+                SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+            };
+
+            // Give the underlying target app a moment to receive mouse-up before restoring pill hit-testing
+            std::thread::sleep(std::time::Duration::from_millis(14));
+            let saved = PILL_SAVED_EX_STYLE
+                .lock()
+                .ok()
+                .and_then(|mut g| g.take());
+            if let Some((raw, prev_ex)) = saved {
+                let hwnd = raw as HWND;
+                unsafe {
+                    SetWindowLongPtrW(hwnd, GWL_EXSTYLE, prev_ex);
+                    SetWindowPos(
+                        hwnd,
+                        std::ptr::null_mut(),
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE
+                            | SWP_NOSIZE
+                            | SWP_NOZORDER
+                            | SWP_NOACTIVATE
+                            | SWP_FRAMECHANGED,
+                    );
+                }
+            }
+            if let Some(pill) = self.app.get_webview_window(PILL_WINDOW_LABEL) {
+                let _ = pill.set_ignore_cursor_events(false);
+            }
+        }
+    }
+}
+
 pub fn ensure_canvas_window<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<WebviewWindow<R>> {
     let exclude = is_overlay_excluded_from_capture();
     if let Some(existing) = app.get_webview_window(CANVAS_WINDOW_LABEL) {
@@ -409,12 +569,14 @@ pub fn resize_overlay_pill(app: AppHandle, width: f64, height: f64) -> Result<()
     Ok(())
 }
 
-#[tauri::command]
-pub fn emit_overlay_draw(app: AppHandle, payload: Value) -> Result<(), String> {
+/// Scales optional normalized 0..999 coordinates in an overlay draw command to exact
+/// primary-monitor logical coordinates and emits it to the click-through `overlay-canvas`.
+pub fn emit_draw_generic<R: Runtime>(app: &AppHandle<R>, mut payload: Value) -> Result<(), String> {
     let kind = payload
         .get("type")
         .and_then(|v| v.as_str())
-        .unwrap_or("");
+        .unwrap_or("")
+        .to_string();
 
     let is_clear_or_stop = kind == "clear_all"
         || kind == "clear_ink"
@@ -429,9 +591,31 @@ pub fn emit_overlay_draw(app: AppHandle, payload: Value) -> Result<(), String> {
         return Ok(());
     }
 
-    let canvas = ensure_canvas_window(&app).map_err(|e| e.to_string())?;
+    let (mx, my, mw, mh) = primary_monitor_logical_bounds(app);
+    let normalized = payload
+        .get("normalized")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    if normalized {
+        if let Some(obj) = payload.as_object_mut() {
+            let scale_x = |v: f64| (v.clamp(0.0, 1000.0) / 1000.0) * mw;
+            let scale_y = |v: f64| (v.clamp(0.0, 1000.0) / 1000.0) * mh;
+            for key in ["x", "fromX", "toX", "width"] {
+                if let Some(val) = obj.get(key).and_then(|v| v.as_f64()) {
+                    obj.insert(key.to_string(), Value::from(scale_x(val).round()));
+                }
+            }
+            for key in ["y", "fromY", "toY", "height"] {
+                if let Some(val) = obj.get(key).and_then(|v| v.as_f64()) {
+                    obj.insert(key.to_string(), Value::from(scale_y(val).round()));
+                }
+            }
+            obj.remove("normalized");
+        }
+    }
+
+    let canvas = ensure_canvas_window(app).map_err(|e| e.to_string())?;
     if !canvas.is_visible().unwrap_or(false) {
-        let (mx, my, mw, mh) = primary_monitor_logical_bounds(&app);
         let _ = canvas.set_position(LogicalPosition::new(mx, my));
         let _ = canvas.set_size(LogicalSize::new(mw, mh));
         let _ = canvas.set_ignore_cursor_events(true);
@@ -442,6 +626,11 @@ pub fn emit_overlay_draw(app: AppHandle, payload: Value) -> Result<(), String> {
 
     app.emit("rico://overlay-draw", payload)
         .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn emit_overlay_draw(app: AppHandle, payload: Value) -> Result<(), String> {
+    emit_draw_generic(&app, payload)
 }
 
 #[tauri::command]

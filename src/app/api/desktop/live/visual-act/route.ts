@@ -1,5 +1,9 @@
 import { NextRequest, NextResponse } from "next/server";
 import {
+  abortRunningComputerUseTask,
+  runComputerUseTask,
+} from "@/lib/live/computer-use-agent";
+import {
   abortRunningVisualTask,
   clickVisualElementOnScreen,
   locateElementOnDesktopScreen,
@@ -18,6 +22,10 @@ interface VisualActPayload {
   windowTitle?: string;
   maxSteps?: number;
   stream?: boolean;
+  deepMode?: boolean;
+  thinkingLevel?: "minimal" | "low";
+  guideMode?: boolean;
+  engine?: "helium" | "legacy";
 }
 
 export async function POST(req: NextRequest) {
@@ -25,6 +33,7 @@ export async function POST(req: NextRequest) {
     const body = (await req.json()) as VisualActPayload;
 
     if (body.mode === "stop") {
+      abortRunningComputerUseTask();
       abortRunningVisualTask();
       return NextResponse.json({ ok: true, stopped: true });
     }
@@ -68,6 +77,9 @@ export async function POST(req: NextRequest) {
         );
       }
 
+      const useLegacy =
+        body.engine === "legacy" || process.env.RICO_USE_LEGACY_VISUAL_AGENT === "1";
+
       if (body.stream) {
         const encoder = new TextEncoder();
         const stream = new ReadableStream({
@@ -79,12 +91,22 @@ export async function POST(req: NextRequest) {
                 // ignore closed stream
               }
             };
-            const result = await runVisualDesktopTask({
-              goal: body.goal!.trim(),
-              maxSteps: body.maxSteps,
-              windowTitle: body.windowTitle,
-              onStep: (step) => send({ type: "step", step }),
-            });
+            const result = useLegacy
+              ? await runVisualDesktopTask({
+                  goal: body.goal!.trim(),
+                  maxSteps: body.maxSteps,
+                  windowTitle: body.windowTitle,
+                  onStep: (step) => send({ type: "step", step }),
+                })
+              : await runComputerUseTask({
+                  goal: body.goal!.trim(),
+                  maxSteps: body.maxSteps,
+                  windowTitle: body.windowTitle,
+                  deepMode: body.deepMode,
+                  thinkingLevel: body.thinkingLevel,
+                  guideMode: body.guideMode,
+                  onStep: (step) => send({ type: "step", step }),
+                });
             send({ type: "done", result });
             try {
               controller.close();
@@ -102,11 +124,20 @@ export async function POST(req: NextRequest) {
         });
       }
 
-      const result = await runVisualDesktopTask({
-        goal: body.goal.trim(),
-        maxSteps: body.maxSteps,
-        windowTitle: body.windowTitle,
-      });
+      const result = useLegacy
+        ? await runVisualDesktopTask({
+            goal: body.goal.trim(),
+            maxSteps: body.maxSteps,
+            windowTitle: body.windowTitle,
+          })
+        : await runComputerUseTask({
+            goal: body.goal.trim(),
+            maxSteps: body.maxSteps,
+            windowTitle: body.windowTitle,
+            deepMode: body.deepMode,
+            thinkingLevel: body.thinkingLevel,
+            guideMode: body.guideMode,
+          });
       return NextResponse.json(result);
     }
 

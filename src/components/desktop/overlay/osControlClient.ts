@@ -302,28 +302,43 @@ export async function osBackgroundType(opts: {
   return postBridge<BackgroundActionResult>("/uia/type", opts);
 }
 
-export async function osDriveClick(opts: {
-  x: number;
-  y: number;
-  button?: "left" | "right" | "double";
-  click?: boolean;
-  label?: string;
-}): Promise<DriveActionResult | null> {
+export async function osDriveClick(
+  opts: TargetWindowHint & {
+    x: number;
+    y: number;
+    normalized?: boolean;
+    button?: "left" | "right" | "double";
+    click?: boolean;
+    label?: string;
+  }
+): Promise<DriveActionResult | null> {
   if (isTauriDesktopRuntime()) {
     try {
       const { invoke } = await import("@tauri-apps/api/core");
       return await invoke<DriveActionResult>("os_drive_click", {
         x: opts.x,
         y: opts.y,
+        normalized: opts.normalized ?? false,
         button: opts.button ?? "left",
         click: opts.click ?? true,
         label: opts.label ?? null,
+        targetHwnd: opts.targetHwnd ?? null,
+        targetTitle: opts.targetTitle ?? null,
       });
     } catch {
       // fall through
     }
   }
-  return postBridge<DriveActionResult>("/drive/click", opts);
+  return postBridge<DriveActionResult>("/drive/click", {
+    x: opts.x,
+    y: opts.y,
+    normalized: opts.normalized ?? false,
+    button: opts.button ?? "left",
+    click: opts.click ?? true,
+    label: opts.label,
+    targetHwnd: opts.targetHwnd,
+    targetTitle: opts.targetTitle,
+  });
 }
 
 export async function osDriveType(
@@ -621,6 +636,13 @@ export type DirectOsAction =
   | {
       kind: "scroll";
       deltaY: number;
+      summary: string;
+      dedupeKey: string;
+    }
+  | {
+      kind: "continuous_scroll";
+      direction: "up" | "down";
+      fast?: boolean;
       summary: string;
       dedupeKey: string;
     }
@@ -984,7 +1006,31 @@ export function parseDirectOsActionCommand(
     };
   }
 
-  // 3c. Scroll commands (works in ANY app — Chrome, PDF, Notion, VS Code, Excel!)
+  // 3c. Continuous Scroll ("keep scrolling", "keep scrolling down/up", "scroll to bottom/top")
+  const contScrollMatch = lower.match(
+    /^(?:keep\s+(?:on\s+)?scrolling(?:\s+(up|down))?(?:\s+(?:slowly|fast|continuously))?|scroll\s+(up|down)\s+continuously|auto\s*scroll(?:\s+(up|down))?|keep\s+going\s+(up|down)|scroll\s+(?:all\s+the\s+way\s+)?to\s+(?:the\s+)?(bottom|top|end))$/i
+  );
+  if (contScrollMatch) {
+    const dirToken = (
+      contScrollMatch[1] ||
+      contScrollMatch[2] ||
+      contScrollMatch[3] ||
+      contScrollMatch[4] ||
+      contScrollMatch[5] ||
+      "down"
+    ).toLowerCase();
+    const direction: "up" | "down" = dirToken === "up" || dirToken === "top" ? "up" : "down";
+    const fast = /\b(fast|bottom|top|end|all\s+the\s+way)\b/i.test(lower);
+    return {
+      kind: "continuous_scroll",
+      direction,
+      fast,
+      summary: `Scrolling ${direction}… say "stop" anytime.`,
+      dedupeKey: `cscroll:${direction}`,
+    };
+  }
+
+  // 3d. Single Scroll commands (works in ANY app — Chrome, PDF, Notion, VS Code, Excel!)
   if (/^scroll$/i.test(lower)) {
     return {
       kind: "scroll",
@@ -1077,6 +1123,71 @@ export function parseDirectOsActionCommand(
   return null;
 }
 
+// Non-blocking Continuous Scroll Controller ("keep scrolling", "scroll to bottom")
+let activeScrollRunId = 0;
+let activeScrollRunning = false;
+
+export function isContinuousScrollActive(): boolean {
+  return activeScrollRunning;
+}
+
+export function stopContinuousScroll(): boolean {
+  const wasActive = activeScrollRunning;
+  activeScrollRunId += 1;
+  activeScrollRunning = false;
+  return wasActive;
+}
+
+export function startContinuousScroll(opts: {
+  direction: "up" | "down";
+  fast?: boolean;
+  target?: TargetWindowHint;
+  onStop?: (reason: string) => void;
+}): void {
+  const runId = ++activeScrollRunId;
+  activeScrollRunning = true;
+  const deltaY = opts.direction === "up" ? (opts.fast ? 720 : 480) : opts.fast ? -720 : -480;
+  const intervalMs = opts.fast ? 260 : 520;
+
+  void (async () => {
+    let unchangedStreak = 0;
+    try {
+      for (let tick = 0; tick < 240; tick++) {
+        if (activeScrollRunId !== runId) return;
+        const res = await osDriveScroll(deltaY, opts.target);
+        if (activeScrollRunId !== runId) return;
+
+        if (res?.emergency_stopped || res?.aborted_by_user) {
+          activeScrollRunning = false;
+          opts.onStop?.("Stopped scrolling.");
+          return;
+        }
+        if (!res?.ok) {
+          unchangedStreak += 1;
+          if (unchangedStreak >= 2) {
+            activeScrollRunning = false;
+            opts.onStop?.(
+              opts.direction === "down" ? "Reached the bottom." : "Reached the top."
+            );
+            return;
+          }
+        } else {
+          unchangedStreak = 0;
+        }
+        await new Promise((r) => setTimeout(r, intervalMs));
+      }
+      if (activeScrollRunId === runId) {
+        activeScrollRunning = false;
+        opts.onStop?.("Stopped scrolling.");
+      }
+    } catch {
+      if (activeScrollRunId === runId) {
+        activeScrollRunning = false;
+      }
+    }
+  })();
+}
+
 /**
  * Executes a `DirectOsAction` immediately against the user's real active window /
  * open Chrome profile via the native Rust OS Engine.
@@ -1113,11 +1224,25 @@ export async function executeDirectOsAction(
       };
     }
     case "scroll": {
+      stopContinuousScroll();
       const target = resolveTargetHint(false);
       const res = await osDriveScroll(action.deltaY, target);
       return {
         ok: Boolean(res?.ok),
         message: res?.ok ? action.summary : res?.message || "Could not scroll.",
+        toolName: "scroll_screen",
+      };
+    }
+    case "continuous_scroll": {
+      const target = resolveTargetHint(false);
+      startContinuousScroll({
+        direction: action.direction,
+        fast: action.fast,
+        target,
+      });
+      return {
+        ok: true,
+        message: action.summary,
         toolName: "scroll_screen",
       };
     }

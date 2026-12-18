@@ -1,12 +1,28 @@
 import type { SemanticDomSnapshot } from "@rico/protocol";
 import { getChromeExtensionBridge } from "./extension-bridge";
 import {
+  classifySteeringVsNewTask,
   hasValidUserInstruction,
+  isMultiStepCompoundGoal,
   isUrlRelatedToGoal,
+  splitCompoundParallelGoal,
 } from "./user-intent-guard";
 
-export { hasValidUserInstruction, isUrlRelatedToGoal };
+export {
+  classifySteeringVsNewTask,
+  hasValidUserInstruction,
+  isMultiStepCompoundGoal,
+  isUrlRelatedToGoal,
+  splitCompoundParallelGoal,
+};
 import {
+  backgroundClickOsViaBridge,
+  backgroundFocusUiaOsViaBridge,
+  backgroundKeyOsViaBridge,
+  backgroundPointClickOsViaBridge,
+  backgroundScrollOsViaBridge,
+  backgroundTypeOsViaBridge,
+  backgroundTypeRawOsViaBridge,
   driveBatchOsViaBridge,
   driveClickOsViaBridge,
   driveDragOsViaBridge,
@@ -18,6 +34,7 @@ import {
   launchOsAppViaBridge,
   windowActionOsViaBridge,
   type OsBridgeBatchOp,
+  type OsBridgeUiaSnapshot,
 } from "./os-bridge-client";
 
 /**
@@ -45,6 +62,7 @@ export type UniversalActionKind =
   | "hotkey"
   | "launch"
   | "focus"
+  | "focus_element"
   | "minimize"
   | "maximize"
   | "restore"
@@ -52,6 +70,7 @@ export type UniversalActionKind =
   | "screenshot_zoom"
   | "wait"
   | "note"
+  | "subtask"
   | "draw_overlay"
   | "confirm"
   | "stop"
@@ -59,8 +78,14 @@ export type UniversalActionKind =
 
 export interface UniversalLiveAction {
   action: UniversalActionKind;
+  /** Subtask checklist operation (Freefall `task add "..."`, `task activate N`, `task done N`). */
+  subtask_op?: "add" | "activate" | "done";
+  /** Subtask numeric ID (1-based). */
+  subtask_id?: number;
   /** Chrome Extension semantic DOM ref (e.g. "@e14") for ~300 ms zero-miss toolbar clicks. */
   ref?: string;
+  /** Native Windows UI Automation ref (e.g. "@u4" / "#4") for zero-miss background OS control! */
+  uia_ref?: string;
   /** Tight bounding box [ymin, xmin, ymax, xmax] in 0..1000 integer scale. */
   box_2d?: number[] | null;
   /** Drag end box or point [ymin, xmin, ymax, xmax] in 0..1000 scale. */
@@ -89,18 +114,19 @@ export interface UniversalLiveAction {
   summary?: string;
 }
 
-export const MAX_LONG_TASK_STEPS = 2000;
-export const DEFAULT_LONG_TASK_STEPS = 1000;
-export const DEFAULT_STANDARD_TASK_STEPS = 150;
+export const MAX_LONG_TASK_STEPS = 5000;
+export const DEFAULT_LONG_TASK_STEPS = 2500;
+export const DEFAULT_STANDARD_TASK_STEPS = 400;
 
 /**
  * Detects long-horizon / continuous tasks (playing Ludo or any online game, "keep playing",
- * "continue", building multi-slide decks, multi-page applications, watching/monitoring until
- * complete) so Rico allocates a 1,000-step budget, uses smart zero-cost DXGI change-waiting,
- * runs rolling progress checkpoints, and NEVER quits prematurely halfway through!
+ * "continue", creating docs/presentations/decks/reports end-to-end, multi-page applications,
+ * watching/monitoring until complete) so Rico allocates a generous 2,500-step budget (supporting
+ * tasks that run up to an hour), uses smart zero-cost DXGI change-waiting, runs rolling progress
+ * checkpoints, and NEVER quits prematurely halfway through!
  */
 export function isContinuousOrLongGoal(goal: string): boolean {
-  return /\b(play|keep\s+playing|keep\s+going|continue|don'?t\s+stop|do\s+not\s+stop|until|finish\s+the\s+game|win\s+the\s+game|ludo|chess|checkers|uno|tic\s*tac\s*toe|solitaire|poker|snake|tetris|wordle|game|rounds?|turns?|dice|watch\s+and|monitor|all\s+slides|full\s+presentation|entire\s+deck|whole\s+presentation|multi[- ]?slide|multiple\s+slides|complete\s+(?:the\s+)?(?:whole|entire|full)|finish\s+everything|end\s+to\s+end|from\s+start\s+to\s+finish|apply\s+to|fill\s+(?:out\s+)?(?:all|the\s+entire)|organize\s+all|every\s+(?:slide|page|item|file|email))\b/i.test(
+  return /\b(play|keep\s+playing|keep\s+going|continue|don'?t\s+stop|do\s+not\s+stop|until|finish\s+the\s+game|win\s+the\s+game|ludo|chess|checkers|uno|tic\s*tac\s*toe|solitaire|poker|snake|tetris|wordle|game|rounds?|turns?|dice|watch\s+and|monitor|all\s+slides|full\s+presentation|entire\s+deck|whole\s+presentation|multi[- ]?slide|multiple\s+slides|create\s+(?:a\s+)?(?:doc|document|report|proposal|presentation|deck|design|poster|spreadsheet|sheet|resume|cv)|make\s+(?:a\s+)?(?:doc|document|report|presentation|deck|design|poster|spreadsheet)|build\s+(?:a\s+)?(?:doc|presentation|deck|website|app|page|report)|complete\s+(?:the\s+)?(?:whole|entire|full)|finish\s+everything|end\s+to\s+end|from\s+start\s+to\s+finish|apply\s+to|fill\s+(?:out\s+)?(?:all|the\s+entire)|organize\s+all|every\s+(?:slide|page|item|file|email))\b/i.test(
     goal
   );
 }
@@ -125,7 +151,8 @@ export function isPresentationOrDeckGoal(goal: string): boolean {
 export function needsReasoningBrain(goal: string): boolean {
   return (
     isPresentationOrDeckGoal(goal) ||
-    /\b(wordle|chess|sudoku|crossword|puzzle|riddle|solve|deduce|debug|fix\s+the\s+bug|analyze|compare|strategy)\b/i.test(
+    isMultiStepCompoundGoal(goal) ||
+    /\b(2048|wordle|chess|sudoku|crossword|puzzle|riddle|solve|deduce|debug|fix\s+the\s+bug|analyze|compare|strategy)\b/i.test(
       goal
     )
   );
@@ -152,16 +179,18 @@ export function computeStepBudget(goal: string, requestedMaxSteps?: number): num
 export function isTerminalCompletionSummary(summary?: string): boolean {
   if (!summary) return false;
   const clean = summary.trim();
-  // Explicitly reject obvious partial/single-turn summaries
+  // Explicitly reject obvious partial/single-turn/navigation-only summaries
   if (
-    /\b(rolled\s+(?:the\s+)?dice|clicked\s+(?:the\s+)?dice|one\s+turn|single\s+turn|first\s+turn|turn\s+\d+|round\s+\d+|opened\s+the\s+(?:game|page|site)|started\s+the\s+game|created\s+slide\s+1|page\s+1\s+done)\b/i.test(
+    /\b(rolled\s+(?:the\s+)?dice|clicked\s+(?:the\s+)?dice|one\s+turn|single\s+turn|first\s+turn|turn\s+\d+|round\s+\d+|opened\s+(?:the\s+)?(?:game|page|site|canva|chrome|app|tab|url)|started\s+the\s+game|created\s+(?:blank|empty)\s+(?:doc|page|slide)|created\s+slide\s+1|page\s+1\s+done)\b/i.test(
       clean
     ) &&
-    !/\b(game\s+over|won|victory|match\s+ended|all\s+slides|100%\s+complete|exported)\b/i.test(clean)
+    !/\b(game\s+over|won|victory|match\s+ended|all\s+slides|100%\s+complete|exported|and\s+(?:wrote|filled|formatted|completed|finished))\b/i.test(
+      clean
+    )
   ) {
     return false;
   }
-  return /\b(game\s+over|you\s+won|victory|match\s+(?:ended|finished|over|won|lost)|winner|lost\s+the\s+game|finished\s+the\s+(?:entire|whole|full)\s+game|all\s+slides\s+(?:complete|completed|finished|created|done)|entire\s+(?:deck|presentation|form|application|task)\s+(?:complete|completed|finished|submitted|done)|fully\s+(?:completed|finished|submitted|exported)|user\s+(?:stopped|asked\s+to\s+stop))\b/i.test(
+  return /\b(game\s+over|you\s+won|victory|match\s+(?:ended|finished|over|won|lost)|winner|lost\s+the\s+game|finished\s+the\s+(?:entire|whole|full)\s+game|all\s+slides\s+(?:complete|completed|finished|created|done)|entire\s+(?:deck|presentation|doc|document|report|form|application|task)\s+(?:complete|completed|finished|submitted|done)|fully\s+(?:completed|finished|submitted|exported)|(?:created|wrote|built|designed|formatted|filled|finished|completed)\s+(?:and\s+(?:wrote|filled|formatted|saved|exported)\s+)?(?:the\s+|your\s+)?(?:full\s+|entire\s+)?(?:canva\s+)?(?:doc|document|report|proposal|presentation|deck|design|spreadsheet|resume|cv|page)|user\s+(?:stopped|asked\s+to\s+stop))\b/i.test(
     clean
   );
 }
@@ -298,6 +327,9 @@ export interface BatchExecutionOutcome {
   droppedCount: number;
   usedExtensionDom: boolean;
   usedFastPaste: boolean;
+  usedWindowsUia?: boolean;
+  usedBackgroundMode?: boolean;
+  needsDriveEscalation?: boolean;
   labels: string[];
   message: string;
   latencyMs: number;
@@ -396,7 +428,58 @@ export function formatHybridDomForPrompt(
   if (lines.length === 0) return "";
   return [
     `LIVE CHROME EXTENSION DOM (@eN FAST LANE — ${extSnap.title} | ${extSnap.url}):`,
-    "PREFER returning `\"ref\": \"@eN\"` for any matching toolbar button, menu, tab, or input below (executes in ~300 ms with zero miss!). Use `box_2d` ONLY for pure `<canvas>` areas or controls missing from this list.",
+    "PREFER `click @eN` / `type @eN \"...\"` for any matching toolbar button, menu, tab, or input below (executes in ~300 ms with zero miss!). Use `clickbox` ONLY for pure `<canvas>` areas or controls missing from this list.",
+    ...lines,
+  ].join("\n");
+}
+
+/**
+ * Formats Windows UI Automation (`#1..#N`) controls from the active or background window
+ * in Freefall's compact element-table format so the model can emit `press #4`, `type #2 "..."`,
+ * or `focus #3` with zero pixel guessing and full Background Mode compatibility!
+ */
+export function formatWindowsUiaForPrompt(
+  uiaSnap: OsBridgeUiaSnapshot | null,
+  coordWidth: number,
+  coordHeight: number,
+  origin?: { x: number; y: number },
+  maxElements = 42
+): string {
+  if (!uiaSnap?.ok || !uiaSnap.elements?.length) return "";
+  const ox = origin?.x ?? 0;
+  const oy = origin?.y ?? 0;
+  const safeW = Math.max(1, coordWidth);
+  const safeH = Math.max(1, coordHeight);
+  const lines: string[] = [];
+
+  for (const el of uiaSnap.elements) {
+    if (lines.length >= maxElements) break;
+    if (el.is_sensitive || el.is_offscreen || !el.is_enabled) continue;
+    const numMatch = el.ref_id.match(/(\d+)$/);
+    if (!numMatch) continue;
+    const hashId = `#${numMatch[1]}`;
+    const label = (el.name || el.automation_id || "").replace(/\s+/g, " ").trim();
+    if (!label && !el.supports_value && !el.supports_invoke) continue;
+    const cx = Math.max(
+      0,
+      Math.min(1000, Math.round(((el.rect.x + el.rect.width / 2 - ox) / safeW) * 1000))
+    );
+    const cy = Math.max(
+      0,
+      Math.min(1000, Math.round(((el.rect.y + el.rect.height / 2 - oy) / safeH) * 1000))
+    );
+    const valHint =
+      el.value && el.value !== "[REDACTED]"
+        ? ` val="${el.value.replace(/\s+/g, " ").slice(0, 36)}"`
+        : "";
+    lines.push(
+      `${hashId} [${el.control_type}] "${label.slice(0, 56)}"${valHint} @(${cx},${cy})`
+    );
+  }
+  if (lines.length === 0) return "";
+  return [
+    `WINDOWS UI ELEMENTS (#N EXACT CONTROL — ${uiaSnap.window_title} | ${uiaSnap.process_name}):`,
+    "PREFER `press #N`, `type #N \"text\"`, or `focus #N` whenever your target is listed below — faster, zero-miss, and works in Background Mode without hijacking the mouse!",
     ...lines,
   ].join("\n");
 }
@@ -523,6 +606,10 @@ class RicoUnifiedLiveBrain {
     targetHwnd?: number;
     targetTitle?: string;
     extensionConnected?: boolean;
+    /** Optional Chrome Extension tabId for parallel background tab work. */
+    tabId?: number;
+    /** "background" uses UIA + Win32 PostMessage (zero mouse/focus steal); "drive" uses SendInput. */
+    executionMode?: "background" | "drive";
     shouldAbort?: () => boolean;
     /** Optional override for unit/integration tests without hitting live OS SendInput. */
     dryRunExecutor?: (action: UniversalLiveAction) => Promise<{ ok: boolean; label: string }>;
@@ -533,6 +620,10 @@ class RicoUnifiedLiveBrain {
     let executedCount = 0;
     let usedExtensionDom = false;
     let usedFastPaste = false;
+    let usedWindowsUia = false;
+    let usedBackgroundMode = false;
+    let needsDriveEscalation = false;
+    const isBackgroundMode = opts.executionMode === "background" && Boolean(opts.targetHwnd);
 
     if (list.length === 0) {
       return {
@@ -567,13 +658,15 @@ class RicoUnifiedLiveBrain {
     }
 
     // Check if the batch can be dispatched as a single ultra-fast Rust `/drive/batch` call
-    // (only when NO dryRunExecutor, NO extension `@eN` refs, NO launch/focus/open_url, and >= 2 pure OS ops)
+    // (only in Drive mode when NO dryRunExecutor, NO UIA `#N` / Extension `@eN` refs, NO launch/focus/open_url, and >= 2 pure OS ops)
     const canUseSingleRustBatch =
       !opts.dryRunExecutor &&
+      !isBackgroundMode &&
       list.length >= 2 &&
       list.every(
         (a) =>
           !a.ref &&
+          !a.uia_ref &&
           (a.action === "click" ||
             a.action === "double_click" ||
             a.action === "right_click" ||
@@ -764,13 +857,149 @@ class RicoUnifiedLiveBrain {
 
       let stepOk = false;
 
+      // Path 0: Native Windows UI Automation `#N` / `@uN` (Exact, Zero-Miss, Background-Safe!)
+      if (act.uia_ref) {
+        try {
+          if (act.action === "focus_element") {
+            const r = await backgroundFocusUiaOsViaBridge({
+              target: act.uia_ref,
+              hwnd: opts.targetHwnd,
+              title: opts.targetTitle,
+            });
+            stepOk = Boolean(r?.ok);
+            if (stepOk) {
+              usedWindowsUia = true;
+              usedBackgroundMode = true;
+            }
+          } else if (
+            act.action === "click" ||
+            act.action === "double_click" ||
+            act.action === "right_click"
+          ) {
+            const r = await backgroundClickOsViaBridge({
+              target: act.uia_ref,
+              hwnd: opts.targetHwnd,
+              title: opts.targetTitle,
+            });
+            if (r?.ok) {
+              stepOk = true;
+              usedWindowsUia = true;
+              usedBackgroundMode = true;
+            } else if (r?.fallback_rect) {
+              // Self-healing fallback: UIA located the exact control rect even though it lacks
+              // InvokePattern — click its exact center via background PostMessage or Drive!
+              const cxPx = r.fallback_rect.x + Math.round(r.fallback_rect.width / 2);
+              const cyPx = r.fallback_rect.y + Math.round(r.fallback_rect.height / 2);
+              if (isBackgroundMode && opts.targetHwnd) {
+                const bg = await backgroundPointClickOsViaBridge({
+                  hwnd: opts.targetHwnd,
+                  x: cxPx,
+                  y: cyPx,
+                  normalized: false,
+                  button:
+                    act.action === "double_click"
+                      ? "double"
+                      : act.action === "right_click"
+                        ? "right"
+                        : "left",
+                });
+                stepOk = Boolean(bg?.ok);
+                if (stepOk) usedBackgroundMode = true;
+                if (bg?.needs_drive_mode) needsDriveEscalation = true;
+              } else {
+                const drv = await driveClickOsViaBridge({
+                  x: cxPx,
+                  y: cyPx,
+                  normalized: false,
+                  button:
+                    act.action === "double_click"
+                      ? "double"
+                      : act.action === "right_click"
+                        ? "right"
+                        : "left",
+                  click: true,
+                  label,
+                  ...targetHint,
+                });
+                stepOk = Boolean(drv?.ok);
+              }
+            }
+          } else if ((act.action === "type" || act.action === "paste") && typeof act.text === "string") {
+            const r = await backgroundTypeOsViaBridge({
+              target: act.uia_ref,
+              text: act.text,
+              hwnd: opts.targetHwnd,
+              title: opts.targetTitle,
+            });
+            if (r?.ok) {
+              stepOk = true;
+              usedWindowsUia = true;
+              usedBackgroundMode = true;
+              if (act.press_enter) {
+                if (isBackgroundMode && opts.targetHwnd) {
+                  await backgroundKeyOsViaBridge({ hwnd: opts.targetHwnd, key: "Enter" });
+                } else {
+                  await driveHotkeyOsViaBridge("Enter", targetHint);
+                }
+              }
+            } else if (r?.fallback_rect) {
+              // Self-healing fallback: focus via UIA + background typing (or click + paste in Drive!)
+              const cxPx = r.fallback_rect.x + Math.round(r.fallback_rect.width / 2);
+              const cyPx = r.fallback_rect.y + Math.round(r.fallback_rect.height / 2);
+              await backgroundFocusUiaOsViaBridge({
+                target: act.uia_ref,
+                hwnd: opts.targetHwnd,
+                title: opts.targetTitle,
+              }).catch(() => null);
+              if (isBackgroundMode && opts.targetHwnd) {
+                await backgroundPointClickOsViaBridge({
+                  hwnd: opts.targetHwnd,
+                  x: cxPx,
+                  y: cyPx,
+                  normalized: false,
+                });
+                await sleep(30);
+                const bg = await backgroundTypeRawOsViaBridge({
+                  hwnd: opts.targetHwnd,
+                  text: act.text,
+                  pressEnter: Boolean(act.press_enter),
+                });
+                stepOk = Boolean(bg?.ok);
+                if (stepOk) usedBackgroundMode = true;
+                if (bg?.needs_drive_mode) needsDriveEscalation = true;
+              } else {
+                await driveClickOsViaBridge({
+                  x: cxPx,
+                  y: cyPx,
+                  normalized: false,
+                  click: true,
+                  label,
+                  ...targetHint,
+                });
+                await sleep(40);
+                const drv = await drivePasteOsViaBridge(act.text, {
+                  pressEnter: Boolean(act.press_enter),
+                  restoreClipboard: true,
+                  ...targetHint,
+                });
+                stepOk = Boolean(drv?.ok);
+                if (stepOk) usedFastPaste = true;
+              }
+            }
+          }
+        } catch {
+          stepOk = false;
+        }
+      }
+
       // Path A: Chrome Extension `@eN` DOM Fast Lane (~300 ms zero-miss toolbar clicks/fills!)
-      if (canUseExt && act.ref) {
+      if (!stepOk && canUseExt && act.ref) {
         try {
           if (act.action === "click" || act.action === "double_click" || act.action === "right_click") {
             const r = await extBridge.act({
               action: act.action,
               elementRef: act.ref,
+              tabId: opts.tabId,
             });
             stepOk = r.ok;
             usedExtensionDom = stepOk || usedExtensionDom;
@@ -779,11 +1008,12 @@ class RicoUnifiedLiveBrain {
               action: "type",
               elementRef: act.ref,
               text: act.text,
+              tabId: opts.tabId,
             });
             stepOk = r.ok;
             usedExtensionDom = stepOk || usedExtensionDom;
             if (stepOk && act.press_enter) {
-              await extBridge.act({ action: "press", key: "Enter" });
+              await extBridge.act({ action: "press", key: "Enter", tabId: opts.tabId });
             }
           }
         } catch {
@@ -791,8 +1021,59 @@ class RicoUnifiedLiveBrain {
         }
       }
 
-      // Path B: Native OS Drive / Launcher / Focus fallback (or when no `@eN` ref)
-      if (!stepOk) {
+      // Path B: Native Win32 Background `PostMessage` Lane (zero mouse hijack, zero focus steal!)
+      if (!stepOk && isBackgroundMode && opts.targetHwnd) {
+        if (act.action === "click" || act.action === "double_click" || act.action === "right_click") {
+          const box = parseNormalizedBox2d(act.box_2d, opts.screenWidth, opts.screenHeight);
+          if (box) {
+            const bg = await backgroundPointClickOsViaBridge({
+              hwnd: opts.targetHwnd,
+              x: box.cxNorm,
+              y: box.cyNorm,
+              normalized: true,
+              button:
+                act.action === "double_click"
+                  ? "double"
+                  : act.action === "right_click"
+                    ? "right"
+                    : "left",
+            });
+            stepOk = Boolean(bg?.ok);
+            if (stepOk) usedBackgroundMode = true;
+            if (bg?.needs_drive_mode) needsDriveEscalation = true;
+          }
+        } else if (act.action === "scroll") {
+          const bg = await backgroundScrollOsViaBridge({
+            hwnd: opts.targetHwnd,
+            deltaY: typeof act.delta_y === "number" ? act.delta_y : -360,
+          });
+          stepOk = Boolean(bg?.ok);
+          if (stepOk) usedBackgroundMode = true;
+          if (bg?.needs_drive_mode) needsDriveEscalation = true;
+        } else if ((act.action === "type" || act.action === "paste") && typeof act.text === "string") {
+          const bg = await backgroundTypeRawOsViaBridge({
+            hwnd: opts.targetHwnd,
+            text: act.text,
+            pressEnter: Boolean(act.press_enter),
+          });
+          stepOk = Boolean(bg?.ok);
+          if (stepOk) usedBackgroundMode = true;
+          if (bg?.needs_drive_mode) needsDriveEscalation = true;
+        } else if (act.action === "hotkey" && act.combo) {
+          const bg = await backgroundKeyOsViaBridge({
+            hwnd: opts.targetHwnd,
+            key: act.combo,
+          });
+          stepOk = Boolean(bg?.ok);
+          if (stepOk) usedBackgroundMode = true;
+          if (bg?.needs_drive_mode) needsDriveEscalation = true;
+        } else if (act.action === "drag") {
+          needsDriveEscalation = true;
+        }
+      }
+
+      // Path C: Native OS Drive / Launcher / Focus fallback (only in Drive mode, or for launch/focus/window ops)
+      if (!stepOk && (!isBackgroundMode || act.action === "launch" || act.action === "focus" || act.action === "minimize" || act.action === "maximize" || act.action === "restore" || act.action === "open_url")) {
         if (act.action === "click" || act.action === "double_click" || act.action === "right_click") {
           const box = parseNormalizedBox2d(act.box_2d, opts.screenWidth, opts.screenHeight);
           if (box) {
@@ -854,27 +1135,63 @@ class RicoUnifiedLiveBrain {
             stepOk = Boolean(res?.ok);
           }
         } else if (act.action === "hotkey" && act.combo) {
-          const res = await driveHotkeyOsViaBridge(act.combo, targetHint);
+          let res = await driveHotkeyOsViaBridge(act.combo, targetHint);
+          if (!res?.ok && !res?.aborted_by_user && !res?.emergency_stopped) {
+            if (targetHint.targetHwnd || targetHint.targetTitle) {
+              await focusOsWindowViaBridge({
+                hwnd: targetHint.targetHwnd,
+                title: targetHint.targetTitle,
+              }).catch(() => false);
+            }
+            await sleep(75);
+            res = await driveHotkeyOsViaBridge(act.combo, targetHint);
+          }
           stepOk = Boolean(res?.ok);
         } else if (act.action === "paste" && typeof act.text === "string") {
           usedFastPaste = true;
-          const res = await drivePasteOsViaBridge(act.text, {
+          let res = await drivePasteOsViaBridge(act.text, {
             pressEnter: Boolean(act.press_enter),
             restoreClipboard: true,
             ...targetHint,
           });
-          stepOk = Boolean(res?.ok);
-        } else if (act.action === "type" && typeof act.text === "string") {
-          if (act.text.length >= 18 || act.text.includes("\n")) {
-            usedFastPaste = true;
-            const res = await drivePasteOsViaBridge(act.text, {
+          if (!res?.ok && !res?.aborted_by_user && !res?.emergency_stopped) {
+            if (targetHint.targetHwnd || targetHint.targetTitle) {
+              await focusOsWindowViaBridge({
+                hwnd: targetHint.targetHwnd,
+                title: targetHint.targetTitle,
+              }).catch(() => false);
+            }
+            await sleep(75);
+            res = await drivePasteOsViaBridge(act.text, {
               pressEnter: Boolean(act.press_enter),
               restoreClipboard: true,
               ...targetHint,
             });
+          }
+          stepOk = Boolean(res?.ok);
+        } else if (act.action === "type" && typeof act.text === "string") {
+          if (act.text.length >= 18 || act.text.includes("\n")) {
+            usedFastPaste = true;
+            let res = await drivePasteOsViaBridge(act.text, {
+              pressEnter: Boolean(act.press_enter),
+              restoreClipboard: true,
+              ...targetHint,
+            });
+            if (!res?.ok && !res?.aborted_by_user && !res?.emergency_stopped) {
+              await sleep(75);
+              res = await drivePasteOsViaBridge(act.text, {
+                pressEnter: Boolean(act.press_enter),
+                restoreClipboard: true,
+                ...targetHint,
+              });
+            }
             stepOk = Boolean(res?.ok);
           } else {
-            const res = await driveTypeOsViaBridge(act.text, targetHint);
+            let res = await driveTypeOsViaBridge(act.text, targetHint);
+            if (!res?.ok && !res?.aborted_by_user && !res?.emergency_stopped) {
+              await sleep(75);
+              res = await driveTypeOsViaBridge(act.text, targetHint);
+            }
             stepOk = Boolean(res?.ok);
             if (stepOk && act.press_enter) {
               await sleep(32);
@@ -882,10 +1199,17 @@ class RicoUnifiedLiveBrain {
             }
           }
         } else if (act.action === "scroll") {
-          const res = await driveScrollOsViaBridge(
+          let res = await driveScrollOsViaBridge(
             typeof act.delta_y === "number" ? act.delta_y : -360,
             targetHint
           );
+          if (!res?.ok && !res?.aborted_by_user && !res?.emergency_stopped) {
+            await sleep(75);
+            res = await driveScrollOsViaBridge(
+              typeof act.delta_y === "number" ? act.delta_y : -360,
+              targetHint
+            );
+          }
           stepOk = Boolean(res?.ok);
         } else if (act.action === "launch" && act.app) {
           const res = await launchOsAppViaBridge(act.app, act.url);
@@ -906,7 +1230,8 @@ class RicoUnifiedLiveBrain {
         } else if (act.action === "open_url" && act.url) {
           if (canUseExt) {
             try {
-              await extBridge.openTab(act.url, true);
+              const onBlankTab = Boolean(opts.targetTitle && /\bnew\s+tab\b/i.test(opts.targetTitle));
+              await extBridge.openTab(act.url, !onBlankTab);
               stepOk = true;
               usedExtensionDom = true;
             } catch {
@@ -914,19 +1239,37 @@ class RicoUnifiedLiveBrain {
             }
           }
           if (!stepOk) {
-            const launched = await launchOsAppViaBridge(act.url);
-            if (launched?.ok) {
-              stepOk = true;
-            } else {
-              await driveHotkeyOsViaBridge("Ctrl+T", targetHint);
-              await sleep(85);
-              await drivePasteOsViaBridge(act.url, {
+            // If Chrome is ALREADY on a blank New Tab, navigate directly inside it (Ctrl+L -> paste -> Enter)
+            // instead of spawning an extra tab!
+            const onBlankChromeTab = Boolean(
+              opts.targetTitle && /\bnew\s+tab\b/i.test(opts.targetTitle)
+            );
+            if (onBlankChromeTab) {
+              await driveHotkeyOsViaBridge("Ctrl+L", targetHint);
+              await sleep(60);
+              const pasted = await drivePasteOsViaBridge(act.url, {
                 pressEnter: true,
                 restoreClipboard: true,
                 ...targetHint,
               });
-              stepOk = true;
-              usedFastPaste = true;
+              stepOk = Boolean(pasted?.ok);
+              usedFastPaste = stepOk;
+            }
+            if (!stepOk) {
+              const launched = await launchOsAppViaBridge(act.url);
+              if (launched?.ok) {
+                stepOk = true;
+              } else {
+                await driveHotkeyOsViaBridge("Ctrl+T", targetHint);
+                await sleep(85);
+                await drivePasteOsViaBridge(act.url, {
+                  pressEnter: true,
+                  restoreClipboard: true,
+                  ...targetHint,
+                });
+                stepOk = true;
+                usedFastPaste = true;
+              }
             }
           }
         }
@@ -948,6 +1291,9 @@ class RicoUnifiedLiveBrain {
       droppedCount: list.length - executedCount,
       usedExtensionDom,
       usedFastPaste,
+      usedWindowsUia,
+      usedBackgroundMode,
+      needsDriveEscalation,
       labels,
       message: labels.length > 0 ? labels.join(" → ") : "Done.",
       latencyMs: Math.round(performance.now() - t0),
@@ -955,7 +1301,7 @@ class RicoUnifiedLiveBrain {
   }
 }
 
-const BRAIN_SINGLETON_VERSION = 77;
+const BRAIN_SINGLETON_VERSION = 79;
 
 const globalForLiveBrain = globalThis as unknown as {
   __ricoUnifiedLiveBrain?: RicoUnifiedLiveBrain;
