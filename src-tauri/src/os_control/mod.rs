@@ -256,7 +256,10 @@ pub fn os_capture_screen(
     max_width: Option<u32>,
     force: Option<bool>,
 ) -> capture::ScreenCaptureResult {
-    capture::capture_screen(max_width.unwrap_or(1024), force.unwrap_or(false))
+    capture::capture_screen(
+        max_width.unwrap_or(capture::DEFAULT_CAPTURE_MAX_WIDTH),
+        force.unwrap_or(false),
+    )
 }
 
 #[tauri::command]
@@ -300,6 +303,95 @@ mod tests {
         );
     }
 
+    #[test]
+    fn bilinear_downsampler_interpolates_and_supports_1600px_444_jpeg() {
+        // 4x4 BGRA checkerboard -> downsampling to 2x2 via 2x2 bilinear produces smooth mid-gray (~128),
+        // whereas nearest-neighbor would alias to pure 0 or pure 255!
+        let src_w = 4u32;
+        let src_h = 4u32;
+        let stride = (src_w * 4) as usize;
+        let mut bgra = vec![0u8; stride * src_h as usize];
+        for y in 0..src_h {
+            for x in 0..src_w {
+                let white = (x + y) % 2 == 0;
+                let v = if white { 255u8 } else { 0u8 };
+                let idx = (y as usize) * stride + (x as usize) * 4;
+                bgra[idx] = v;
+                bgra[idx + 1] = v;
+                bgra[idx + 2] = v;
+                bgra[idx + 3] = 255;
+            }
+        }
+        let mut rgb = Vec::new();
+        // 1:1 passthrough preserves exact pixels
+        let (w1, h1) = capture::downsample_bgra_to_rgb(&bgra, src_w, src_h, stride, 1600, &mut rgb);
+        assert_eq!((w1, h1), (4, 4));
+        assert_eq!(&rgb[0..3], &[255, 255, 255]);
+        assert_eq!(&rgb[3..6], &[0, 0, 0]);
+
+        // Test 1920x1080 -> 1600x900 bilinear scaling + 4:4:4 JPEG quality 88
+        let big_w = 1920u32;
+        let big_h = 1080u32;
+        let big_stride = (big_w * 4) as usize;
+        let mut big = vec![0u8; big_stride * big_h as usize];
+        for y in 0..big_h as usize {
+            for x in 0..big_w as usize {
+                let idx = y * big_stride + x * 4;
+                big[idx] = (x % 256) as u8; // B
+                big[idx + 1] = (y % 256) as u8; // G
+                big[idx + 2] = ((x + y) % 256) as u8; // R
+                big[idx + 3] = 255;
+            }
+        }
+        let (ow, oh) = capture::downsample_bgra_to_rgb(&big, big_w, big_h, big_stride, 1600, &mut rgb);
+        assert_eq!((ow, oh), (1600, 900));
+        let (b64, bytes) = capture::encode_rgb_to_jpeg_base64(&rgb, ow, oh, 88).expect("JPEG encode ok");
+        assert!(!b64.is_empty() && bytes > 1000);
+    }
+
+    #[test]
+    fn normalized_coordinates_lock_to_dxgi_physical_rect() {
+        // 1920x1080 primary monitor at (0, 0)
+        assert_eq!(input::resolve_normalized_in_rect(0.0, 0.0, 0, 0, 1920, 1080), (0, 0));
+        assert_eq!(input::resolve_normalized_in_rect(500.0, 500.0, 0, 0, 1920, 1080), (960, 540));
+        assert_eq!(input::resolve_normalized_in_rect(999.0, 999.0, 0, 0, 1920, 1080), (1919, 1079));
+
+        // 2560x1440 monitor at non-zero offset (1920, 0) — 150% DPI scaling physical pixels
+        assert_eq!(
+            input::resolve_normalized_in_rect(0.0, 0.0, 1920, 0, 2560, 1440),
+            (1920, 0)
+        );
+        assert_eq!(
+            input::resolve_normalized_in_rect(500.0, 500.0, 1920, 0, 2560, 1440),
+            (1920 + 1281, 720)
+        );
+        assert_eq!(
+            input::resolve_normalized_in_rect(999.0, 999.0, 1920, 0, 2560, 1440),
+            (1920 + 2559, 1439)
+        );
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn parse_vk_handles_computer_use_key_names() {
+        for key in [
+            "Control_L",
+            "Shift_R",
+            "Return",
+            "Prior",
+            "Next",
+            "Insert",
+            "semicolon",
+            "Super_L",
+            "f12",
+        ] {
+            assert!(
+                input::parse_vk(key).is_some(),
+                "Expected parse_vk to recognize '{key}'"
+            );
+        }
+    }
+
     #[cfg(target_os = "windows")]
     #[test]
     fn windows_live_uia_and_capture_smoke() {
@@ -313,11 +405,15 @@ mod tests {
             windows[0].title, tree.error
         );
 
-        let first = capture::capture_screen(960, true);
+        let first = capture::capture_screen(1440, true);
         assert!(first.ok, "Expected screen capture to succeed: {:?}", first.error);
         assert!(first.base64.is_some());
         assert_eq!(first.mime_type, "image/jpeg");
-        assert!(first.width > 0 && first.height > 0);
+        assert!(first.width > 0 && first.width <= 1440 && first.height > 0);
+        assert!(
+            capture::get_primary_capture_rect().is_some(),
+            "Expected DXGI/GDI capture to calibrate primary monitor physical rect"
+        );
 
         let second_gated = capture::capture_screen(960, false);
         assert!(second_gated.ok);

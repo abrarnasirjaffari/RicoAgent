@@ -5,7 +5,9 @@
  * execute Drive Mode `SendInput`, and capture change-gated DXGI screenshots.
  */
 
-const OS_BRIDGE_BASE = process.env.RICO_OS_BRIDGE_URL || "http://127.0.0.1:3011";
+function getOsBridgeBase(): string {
+  return process.env.RICO_OS_BRIDGE_URL || "http://127.0.0.1:3011";
+}
 
 export interface OsBridgeHealth {
   ok: boolean;
@@ -149,6 +151,8 @@ export interface OsBridgeCaptureResult {
   height: number;
   screen_width: number;
   screen_height: number;
+  origin_x?: number;
+  origin_y?: number;
   mime_type: string;
   base64: string | null;
   byte_size: number;
@@ -165,7 +169,7 @@ async function requestOsBridge<T>(
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    const res = await fetch(`${OS_BRIDGE_BASE}${path}`, {
+    const res = await fetch(`${getOsBridgeBase()}${path}`, {
       method,
       headers: body ? { "Content-Type": "application/json" } : undefined,
       body: body ? JSON.stringify(body) : undefined,
@@ -324,13 +328,68 @@ export async function driveClickOsViaBridge(opts: {
   x: number;
   y: number;
   normalized?: boolean;
-  button?: "left" | "right" | "double";
+  button?: "left" | "right" | "double" | "triple" | "middle";
   click?: boolean;
   label?: string;
   targetHwnd?: number;
   targetTitle?: string;
 }): Promise<OsBridgeDriveResult | null> {
   return requestOsBridge<OsBridgeDriveResult>("/drive/click", "POST", opts);
+}
+
+export async function driveMoveOsViaBridge(opts: {
+  x: number;
+  y: number;
+  normalized?: boolean;
+  label?: string;
+  targetHwnd?: number;
+  targetTitle?: string;
+}): Promise<OsBridgeDriveResult | null> {
+  return requestOsBridge<OsBridgeDriveResult>("/drive/move", "POST", opts);
+}
+
+export async function driveMouseDownOsViaBridge(opts: {
+  x: number;
+  y: number;
+  normalized?: boolean;
+  button?: "left" | "right" | "middle";
+  label?: string;
+  targetHwnd?: number;
+  targetTitle?: string;
+}): Promise<OsBridgeDriveResult | null> {
+  return requestOsBridge<OsBridgeDriveResult>("/drive/mouse-down", "POST", opts);
+}
+
+export async function driveMouseUpOsViaBridge(opts: {
+  x: number;
+  y: number;
+  normalized?: boolean;
+  button?: "left" | "right" | "middle";
+  label?: string;
+  targetHwnd?: number;
+  targetTitle?: string;
+}): Promise<OsBridgeDriveResult | null> {
+  return requestOsBridge<OsBridgeDriveResult>("/drive/mouse-up", "POST", opts);
+}
+
+export async function driveKeyDownOsViaBridge(
+  key: string,
+  target?: { targetHwnd?: number; targetTitle?: string }
+): Promise<OsBridgeDriveResult | null> {
+  return requestOsBridge<OsBridgeDriveResult>("/drive/key-down", "POST", {
+    key,
+    ...target,
+  });
+}
+
+export async function driveKeyUpOsViaBridge(
+  key: string,
+  target?: { targetHwnd?: number; targetTitle?: string }
+): Promise<OsBridgeDriveResult | null> {
+  return requestOsBridge<OsBridgeDriveResult>("/drive/key-up", "POST", {
+    key,
+    ...target,
+  });
 }
 
 export async function resumeOsEngineViaBridge(): Promise<void> {
@@ -364,6 +423,22 @@ export async function driveScrollOsViaBridge(
   return requestOsBridge<OsBridgeDriveResult>("/drive/scroll", "POST", {
     deltaY,
     ...target,
+  });
+}
+
+export async function driveScrollAtOsViaBridge(opts: {
+  x?: number;
+  y?: number;
+  normalized?: boolean;
+  direction: "up" | "down" | "left" | "right";
+  magnitude?: number;
+  targetHwnd?: number;
+  targetTitle?: string;
+}): Promise<OsBridgeDriveResult | null> {
+  return requestOsBridge<OsBridgeDriveResult>("/drive/scroll", "POST", {
+    ...opts,
+    normalized: opts.normalized ?? true,
+    magnitude: opts.magnitude ?? 5,
   });
 }
 
@@ -416,10 +491,12 @@ export async function driveBatchOsViaBridge(
 export async function captureOsScreenViaBridge(opts?: {
   maxWidth?: number;
   force?: boolean;
+  quality?: number;
 }): Promise<OsBridgeCaptureResult | null> {
   return requestOsBridge<OsBridgeCaptureResult>("/capture", "POST", {
-    maxWidth: opts?.maxWidth ?? 1024,
+    maxWidth: opts?.maxWidth ?? 1440,
     force: opts?.force ?? false,
+    ...(typeof opts?.quality === "number" ? { quality: opts.quality } : {}),
   });
 }
 

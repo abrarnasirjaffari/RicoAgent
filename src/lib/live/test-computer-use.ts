@@ -365,6 +365,79 @@ async function runTests() {
     assert.ok(listed.some((t) => t.taskId === traceId));
   });
 
+  await test("6b. Phase 2 native computer_use OS bridge endpoints (triple/middle/move/mouse_down/up/key_down/up/4-way scroll)", async () => {
+    const http = await import("node:http");
+    const received: Array<{ path: string; body: Record<string, unknown> }> = [];
+    const srv = http.createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on("data", (c) => chunks.push(c));
+      req.on("end", () => {
+        const raw = Buffer.concat(chunks).toString("utf8");
+        const parsed = raw ? (JSON.parse(raw) as Record<string, unknown>) : {};
+        received.push({ path: req.url || "", body: parsed });
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            ok: true,
+            action: req.url || "",
+            aborted_by_user: false,
+            emergency_stopped: false,
+            message: "ok",
+          })
+        );
+      });
+    });
+
+    await new Promise<void>((resolve) => srv.listen(0, "127.0.0.1", () => resolve()));
+    const addr = srv.address();
+    const port = typeof addr === "object" && addr ? addr.port : 0;
+    const prevBase = process.env.RICO_OS_BRIDGE_URL;
+    process.env.RICO_OS_BRIDGE_URL = `http://127.0.0.1:${port}`;
+    try {
+      const { executeComputerUseToolCall } = await import("./computer-use-agent");
+      const ctx = {
+        goal: "Exercise Phase 2 native desktop primitives",
+        captureScreen: async () => makeFakeFrame(samplePng, "hash_p2"),
+        shouldAbort: () => false,
+      };
+      const r1 = await executeComputerUseToolCall("triple_click", { x: 500, y: 500 }, ctx);
+      const r2 = await executeComputerUseToolCall("middle_click", { x: 500, y: 500 }, ctx);
+      const r3 = await executeComputerUseToolCall("move", { x: 320, y: 210 }, ctx);
+      const r4 = await executeComputerUseToolCall("mouse_down", { x: 320, y: 210, button: "left" }, ctx);
+      const r5 = await executeComputerUseToolCall("mouse_up", { x: 420, y: 210, button: "left" }, ctx);
+      const r6 = await executeComputerUseToolCall("key_down", { key: "Shift_L" }, ctx);
+      const r7 = await executeComputerUseToolCall("key_up", { key: "Shift_L" }, ctx);
+      const r8 = await executeComputerUseToolCall(
+        "scroll",
+        { x: 500, y: 500, direction: "right", magnitude_in_wheel_clicks: 4 },
+        ctx
+      );
+
+      for (const r of [r1, r2, r3, r4, r5, r6, r7, r8]) {
+        assert.equal(r.ok, true, `Expected tool to succeed, got: ${r.summary}`);
+      }
+      assert.equal(received.length, 8);
+      assert.equal(received[0].path, "/drive/click");
+      assert.equal(received[0].body.button, "triple");
+      assert.equal(received[1].path, "/drive/click");
+      assert.equal(received[1].body.button, "middle");
+      assert.equal(received[2].path, "/drive/move");
+      assert.equal(received[3].path, "/drive/mouse-down");
+      assert.equal(received[4].path, "/drive/mouse-up");
+      assert.equal(received[5].path, "/drive/key-down");
+      assert.equal(received[5].body.key, "Shift");
+      assert.equal(received[6].path, "/drive/key-up");
+      assert.equal(received[6].body.key, "Shift");
+      assert.equal(received[7].path, "/drive/scroll");
+      assert.equal(received[7].body.direction, "right");
+      assert.equal(received[7].body.magnitude, 4);
+    } finally {
+      if (prevBase === undefined) delete process.env.RICO_OS_BRIDGE_URL;
+      else process.env.RICO_OS_BRIDGE_URL = prevBase;
+      await new Promise<void>((resolve) => srv.close(() => resolve()));
+    }
+  });
+
   // Live API verification against real Google Interactions API (`gemini-helium` + `gemini-4-neon`)
   const apiKey = getConfiguredGeminiApiKey();
   if (apiKey) {

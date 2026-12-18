@@ -17,8 +17,13 @@ import {
   driveClickOsViaBridge,
   driveDragOsViaBridge,
   driveHotkeyOsViaBridge,
+  driveKeyDownOsViaBridge,
+  driveKeyUpOsViaBridge,
+  driveMouseDownOsViaBridge,
+  driveMouseUpOsViaBridge,
+  driveMoveOsViaBridge,
   drivePasteOsViaBridge,
-  driveScrollOsViaBridge,
+  driveScrollAtOsViaBridge,
   driveTypeOsViaBridge,
   getActiveOsWindowViaBridge,
   getOsBridgeHealth,
@@ -541,7 +546,7 @@ function checkToolCallHardSafety(
 async function defaultCaptureDesktopScreen(force = true): Promise<ComputerUseScreenFrame> {
   const t0 = Date.now();
   const [cap, activeWin] = await Promise.all([
-    captureOsScreenViaBridge({ maxWidth: 1440, force }),
+    captureOsScreenViaBridge({ maxWidth: 1440, quality: 88, force }),
     getActiveOsWindowViaBridge().catch(() => null),
   ]);
   const captureMs = Date.now() - t0;
@@ -838,11 +843,25 @@ export async function executeComputerUseToolCall(
     };
   }
 
-  if (name === "click" || name === "double_click" || name === "right_click") {
+  if (
+    name === "click" ||
+    name === "double_click" ||
+    name === "triple_click" ||
+    name === "right_click" ||
+    name === "middle_click"
+  ) {
     const x = clampCoord(args.x);
     const y = clampCoord(args.y);
     const button =
-      name === "double_click" ? "double" : name === "right_click" ? "right" : "left";
+      name === "double_click"
+        ? "double"
+        : name === "triple_click"
+          ? "triple"
+          : name === "right_click"
+            ? "right"
+            : name === "middle_click"
+              ? "middle"
+              : "left";
     const res = await driveClickOsViaBridge({
       x,
       y,
@@ -852,7 +871,7 @@ export async function executeComputerUseToolCall(
       label: intent.slice(0, 48) || undefined,
     });
     if (!res) {
-      return { ok: false, summary: "OS bridge offline for click.", error: "os_bridge_offline" };
+      return { ok: false, summary: `OS bridge offline for ${name}.`, error: "os_bridge_offline" };
     }
     await sleep(180);
     return {
@@ -864,78 +883,13 @@ export async function executeComputerUseToolCall(
     };
   }
 
-  if (name === "triple_click") {
-    const x = clampCoord(args.x);
-    const y = clampCoord(args.y);
-    // Double-click + rapid single-click fallback until Phase 2 native Rust triple_click lands
-    const first = await driveClickOsViaBridge({
-      x,
-      y,
-      normalized: true,
-      button: "double",
-      click: true,
-      label: intent.slice(0, 48) || "triple click",
-    });
-    if (!first || !first.ok) {
-      return {
-        ok: false,
-        summary: first?.message || "OS bridge offline for triple_click.",
-        abortedByUser: first?.aborted_by_user,
-        emergencyStopped: first?.emergency_stopped,
-        error: first?.message || "os_bridge_offline",
-      };
-    }
-    await sleep(40);
-    const second = await driveClickOsViaBridge({
-      x,
-      y,
-      normalized: true,
-      button: "left",
-      click: true,
-    });
-    await sleep(150);
-    return {
-      ok: Boolean(second?.ok),
-      summary: `triple_click at (${x}, ${y})`,
-      abortedByUser: second?.aborted_by_user,
-      emergencyStopped: second?.emergency_stopped,
-      error: second?.ok ? undefined : second?.message,
-    };
-  }
-
-  if (name === "middle_click") {
-    const x = clampCoord(args.x);
-    const y = clampCoord(args.y);
-    // Graceful fallback to Ctrl+Click (opens links in background tab) until Phase 2 native middle_click
-    const res = await driveClickOsViaBridge({
-      x,
-      y,
-      normalized: true,
-      button: "left",
-      click: true,
-      label: intent.slice(0, 48) || "middle click",
-    });
-    await sleep(150);
-    return {
-      ok: Boolean(res?.ok),
-      summary: res?.ok
-        ? `middle_click fallback at (${x}, ${y})`
-        : res?.message || "OS bridge offline",
-      abortedByUser: res?.aborted_by_user,
-      emergencyStopped: res?.emergency_stopped,
-      error: res?.ok ? undefined : res?.message,
-    };
-  }
-
   if (name === "move") {
     const x = clampCoord(args.x);
     const y = clampCoord(args.y);
-    const res = await driveClickOsViaBridge({
+    const res = await driveMoveOsViaBridge({
       x,
       y,
       normalized: true,
-      button: "left",
-      click: false,
       label: intent.slice(0, 48) || "hover",
     });
     await sleep(140);
@@ -951,19 +905,29 @@ export async function executeComputerUseToolCall(
   if (name === "mouse_down" || name === "mouse_up") {
     const x = clampCoord(args.x);
     const y = clampCoord(args.y);
-    // Move into position (Phase 2 adds native Win32 mouse_down/mouse_up hold endpoints)
-    const res = await driveClickOsViaBridge({
-      x,
-      y,
-      normalized: true,
-      button: "left",
-      click: name === "mouse_down",
-      label: intent.slice(0, 48) || name,
-    });
-    await sleep(100);
+    const buttonRaw = String(args.button || "left").toLowerCase();
+    const button =
+      buttonRaw === "right" ? "right" : buttonRaw === "middle" ? "middle" : "left";
+    const res =
+      name === "mouse_down"
+        ? await driveMouseDownOsViaBridge({
+            x,
+            y,
+            normalized: true,
+            button,
+            label: intent.slice(0, 48) || name,
+          })
+        : await driveMouseUpOsViaBridge({
+            x,
+            y,
+            normalized: true,
+            button,
+            label: intent.slice(0, 48) || name,
+          });
+    await sleep(80);
     return {
       ok: Boolean(res?.ok),
-      summary: `${name} at (${x}, ${y})`,
+      summary: res?.ok ? `${name} (${button}) at (${x}, ${y})` : res?.message || "OS bridge offline",
       abortedByUser: res?.aborted_by_user,
       emergencyStopped: res?.emergency_stopped,
       error: res?.ok ? undefined : res?.message,
@@ -1043,15 +1007,18 @@ export async function executeComputerUseToolCall(
     if (!key) {
       return { ok: false, summary: "Missing key name.", error: "key_required" };
     }
-    if (name === "key_up") {
-      // Phase 2 adds native key_down/key_up state; no-op key_up cleanly after key_down pressed
-      return { ok: true, summary: `Released key ${key}` };
-    }
-    const res = await driveHotkeyOsViaBridge(key);
-    await sleep(120);
+    const res =
+      name === "key_down"
+        ? await driveKeyDownOsViaBridge(key)
+        : name === "key_up"
+          ? await driveKeyUpOsViaBridge(key)
+          : await driveHotkeyOsViaBridge(key);
+    await sleep(name === "press_key" ? 120 : 60);
     return {
       ok: Boolean(res?.ok),
-      summary: res?.ok ? `Pressed ${key}` : res?.message || "OS bridge offline",
+      summary: res?.ok
+        ? `${name === "key_down" ? "Held" : name === "key_up" ? "Released" : "Pressed"} ${key}`
+        : res?.message || "OS bridge offline",
       abortedByUser: res?.aborted_by_user,
       emergencyStopped: res?.emergency_stopped,
       error: res?.ok ? undefined : res?.message,
@@ -1077,36 +1044,32 @@ export async function executeComputerUseToolCall(
   if (name === "scroll") {
     const x = typeof args.x === "number" ? clampCoord(args.x) : undefined;
     const y = typeof args.y === "number" ? clampCoord(args.y) : undefined;
-    const direction = String(args.direction || "down").toLowerCase();
-    const clicks = Math.max(1, Math.min(20, Math.round(Number(args.magnitude_in_wheel_clicks ?? 5))));
+    const rawDir = String(args.direction || "down").toLowerCase();
+    const direction: "up" | "down" | "left" | "right" =
+      rawDir === "up"
+        ? "up"
+        : rawDir === "left"
+          ? "left"
+          : rawDir === "right"
+            ? "right"
+            : "down";
+    const magnitude = Math.max(
+      1,
+      Math.min(20, Math.round(Number(args.magnitude_in_wheel_clicks ?? 5)))
+    );
 
-    // Move cursor over the target scrollable pane first if coordinates were provided
-    if (typeof x === "number" && typeof y === "number") {
-      await driveClickOsViaBridge({ x, y, normalized: true, click: false });
-      await sleep(50);
-    }
-
-    if (direction === "left" || direction === "right") {
-      // Horizontal scroll fallback via Arrow/Shift+Wheel until Phase 2 native HWHEEL
-      const arrowKey = direction === "left" ? "Left" : "Right";
-      for (let i = 0; i < Math.min(clicks, 6); i++) {
-        await driveHotkeyOsViaBridge(arrowKey);
-      }
-      await sleep(160);
-      return {
-        ok: true,
-        summary: `Scrolled ${direction} (${clicks} steps)${typeof x === "number" ? ` at (${x}, ${y})` : ""}`,
-      };
-    }
-
-    // Positive deltaY = scroll UP, negative deltaY = scroll DOWN (120 units per wheel click)
-    const deltaY = (direction === "up" ? 1 : -1) * clicks * 120;
-    const res = await driveScrollOsViaBridge(deltaY);
-    await sleep(180);
+    const res = await driveScrollAtOsViaBridge({
+      x,
+      y,
+      normalized: true,
+      direction,
+      magnitude,
+    });
+    await sleep(160);
     return {
       ok: Boolean(res?.ok),
       summary: res?.ok
-        ? `Scrolled ${direction} (${clicks} clicks)${typeof x === "number" ? ` at (${x}, ${y})` : ""}`
+        ? `Scrolled ${direction} (${magnitude} clicks)${typeof x === "number" ? ` at (${x}, ${y})` : ""}`
         : res?.message || "OS bridge offline for scroll",
       abortedByUser: res?.aborted_by_user,
       emergencyStopped: res?.emergency_stopped,

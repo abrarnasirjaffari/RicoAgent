@@ -278,8 +278,62 @@ fn handle_client<R: Runtime>(app: &AppHandle<R>, mut stream: TcpStream) {
             let res = input::drive_hotkey(combo);
             ("200 OK", json!(res))
         }
+        ("POST", "/drive/move") => {
+            let normalized = body
+                .get("normalized")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let raw_x = body.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let raw_y = body.get("y").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let (x, y) = if normalized {
+                input::resolve_normalized_primary_xy(raw_x, raw_y)
+            } else {
+                (raw_x.round() as i32, raw_y.round() as i32)
+            };
+            let label = body.get("label").and_then(|v| v.as_str());
+            let target_hwnd = body.get("targetHwnd").and_then(|v| v.as_i64()).map(|n| n as isize);
+            let target_title = body.get("targetTitle").and_then(|v| v.as_str());
+            if uia::ensure_target_window_focused(target_hwnd, target_title).is_some() {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let res = input::drive_move_and_click(app, x, y, "left", false, label);
+            ("200 OK", json!(res))
+        }
+        ("POST", "/drive/mouse-down") | ("POST", "/drive/mouse-up") => {
+            let down = path == "/drive/mouse-down";
+            let normalized = body
+                .get("normalized")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let raw_x = body.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let raw_y = body.get("y").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let (x, y) = if normalized {
+                input::resolve_normalized_primary_xy(raw_x, raw_y)
+            } else {
+                (raw_x.round() as i32, raw_y.round() as i32)
+            };
+            let button = body.get("button").and_then(|v| v.as_str()).unwrap_or("left");
+            let label = body.get("label").and_then(|v| v.as_str());
+            let target_hwnd = body.get("targetHwnd").and_then(|v| v.as_i64()).map(|n| n as isize);
+            let target_title = body.get("targetTitle").and_then(|v| v.as_str());
+            if uia::ensure_target_window_focused(target_hwnd, target_title).is_some() {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let res = input::drive_mouse_button_state(app, x, y, button, down, label);
+            ("200 OK", json!(res))
+        }
+        ("POST", "/drive/key-down") | ("POST", "/drive/key-up") => {
+            let down = path == "/drive/key-down";
+            let key = body.get("key").and_then(|v| v.as_str()).unwrap_or("");
+            let target_hwnd = body.get("targetHwnd").and_then(|v| v.as_i64()).map(|n| n as isize);
+            let target_title = body.get("targetTitle").and_then(|v| v.as_str());
+            if down && uia::ensure_target_window_focused(target_hwnd, target_title).is_some() {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let res = input::drive_key_state(key, down);
+            ("200 OK", json!(res))
+        }
         ("POST", "/drive/scroll") => {
-            let delta = body.get("deltaY").and_then(|v| v.as_i64()).unwrap_or(-480) as i32;
             let target_hwnd = body.get("targetHwnd").and_then(|v| v.as_i64()).map(|n| n as isize);
             let target_title = body.get("targetTitle").and_then(|v| v.as_str());
             let focused = uia::ensure_target_window_focused(target_hwnd, target_title);
@@ -287,7 +341,39 @@ fn handle_client<R: Runtime>(app: &AppHandle<R>, mut stream: TcpStream) {
                 std::thread::sleep(Duration::from_millis(20));
             }
             let rect = focused.map(|w| (w.x, w.y, w.width, w.height));
-            let res = input::drive_scroll(app, delta, rect);
+
+            let has_explicit_xy =
+                body.get("x").and_then(|v| v.as_f64()).is_some()
+                    && body.get("y").and_then(|v| v.as_f64()).is_some();
+            let target_xy = if has_explicit_xy {
+                let raw_x = body.get("x").and_then(|v| v.as_f64()).unwrap_or(500.0);
+                let raw_y = body.get("y").and_then(|v| v.as_f64()).unwrap_or(500.0);
+                let normalized = body
+                    .get("normalized")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
+                Some(if normalized {
+                    input::resolve_normalized_primary_xy(raw_x, raw_y)
+                } else {
+                    (raw_x.round() as i32, raw_y.round() as i32)
+                })
+            } else {
+                None
+            };
+
+            let res = if let Some(direction) = body.get("direction").and_then(|v| v.as_str()) {
+                let mag = body
+                    .get("magnitude")
+                    .or_else(|| body.get("magnitude_in_wheel_clicks"))
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(5) as i32;
+                input::drive_scroll_at(app, target_xy, direction, mag, rect)
+            } else {
+                let delta = body.get("deltaY").and_then(|v| v.as_i64()).unwrap_or(-480) as i32;
+                let dir = if delta <= 0 { "down" } else { "up" };
+                let mag = (delta.abs() / 120).clamp(3, 8);
+                input::drive_scroll_at(app, target_xy, dir, mag, rect)
+            };
             ("200 OK", json!(res))
         }
         ("POST", "/drive/paste") => {
@@ -352,9 +438,16 @@ fn handle_client<R: Runtime>(app: &AppHandle<R>, mut stream: TcpStream) {
             }
         }
         ("POST", "/capture") => {
-            let max_w = body.get("maxWidth").and_then(|v| v.as_u64()).unwrap_or(1024) as u32;
+            let max_w = body
+                .get("maxWidth")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(capture::DEFAULT_CAPTURE_MAX_WIDTH as u64) as u32;
             let force = body.get("force").and_then(|v| v.as_bool()).unwrap_or(false);
-            let res = capture::capture_screen(max_w, force);
+            let quality = body
+                .get("quality")
+                .and_then(|v| v.as_u64())
+                .map(|q| q.clamp(50, 95) as u8);
+            let res = capture::capture_screen_with_options(max_w, force, quality);
             ("200 OK", json!(res))
         }
         ("POST", "/capture/zoom") => {

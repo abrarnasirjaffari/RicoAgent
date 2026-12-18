@@ -92,15 +92,40 @@ fn screen_virtual_metrics() -> (i32, i32, i32, i32) {
     }
 }
 
+/// Maps Gemini `computer_use` normalized `0..999` coordinates strictly inside an exact
+/// physical monitor rectangle `(left, top, width, height)` so `0 -> left`, `500 -> center`,
+/// and `999 -> left + width - 1` (zero drift at 125%/150%/200% DPI across any resolution).
+pub fn resolve_normalized_in_rect(
+    norm_x: f64,
+    norm_y: f64,
+    left: i32,
+    top: i32,
+    width: i32,
+    height: i32,
+) -> (i32, i32) {
+    let w = width.max(1);
+    let h = height.max(1);
+    let nx = norm_x.clamp(0.0, 999.0);
+    let ny = norm_y.clamp(0.0, 999.0);
+    let cx = left + ((nx / 999.0) * ((w - 1) as f64)).round() as i32;
+    let cy = top + ((ny / 999.0) * ((h - 1) as f64)).round() as i32;
+    (
+        cx.clamp(left, left + w - 1),
+        cy.clamp(top, top + h - 1),
+    )
+}
+
 #[cfg(target_os = "windows")]
 pub fn resolve_normalized_primary_xy(norm_x: f64, norm_y: f64) -> (i32, i32) {
+    if let Some((left, top, width, height)) = crate::os_control::capture::get_primary_capture_rect()
+    {
+        return resolve_normalized_in_rect(norm_x, norm_y, left, top, width, height);
+    }
     use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
     unsafe {
-        let sw = GetSystemMetrics(SM_CXSCREEN).max(1) as f64;
-        let sh = GetSystemMetrics(SM_CYSCREEN).max(1) as f64;
-        let cx = ((norm_x.clamp(0.0, 1000.0) / 1000.0) * sw).round() as i32;
-        let cy = ((norm_y.clamp(0.0, 1000.0) / 1000.0) * sh).round() as i32;
-        (cx, cy)
+        let sw = GetSystemMetrics(SM_CXSCREEN).max(1);
+        let sh = GetSystemMetrics(SM_CYSCREEN).max(1);
+        resolve_normalized_in_rect(norm_x, norm_y, 0, 0, sw, sh)
     }
 }
 
@@ -143,17 +168,31 @@ fn send_mouse_abs_move(x: i32, y: i32) {
 }
 
 #[cfg(target_os = "windows")]
+fn mouse_button_flags(button: &str) -> (
+    windows::Win32::UI::Input::KeyboardAndMouse::MOUSE_EVENT_FLAGS,
+    windows::Win32::UI::Input::KeyboardAndMouse::MOUSE_EVENT_FLAGS,
+    u32,
+) {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP,
+        MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP,
+    };
+    match button.trim().to_ascii_lowercase().as_str() {
+        "right" => (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, 1),
+        "middle" => (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, 1),
+        "double" => (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, 2),
+        "triple" => (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, 3),
+        _ => (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, 1),
+    }
+}
+
+#[cfg(target_os = "windows")]
 fn send_mouse_button(button: &str) {
     use windows::Win32::UI::Input::KeyboardAndMouse::{
-        SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
-        MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEINPUT,
+        SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEINPUT,
     };
 
-    let (down_flag, up_flag, repeat) = match button {
-        "right" => (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, 1),
-        "double" => (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, 2),
-        _ => (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, 1),
-    };
+    let (down_flag, up_flag, repeat) = mouse_button_flags(button);
 
     // Brief 16 ms hover settle before pressing down so 60Hz games, HTML5 canvases,
     // Electron apps, and React menus register hover/hit-test before pointerdown!
@@ -199,6 +238,71 @@ fn send_mouse_button(button: &str) {
             std::thread::sleep(Duration::from_millis(45));
         }
     }
+}
+
+/// Skydive-style gentle pause when the user bumps or briefly moves their mouse during a glide:
+/// waits up to 1.8s for the cursor to rest (>= 450 ms calm) and resumes smoothly instead of
+/// abruptly aborting the entire task. Only yields if the user keeps actively steering the mouse
+/// or presses an abort key / `Esc Esc`.
+#[cfg(target_os = "windows")]
+enum GentlePauseOutcome {
+    Resumed,
+    UserTakeover,
+    EmergencyStopped,
+}
+
+#[cfg(target_os = "windows")]
+fn wait_for_gentle_mouse_pause<R: Runtime>(
+    app: &AppHandle<R>,
+    during_drag: bool,
+) -> GentlePauseOutcome {
+    let _ = app.emit(
+        "rico://overlay-draw",
+        serde_json::json!({
+            "type": "drive_status",
+            "active": true,
+            "mode": "drive",
+            "label": "Paused briefly for your mouse · Let go to resume · Esc Esc to stop"
+        }),
+    );
+
+    let mut last_pt = get_cursor_xy();
+    let mut calm_ms: u64 = 0;
+    let mut elapsed_ms: u64 = 0;
+    const POLL_MS: u64 = 90;
+    const CALM_REQUIRED_MS: u64 = 450;
+    const MAX_PAUSE_MS: u64 = 1800;
+
+    while elapsed_ms < MAX_PAUSE_MS {
+        std::thread::sleep(Duration::from_millis(POLL_MS));
+        elapsed_ms += POLL_MS;
+
+        if safety::is_emergency_stopped() {
+            return GentlePauseOutcome::EmergencyStopped;
+        }
+        let key_abort = if during_drag {
+            safety::detect_user_abort_key_during_drag()
+        } else {
+            safety::detect_user_abort_key()
+        };
+        if key_abort {
+            return GentlePauseOutcome::UserTakeover;
+        }
+
+        let cur = get_cursor_xy();
+        let moved = (cur.0 - last_pt.0).abs().max((cur.1 - last_pt.1).abs());
+        last_pt = cur;
+        if moved <= 12 {
+            calm_ms += POLL_MS;
+            if calm_ms >= CALM_REQUIRED_MS {
+                return GentlePauseOutcome::Resumed;
+            }
+        } else {
+            calm_ms = 0;
+        }
+    }
+
+    GentlePauseOutcome::UserTakeover
 }
 
 /// Smoothly moves the OS cursor to `(target_x, target_y)` using Rico's configured speed
@@ -280,15 +384,31 @@ pub fn drive_move_and_click<R: Runtime>(
 
             let (actual_x, actual_y) = get_cursor_xy();
             let drift = ((actual_x - expected_x).abs()).max((actual_y - expected_y).abs());
-            if step > 1 && drift > 28 {
-                safety::mark_user_takeover(app, "mouse moved");
-                return DriveActionResult {
-                    ok: false,
-                    action: "drive_click".into(),
-                    aborted_by_user: true,
-                    emergency_stopped: false,
-                    message: "Yielded control immediately — you moved your mouse.".into(),
-                };
+            if step > 1 && drift > 65 {
+                match wait_for_gentle_mouse_pause(app, false) {
+                    GentlePauseOutcome::Resumed => {
+                        // User let go of the mouse — resume glide smoothly!
+                    }
+                    GentlePauseOutcome::EmergencyStopped => {
+                        return DriveActionResult {
+                            ok: false,
+                            action: "drive_click".into(),
+                            aborted_by_user: false,
+                            emergency_stopped: true,
+                            message: "Halted by Emergency Stop (Esc Esc).".into(),
+                        };
+                    }
+                    GentlePauseOutcome::UserTakeover => {
+                        safety::mark_user_takeover(app, "mouse moved");
+                        return DriveActionResult {
+                            ok: false,
+                            action: "drive_click".into(),
+                            aborted_by_user: true,
+                            emergency_stopped: false,
+                            message: "Paused — you took control of the mouse.".into(),
+                        };
+                    }
+                }
             }
 
             // Smooth cubic ease-out
@@ -366,6 +486,87 @@ pub fn drive_move_and_click<R: Runtime>(
             aborted_by_user: false,
             emergency_stopped: false,
             message: "Native Drive Mode SendInput is implemented for Windows; Linux X11/Wayland support is next.".into(),
+        }
+    }
+}
+
+/// Native `mouse_down` / `mouse_up` primitive for Gemini `computer_use`: moves smoothly to
+/// `(target_x, target_y)` (passing through Rico's pill cleanly) and sends ONLY button down or up.
+pub fn drive_mouse_button_state<R: Runtime>(
+    app: &AppHandle<R>,
+    target_x: i32,
+    target_y: i32,
+    button: &str,
+    down: bool,
+    label: Option<&str>,
+) -> DriveActionResult {
+    let action_name = if down { "drive_mouse_down" } else { "drive_mouse_up" };
+    if safety::is_emergency_stopped() {
+        return DriveActionResult {
+            ok: false,
+            action: action_name.into(),
+            aborted_by_user: false,
+            emergency_stopped: true,
+            message: "Blocked — Emergency Stop is active.".into(),
+        };
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{
+            SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEINPUT,
+        };
+
+        let _pill_guard = crate::overlay::PillClickThroughGuard::enter_for_points(
+            app,
+            &[(target_x, target_y)],
+        );
+
+        let moved = drive_move_and_click(app, target_x, target_y, button, false, label);
+        if !moved.ok {
+            return moved;
+        }
+
+        let (down_flag, up_flag, _) = mouse_button_flags(button);
+        let flag = if down { down_flag } else { up_flag };
+        let input = INPUT {
+            r#type: INPUT_MOUSE,
+            Anonymous: INPUT_0 {
+                mi: MOUSEINPUT {
+                    dx: 0,
+                    dy: 0,
+                    mouseData: 0,
+                    dwFlags: flag,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        };
+        unsafe {
+            SendInput(&[input], std::mem::size_of::<INPUT>() as i32);
+        }
+
+        DriveActionResult {
+            ok: true,
+            action: action_name.into(),
+            aborted_by_user: false,
+            emergency_stopped: false,
+            message: format!(
+                "Mouse {} ({button}) at ({target_x}, {target_y}).",
+                if down { "down" } else { "up" }
+            ),
+        }
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (app, target_x, target_y, button, down, label);
+        DriveActionResult {
+            ok: false,
+            action: action_name.into(),
+            aborted_by_user: false,
+            emergency_stopped: false,
+            message: "Native mouse_down/mouse_up is implemented for Windows.".into(),
         }
     }
 }
@@ -594,28 +795,37 @@ pub fn drive_type_text<R: Runtime>(app: &AppHandle<R>, text: &str) -> DriveActio
 }
 
 #[cfg(target_os = "windows")]
-fn parse_vk(token: &str) -> Option<u16> {
+pub(crate) fn parse_vk(token: &str) -> Option<u16> {
     use windows::Win32::UI::Input::KeyboardAndMouse::*;
     let clean = token.trim().to_ascii_lowercase();
     let vk: u16 = match clean.as_str() {
-        "ctrl" | "control" => VK_CONTROL.0,
-        "shift" => VK_SHIFT.0,
-        "alt" => VK_MENU.0,
-        "win" | "meta" | "super" => VK_LWIN.0,
-        "enter" | "return" => VK_RETURN.0,
-        "tab" => VK_TAB.0,
+        "ctrl" | "control" | "control_l" | "lctrl" => VK_CONTROL.0,
+        "control_r" | "rctrl" => VK_RCONTROL.0,
+        "shift" | "shift_l" | "lshift" => VK_SHIFT.0,
+        "shift_r" | "rshift" => VK_RSHIFT.0,
+        "alt" | "alt_l" | "lalt" | "option" => VK_MENU.0,
+        "alt_r" | "ralt" => VK_RMENU.0,
+        "win" | "meta" | "super" | "super_l" | "meta_l" | "cmd" | "command" => VK_LWIN.0,
+        "super_r" | "meta_r" => VK_RWIN.0,
+        "enter" | "return" | "kp_enter" => VK_RETURN.0,
+        "tab" | "iso_tab" => VK_TAB.0,
         "esc" | "escape" => VK_ESCAPE.0,
-        "space" => VK_SPACE.0,
+        "space" | "spacebar" => VK_SPACE.0,
         "backspace" | "back" => VK_BACK.0,
         "delete" | "del" => VK_DELETE.0,
+        "insert" | "ins" => VK_INSERT.0,
+        "capslock" | "caps_lock" => VK_CAPITAL.0,
+        "numlock" | "num_lock" => VK_NUMLOCK.0,
+        "scrolllock" | "scroll_lock" => VK_SCROLL.0,
+        "printscreen" | "print" => VK_SNAPSHOT.0,
         "up" | "arrowup" => VK_UP.0,
         "down" | "arrowdown" => VK_DOWN.0,
         "left" | "arrowleft" => VK_LEFT.0,
         "right" | "arrowright" => VK_RIGHT.0,
         "home" => VK_HOME.0,
         "end" => VK_END.0,
-        "pageup" => VK_PRIOR.0,
-        "pagedown" => VK_NEXT.0,
+        "pageup" | "page_up" | "prior" | "pgup" => VK_PRIOR.0,
+        "pagedown" | "page_down" | "next" | "pgdn" => VK_NEXT.0,
         "f1" => VK_F1.0,
         "f2" => VK_F2.0,
         "f3" => VK_F3.0,
@@ -633,6 +843,12 @@ fn parse_vk(token: &str) -> Option<u16> {
         "/" | "slash" => VK_OEM_2.0,
         "." | "period" => VK_OEM_PERIOD.0,
         "," | "comma" => VK_OEM_COMMA.0,
+        ";" | "semicolon" => VK_OEM_1.0,
+        "'" | "quote" | "apostrophe" => VK_OEM_7.0,
+        "[" | "bracketleft" => VK_OEM_4.0,
+        "]" | "bracketright" => VK_OEM_6.0,
+        "\\" | "backslash" => VK_OEM_5.0,
+        "`" | "backquote" | "grave" => VK_OEM_3.0,
         s if s.len() == 1 => {
             let b = s.as_bytes()[0];
             if b.is_ascii_alphanumeric() {
@@ -778,17 +994,96 @@ pub fn drive_hotkey(combo: &str) -> DriveActionResult {
     }
 }
 
-/// Human-grade vertical scroll (negative = scroll down, positive = scroll up):
-/// 1. Places the mouse cursor inside the active window's main scrollable content area
-///    (away from Rico's floating pill, top toolbars, and left sidebars!) because Windows
-///    delivers `MOUSEEVENTF_WHEEL` to the window under the cursor.
-/// 2. Sends smooth multi-tick wheel events (`120`-unit notches) like a real mouse wheel.
-/// 3. Verifies via fast 6 ms screen hash that the page ACTUALLY scrolled — if not, retries
-///    in the right-center pane (escaping left sidebars) and falls back to `PageDown`/`PageUp`.
-/// 4. NEVER lies and claims success when zero pixels moved!
-pub fn drive_scroll<R: Runtime>(
+/// Native `key_down` / `key_up` primitive for Gemini `computer_use` (Shift+Click, Ctrl+Scroll,
+/// Alt+Drag, or holding keys in interactive apps/games).
+pub fn drive_key_state(key: &str, down: bool) -> DriveActionResult {
+    let action_name = if down { "drive_key_down" } else { "drive_key_up" };
+    if safety::is_emergency_stopped() && down {
+        return DriveActionResult {
+            ok: false,
+            action: action_name.into(),
+            aborted_by_user: false,
+            emergency_stopped: true,
+            message: "Blocked — Emergency Stop is active.".into(),
+        };
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{
+            MapVirtualKeyW, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT,
+            KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, MAPVK_VK_TO_VSC, VIRTUAL_KEY,
+        };
+
+        let Some(vk) = parse_vk(key) else {
+            return DriveActionResult {
+                ok: false,
+                action: action_name.into(),
+                aborted_by_user: false,
+                emergency_stopped: false,
+                message: format!("Unrecognized key '{key}'."),
+            };
+        };
+
+        let scan = unsafe { MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC) } as u16;
+        let mut flags = if is_extended_vk(vk) {
+            KEYEVENTF_EXTENDEDKEY
+        } else {
+            Default::default()
+        };
+        if !down {
+            flags |= KEYEVENTF_KEYUP;
+        }
+
+        let input = INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: VIRTUAL_KEY(vk),
+                    wScan: scan,
+                    dwFlags: flags,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        };
+        unsafe {
+            SendInput(&[input], std::mem::size_of::<INPUT>() as i32);
+        }
+
+        DriveActionResult {
+            ok: true,
+            action: action_name.into(),
+            aborted_by_user: false,
+            emergency_stopped: false,
+            message: format!("Key {} '{key}'.", if down { "down" } else { "up" }),
+        }
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (key, down);
+        DriveActionResult {
+            ok: false,
+            action: action_name.into(),
+            aborted_by_user: false,
+            emergency_stopped: false,
+            message: "Native key_down/key_up is implemented for Windows.".into(),
+        }
+    }
+}
+
+/// Human-grade coordinate-targeted 4-direction scroll (`up`, `down`, `left`, `right`):
+/// - When `target_xy` is supplied (native Gemini `computer_use` `scroll(x, y, direction, mag)`),
+///   places the cursor at that exact coordinate first so nested scrollable panes scroll accurately.
+/// - Uses native Win32 `MOUSEEVENTF_WHEEL` for vertical and `MOUSEEVENTF_HWHEEL` for horizontal.
+/// - Verifies movement via fast 6 ms DXGI screen hash with smart fallback (`PageDown`/`PageUp`
+///   for vertical; `Right`/`Left` for horizontal if an app ignores `HWHEEL`).
+pub fn drive_scroll_at<R: Runtime>(
     app: &AppHandle<R>,
-    delta_y: i32,
+    target_xy: Option<(i32, i32)>,
+    direction: &str,
+    magnitude: i32,
     target_rect: Option<(i32, i32, i32, i32)>,
 ) -> DriveActionResult {
     if safety::is_emergency_stopped() {
@@ -804,7 +1099,8 @@ pub fn drive_scroll<R: Runtime>(
     #[cfg(target_os = "windows")]
     {
         use windows::Win32::UI::Input::KeyboardAndMouse::{
-            SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_WHEEL, MOUSEINPUT,
+            SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_WHEEL,
+            MOUSEINPUT,
         };
         use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
 
@@ -815,26 +1111,46 @@ pub fn drive_scroll<R: Runtime>(
             )
         };
 
-        // Compute two safe scrollable coordinates inside the active window:
-        // 1) Center of content area (52% X, 56% Y) — safely below top toolbars & Rico pill
-        // 2) Right-center content pane (70% X, 56% Y) — escapes left sidebars (WhatsApp/Notion/Chrome)
-        let (primary_pt, secondary_pt) = if let Some((wx, wy, ww, wh)) = target_rect {
+        let dir_clean = direction.trim().to_ascii_lowercase();
+        let (is_horizontal, dir_sign, dir_label): (bool, i32, &str) = match dir_clean.as_str() {
+            "up" => (false, 1, "up"),
+            "left" => (true, -1, "left"),
+            "right" => (true, 1, "right"),
+            _ => (false, -1, "down"),
+        };
+
+        let ticks = magnitude.abs().clamp(1, 20);
+        let wheel_flag = if is_horizontal {
+            MOUSEEVENTF_HWHEEL
+        } else {
+            MOUSEEVENTF_WHEEL
+        };
+        // Win32 convention:
+        // - MOUSEEVENTF_WHEEL: positive = UP, negative = DOWN
+        // - MOUSEEVENTF_HWHEEL: positive = RIGHT, negative = LEFT
+        let tick_delta = (120 * dir_sign) as u32;
+
+        // Compute primary target point (explicit `(x, y)` if provided, else active window content center)
+        let (primary_pt, secondary_pt) = if let Some((tx, ty)) = target_xy {
+            ((tx, ty), None)
+        } else if let Some((wx, wy, ww, wh)) = target_rect {
             if ww >= 160 && wh >= 160 {
                 let cx = (wx + (ww * 52) / 100).clamp(40, sw - 40);
                 let rx = (wx + (ww * 70) / 100).clamp(40, sw - 40);
                 let cy = (wy + (wh * 56) / 100).clamp(130, sh - 60);
-                ((cx, cy), (rx, cy))
+                ((cx, cy), Some((rx, cy)))
             } else {
-                ((sw / 2, (sh * 56) / 100), ((sw * 68) / 100, (sh * 56) / 100))
+                (
+                    (sw / 2, (sh * 56) / 100),
+                    Some(((sw * 68) / 100, (sh * 56) / 100)),
+                )
             }
         } else {
-            ((sw / 2, (sh * 56) / 100), ((sw * 68) / 100, (sh * 56) / 100))
+            (
+                (sw / 2, (sh * 56) / 100),
+                Some(((sw * 68) / 100, (sh * 56) / 100)),
+            )
         };
-
-        let dir_sign: i32 = if delta_y <= 0 { -1 } else { 1 };
-        let dir_label = if dir_sign < 0 { "down" } else { "up" };
-        let ticks = (delta_y.abs() / 120).clamp(3, 8);
-        let tick_delta = (120 * dir_sign) as u32;
 
         let send_wheel_burst = |x: i32, y: i32| {
             let _pill_guard = crate::overlay::PillClickThroughGuard::enter_for_points(app, &[(x, y)]);
@@ -851,7 +1167,7 @@ pub fn drive_scroll<R: Runtime>(
                             dx: 0,
                             dy: 0,
                             mouseData: tick_delta,
-                            dwFlags: MOUSEEVENTF_WHEEL,
+                            dwFlags: wheel_flag,
                             time: 0,
                             dwExtraInfo: 0,
                         },
@@ -860,13 +1176,13 @@ pub fn drive_scroll<R: Runtime>(
                 unsafe {
                     SendInput(&[input], std::mem::size_of::<INPUT>() as i32);
                 }
-                std::thread::sleep(Duration::from_millis(16));
+                std::thread::sleep(Duration::from_millis(14));
             }
         };
 
         let before_hash = crate::os_control::capture::capture_screen(480, true).hash;
 
-        // Attempt 1: Real multi-tick wheel at active window content center
+        // Attempt 1: Real multi-tick wheel (WHEEL or HWHEEL) at target coordinate
         send_wheel_burst(primary_pt.0, primary_pt.1);
         std::thread::sleep(Duration::from_millis(85));
         let after1_hash = crate::os_control::capture::capture_screen(480, true).hash;
@@ -876,27 +1192,41 @@ pub fn drive_scroll<R: Runtime>(
                 action: "drive_scroll".into(),
                 aborted_by_user: false,
                 emergency_stopped: false,
-                message: format!("Scrolled {dir_label}."),
+                message: format!(
+                    "Scrolled {dir_label} ({ticks} clicks) at ({}, {}).",
+                    primary_pt.0, primary_pt.1
+                ),
             };
         }
 
-        // Attempt 2: Shift cursor into right-center pane (escapes left sidebars) & wheel again
-        send_wheel_burst(secondary_pt.0, secondary_pt.1);
-        std::thread::sleep(Duration::from_millis(85));
-        let after2_hash = crate::os_control::capture::capture_screen(480, true).hash;
-        if after2_hash != before_hash {
-            return DriveActionResult {
-                ok: true,
-                action: "drive_scroll".into(),
-                aborted_by_user: false,
-                emergency_stopped: false,
-                message: format!("Scrolled {dir_label}."),
-            };
+        // Attempt 2: If no explicit (x, y) was given, shift to right-center pane (escapes left sidebars)
+        if let Some(sec) = secondary_pt {
+            send_wheel_burst(sec.0, sec.1);
+            std::thread::sleep(Duration::from_millis(85));
+            let after2_hash = crate::os_control::capture::capture_screen(480, true).hash;
+            if after2_hash != before_hash {
+                return DriveActionResult {
+                    ok: true,
+                    action: "drive_scroll".into(),
+                    aborted_by_user: false,
+                    emergency_stopped: false,
+                    message: format!("Scrolled {dir_label} ({ticks} clicks)."),
+                };
+            }
         }
 
-        // Attempt 3: Keyboard fallback (PageDown / PageUp — works even when mouse wheel is captured!)
-        let key_combo = if dir_sign < 0 { "PageDown" } else { "PageUp" };
-        let _ = drive_hotkey(key_combo);
+        // Attempt 3: Keyboard fallback (PageDown/PageUp for vertical, Left/Right for horizontal)
+        let key_combo = if is_horizontal {
+            if dir_sign < 0 { "Left" } else { "Right" }
+        } else if dir_sign < 0 {
+            "PageDown"
+        } else {
+            "PageUp"
+        };
+        let key_repeats = if is_horizontal { ticks.min(5) } else { 1 };
+        for _ in 0..key_repeats {
+            let _ = drive_hotkey(key_combo);
+        }
         std::thread::sleep(Duration::from_millis(90));
         let after3_hash = crate::os_control::capture::capture_screen(480, true).hash;
         if after3_hash != before_hash {
@@ -905,7 +1235,7 @@ pub fn drive_scroll<R: Runtime>(
                 action: "drive_scroll".into(),
                 aborted_by_user: false,
                 emergency_stopped: false,
-                message: format!("Scrolled {dir_label}."),
+                message: format!("Scrolled {dir_label} (keyboard fallback)."),
             };
         }
 
@@ -920,7 +1250,7 @@ pub fn drive_scroll<R: Runtime>(
 
     #[cfg(not(target_os = "windows"))]
     {
-        let _ = (app, delta_y, target_rect);
+        let _ = (app, target_xy, direction, magnitude, target_rect);
         DriveActionResult {
             ok: false,
             action: "drive_scroll".into(),
@@ -929,6 +1259,17 @@ pub fn drive_scroll<R: Runtime>(
             message: "Native Drive Mode scroll is implemented for Windows.".into(),
         }
     }
+}
+
+/// Backward-compatible vertical scroll wrapper delegating to `drive_scroll_at`.
+pub fn drive_scroll<R: Runtime>(
+    app: &AppHandle<R>,
+    delta_y: i32,
+    target_rect: Option<(i32, i32, i32, i32)>,
+) -> DriveActionResult {
+    let direction = if delta_y <= 0 { "down" } else { "up" };
+    let magnitude = (delta_y.abs() / 120).clamp(3, 8);
+    drive_scroll_at(app, None, direction, magnitude, target_rect)
 }
 
 #[cfg(target_os = "windows")]
@@ -1205,18 +1546,35 @@ pub fn drive_drag<R: Runtime>(
             }
             let (actual_x, actual_y) = get_cursor_xy();
             let drift = ((actual_x - expected_x).abs()).max((actual_y - expected_y).abs());
-            if step > 1 && drift > 48 {
-                unsafe {
-                    SendInput(&[up], std::mem::size_of::<INPUT>() as i32);
+            if step > 1 && drift > 72 {
+                match wait_for_gentle_mouse_pause(app, true) {
+                    GentlePauseOutcome::Resumed => {}
+                    GentlePauseOutcome::EmergencyStopped => {
+                        unsafe {
+                            SendInput(&[up], std::mem::size_of::<INPUT>() as i32);
+                        }
+                        return DriveActionResult {
+                            ok: false,
+                            action: "drive_drag".into(),
+                            aborted_by_user: false,
+                            emergency_stopped: true,
+                            message: "Drag halted by Emergency Stop (Esc Esc).".into(),
+                        };
+                    }
+                    GentlePauseOutcome::UserTakeover => {
+                        unsafe {
+                            SendInput(&[up], std::mem::size_of::<INPUT>() as i32);
+                        }
+                        safety::mark_user_takeover(app, "mouse moved during drag");
+                        return DriveActionResult {
+                            ok: false,
+                            action: "drive_drag".into(),
+                            aborted_by_user: true,
+                            emergency_stopped: false,
+                            message: "Paused during drag — you took control of the mouse.".into(),
+                        };
+                    }
                 }
-                safety::mark_user_takeover(app, "mouse moved during drag");
-                return DriveActionResult {
-                    ok: false,
-                    action: "drive_drag".into(),
-                    aborted_by_user: true,
-                    emergency_stopped: false,
-                    message: "Yielded control during drag — mouse moved.".into(),
-                };
             }
 
             let t = step as f64 / steps as f64;
