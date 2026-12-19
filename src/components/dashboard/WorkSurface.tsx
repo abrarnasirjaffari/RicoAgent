@@ -3,6 +3,7 @@
 import React, { useState } from "react";
 import { Plus, CheckCircle2, AlertCircle, Globe } from "lucide-react";
 import { Mandate, Transaction, AuditLog } from "./types";
+import { formatRelativeTime, formatExactTimestamp } from "@/lib/utils";
 import { ReceiptData } from "./ReceiptDialog";
 import { AgGridMandatesTable } from "./AgGridMandatesTable";
 import { AgGridTransactionsTable } from "./AgGridTransactionsTable";
@@ -341,8 +342,11 @@ export function WorkSurface({
                         </div>
                       </div>
 
-                      <div className="text-[11px] text-[#8A8585] font-mono tabular-nums whitespace-nowrap">
-                        {log.timestamp}
+                      <div
+                        title={formatExactTimestamp(log.timestamp)}
+                        className="text-[11px] text-[#8A8585] font-mono tabular-nums whitespace-nowrap"
+                      >
+                        {formatRelativeTime(log.timestamp)}
                       </div>
                     </div>
                   ))}
