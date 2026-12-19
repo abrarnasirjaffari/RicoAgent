@@ -1,4 +1,5 @@
 import type { Metadata } from "next";
+import { ReducedMotionProvider } from "@/components/ReducedMotionProvider";
 import "./globals.css";
 
 export const metadata: Metadata = {
@@ -27,7 +28,7 @@ export default function RootLayout({
         />
       </head>
       <body className="bg-[#09090B] text-[#F4F4F6] antialiased selection:bg-white/20 selection:text-white">
-        {children}
+        <ReducedMotionProvider>{children}</ReducedMotionProvider>
       </body>
     </html>
   );

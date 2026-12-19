@@ -519,3 +519,40 @@
 .rico-desktop-dark [data-keep-white] {
   background-color: #ffffff !important;
 }
+
+/* Respect OS "Reduce Motion" accessibility preference */
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto !important;
+  }
+
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+
+  .rico-picker-item {
+    transition: none !important;
+    opacity: 1 !important;
+  }
+
+  /* Keep status indicators clearly visible without pulsing/pinging motion */
+  .rico-live-dot,
+  .animate-pulse,
+  .animate-ping,
+  .animate-bounce {
+    animation: none !important;
+    opacity: 1 !important;
+    transform: none !important;
+  }
+
+  /* Keep loading spinners gently perceptible instead of jarring rapid rotation */
+  .animate-spin {
+    animation-duration: 3s !important;
+    animation-iteration-count: infinite !important;
+  }
+}
