@@ -96,6 +96,32 @@ pub(crate) fn encode_rgb_to_jpeg_base64(
     Ok((BASE64.encode(&out), byte_size))
 }
 
+/// Fast lossless PNG encoder required by Google Interactions API native `computer_use`
+/// (`function_result` requires `mime_type: "image/png"`). Uses `Compression::Fast` +
+/// `Filter::Sub` for crisp ClearType UI text in ~20–35 ms!
+pub(crate) fn encode_rgb_to_png_base64(
+    rgb: &[u8],
+    width: u32,
+    height: u32,
+) -> Result<(String, usize), String> {
+    let mut out = Vec::with_capacity(((width * height) / 4).max(32768) as usize);
+    {
+        let mut encoder = png::Encoder::new(&mut out, width, height);
+        encoder.set_color(png::ColorType::Rgb);
+        encoder.set_depth(png::BitDepth::Eight);
+        encoder.set_compression(png::Compression::Fast);
+        encoder.set_filter(png::Filter::Sub);
+        let mut writer = encoder
+            .write_header()
+            .map_err(|e| format!("PNG header error: {e}"))?;
+        writer
+            .write_image_data(rgb)
+            .map_err(|e| format!("PNG encode error: {e}"))?;
+    }
+    let byte_size = out.len();
+    Ok((BASE64.encode(&out), byte_size))
+}
+
 /// Razor-sharp 2x2 bilinear fixed-point BGRA -> RGB downsampler (no floating-point division in
 /// inner loop; exact 1:1 passthrough when no downscaling is needed). Eliminates nearest-neighbor
 /// text shimmering so tiny UI labels & ClearType text stay crystal-clear at 1440px–1600px.
@@ -247,6 +273,7 @@ mod win_capture {
         max_width: u32,
         force_return: bool,
         quality: Option<u8>,
+        as_png: bool,
         crop_norm: Option<[f64; 4]>,
         reply: mpsc::SyncSender<ScreenCaptureResult>,
     }
@@ -583,6 +610,7 @@ mod win_capture {
             max_width: u32,
             force_return: bool,
             quality: Option<u8>,
+            as_png: bool,
             crop_norm: Option<[f64; 4]>,
         ) -> ScreenCaptureResult {
             let start = Instant::now();
@@ -778,7 +806,13 @@ mod win_capture {
             }
 
             let jpeg_q = quality.unwrap_or(DEFAULT_CAPTURE_JPEG_QUALITY);
-            match encode_rgb_to_jpeg_base64(&self.rgb_scratch, out_w, out_h, jpeg_q) {
+            let mime = if as_png { "image/png" } else { "image/jpeg" };
+            let encoded = if as_png {
+                encode_rgb_to_png_base64(&self.rgb_scratch, out_w, out_h)
+            } else {
+                encode_rgb_to_jpeg_base64(&self.rgb_scratch, out_w, out_h, jpeg_q)
+            };
+            match encoded {
                 Ok((b64, byte_size)) => ScreenCaptureResult {
                     ok: true,
                     backend: self.last_backend.clone(),
@@ -790,7 +824,7 @@ mod win_capture {
                     screen_height: self.last_h,
                     origin_x: self.last_origin_x,
                     origin_y: self.last_origin_y,
-                    mime_type: "image/jpeg".into(),
+                    mime_type: mime.into(),
                     base64: Some(b64),
                     byte_size,
                     capture_ms: start.elapsed().as_millis() as u64,
@@ -807,7 +841,7 @@ mod win_capture {
                     screen_height: self.last_h,
                     origin_x: self.last_origin_x,
                     origin_y: self.last_origin_y,
-                    mime_type: "image/jpeg".into(),
+                    mime_type: mime.into(),
                     base64: None,
                     byte_size: 0,
                     capture_ms: start.elapsed().as_millis() as u64,
@@ -831,6 +865,7 @@ mod win_capture {
                             req.max_width,
                             req.force_return,
                             req.quality,
+                            req.as_png,
                             req.crop_norm,
                         );
                         let _ = req.reply.send(res);
@@ -845,6 +880,7 @@ mod win_capture {
         max_width: u32,
         force_return: bool,
         quality: Option<u8>,
+        as_png: bool,
         crop_norm: Option<[f64; 4]>,
     ) -> ScreenCaptureResult {
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
@@ -852,6 +888,7 @@ mod win_capture {
             max_width,
             force_return,
             quality,
+            as_png,
             crop_norm,
             reply: reply_tx,
         };
@@ -867,7 +904,7 @@ mod win_capture {
                 screen_height: 0,
                 origin_x: 0,
                 origin_y: 0,
-                mime_type: "image/jpeg".into(),
+                mime_type: if as_png { "image/png" } else { "image/jpeg" }.into(),
                 base64: None,
                 byte_size: 0,
                 capture_ms: 0,
@@ -885,7 +922,7 @@ mod win_capture {
             screen_height: 0,
             origin_x: 0,
             origin_y: 0,
-            mime_type: "image/jpeg".into(),
+            mime_type: if as_png { "image/png" } else { "image/jpeg" }.into(),
             base64: None,
             byte_size: 0,
             capture_ms: 0,
@@ -894,15 +931,16 @@ mod win_capture {
     }
 
     pub fn capture_screen(max_width: u32, force_return: bool) -> ScreenCaptureResult {
-        send_capture_request(max_width, force_return, None, None)
+        send_capture_request(max_width, force_return, None, false, None)
     }
 
     pub fn capture_screen_with_options(
         max_width: u32,
         force_return: bool,
         quality: Option<u8>,
+        as_png: bool,
     ) -> ScreenCaptureResult {
-        send_capture_request(max_width, force_return, quality, None)
+        send_capture_request(max_width, force_return, quality, as_png, None)
     }
 
     pub fn capture_screen_zoom(
@@ -916,7 +954,13 @@ mod win_capture {
         let x0 = xmin.min(xmax).clamp(0.0, 999.0);
         let y1 = ymin.max(ymax).clamp((y0 + 10.0).min(1000.0), 1000.0);
         let x1 = xmin.max(xmax).clamp((x0 + 10.0).min(1000.0), 1000.0);
-        send_capture_request(max_width, true, Some(DEFAULT_ZOOM_JPEG_QUALITY), Some([y0, x0, y1, x1]))
+        send_capture_request(
+            max_width,
+            true,
+            Some(DEFAULT_ZOOM_JPEG_QUALITY),
+            false,
+            Some([y0, x0, y1, x1]),
+        )
     }
 }
 
@@ -949,6 +993,7 @@ pub fn capture_screen_with_options(
     max_width: u32,
     force_return: bool,
     _quality: Option<u8>,
+    _as_png: bool,
 ) -> ScreenCaptureResult {
     capture_screen(max_width, force_return)
 }

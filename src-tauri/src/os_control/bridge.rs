@@ -447,7 +447,12 @@ fn handle_client<R: Runtime>(app: &AppHandle<R>, mut stream: TcpStream) {
                 .get("quality")
                 .and_then(|v| v.as_u64())
                 .map(|q| q.clamp(50, 95) as u8);
-            let res = capture::capture_screen_with_options(max_w, force, quality);
+            let as_png = body
+                .get("format")
+                .and_then(|v| v.as_str())
+                .map(|f| f.eq_ignore_ascii_case("png"))
+                .unwrap_or(false);
+            let res = capture::capture_screen_with_options(max_w, force, quality, as_png);
             ("200 OK", json!(res))
         }
         ("POST", "/capture/zoom") => {

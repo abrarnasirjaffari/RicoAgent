@@ -347,6 +347,9 @@ mod tests {
         assert_eq!((ow, oh), (1600, 900));
         let (b64, bytes) = capture::encode_rgb_to_jpeg_base64(&rgb, ow, oh, 88).expect("JPEG encode ok");
         assert!(!b64.is_empty() && bytes > 1000);
+
+        let (png_b64, png_bytes) = capture::encode_rgb_to_png_base64(&rgb, ow, oh).expect("PNG encode ok");
+        assert!(png_b64.starts_with("iVBORw0KGgo") && png_bytes > 1000);
     }
 
     #[test]

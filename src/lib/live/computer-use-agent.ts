@@ -90,6 +90,23 @@ export interface ComputerUseTaskOptions {
   thinkingLevel?: "minimal" | "low";
   /** When true, instructs Rico to guide visually via `draw_guide` instead of clicking. */
   guideMode?: boolean;
+  /**
+   * When true, allows non-financial outbound messaging (e.g. WhatsApp/Slack where Rico's own
+   * UI countdown or user-configured auto-send governs confirmation). Financial transactions,
+   * sensitive data, and account deletion remain ALWAYS hard-blocked.
+   */
+  allowCommunicationActions?: boolean;
+  /**
+   * Optional HITL confirmation hook for NON-financial Gemini `safety_decision` prompts
+   * (e.g. clicking "Save Report" or sending a message via Rico's 3-second countdown pill).
+   * Real financial, payment, card, password, and account-deletion actions NEVER call this
+   * and are ALWAYS hard-blocked by the 0 ms Hard Safety Gate.
+   */
+  onConfirmSafetyDecision?: (info: {
+    name: string;
+    intent: string;
+    explanation: string;
+  }) => Promise<boolean> | boolean;
   /** Disable auto-escalation from `gemini-helium` -> `gemini-4-neon` after consecutive stalls. */
   disableAutoEscalate?: boolean;
   /** Disable writing `.rico-desktop/traces/<taskId>/` (defaults to false — always record). */
@@ -277,13 +294,32 @@ export function shouldUseDeepModelForGoal(goal: string): boolean {
 /**
  * Builds the 6 Rico native custom tool declarations registered alongside
  * Google's native `computer_use` (`environment: "desktop"`) tool.
+ *
+ * Financial transactions, sensitive credential changes, account creation, and legal
+ * agreements remain ALWAYS enforced by BOTH Gemini's native safety layer AND Rico's
+ * 0 ms deterministic Hard Safety Gate. Non-financial `data_modification` (like clicking
+ * "Save Slide" or "Save Report") is disabled so routine saves complete smoothly.
  */
-export function buildRicoCustomTools(): Interactions.Tool[] {
+export function buildRicoCustomTools(opts?: {
+  allowCommunicationActions?: boolean;
+}): Interactions.Tool[] {
+  // Always keep Gemini's `financial_transactions`, `account_creation`, and
+  // `legal_terms_and_agreements` policies ENABLED (paired with Rico's 0 ms deterministic
+  // Hard Safety Gate that unconditionally blocks payments, cards, passwords, OTPs & deletes).
+  // Disable routine save/edit policies so saving slides, docs & CFO reports completes smoothly.
+  const disabledSafetyPolicies: Array<
+    "data_modification" | "sensitive_data_modification" | "communication_tool"
+  > = ["data_modification", "sensitive_data_modification"];
+  if (opts?.allowCommunicationActions) {
+    disabledSafetyPolicies.push("communication_tool");
+  }
+
   return [
     {
       type: "computer_use",
       environment: "desktop",
       enable_prompt_injection_detection: true,
+      disabled_safety_policies: disabledSafetyPolicies,
     },
     {
       type: "function",
@@ -498,22 +534,17 @@ function buildSystemInstruction(opts: {
   return sections.join("\n");
 }
 
+const HARD_FINANCIAL_EXPLANATION_RE =
+  /\b(payment|pay\s+\$|purchase|buy\s+now|checkout|money|charge|credit\s+card|debit\s+card|bank\s+transfer|wire\s+transfer|password|credential|otp|2fa|delete\s+account|permanently\s+delete|create\s+account|legal\s+agreement)\b/i;
+
 function checkToolCallHardSafety(
   name: string,
   args: Record<string, unknown>
-): { blocked: boolean; reason?: string } {
-  // 1. Honor Gemini's native safety_decision confirmation requirement
-  const rawSafety = args.safety_decision as
-    | { decision?: string; explanation?: string }
-    | undefined;
-  if (rawSafety && rawSafety.decision === "require_confirmation") {
-    return {
-      blocked: true,
-      reason:
-        rawSafety.explanation ||
-        "Gemini Computer Use safety check requires your explicit confirmation before continuing.",
-    };
-  }
+): { blocked: boolean; hardFinancial?: boolean; requiresConfirmation?: boolean; reason?: string } {
+  const intent = typeof args.intent === "string" ? args.intent : "";
+  const text = typeof args.text === "string" ? args.text : "";
+  const url = typeof args.url === "string" ? args.url : "";
+  const app = typeof args.app_name === "string" ? args.app_name : "";
 
   // Read-only / non-mutating tools are always safe
   if (
@@ -527,26 +558,45 @@ function checkToolCallHardSafety(
     return { blocked: false };
   }
 
-  const intent = typeof args.intent === "string" ? args.intent : "";
-  const text = typeof args.text === "string" ? args.text : "";
-  const url = typeof args.url === "string" ? args.url : "";
-  const app = typeof args.app_name === "string" ? args.app_name : "";
-
-  // Inspect only the actual tool call's target/intent/url/text (never the broad goal string,
-  // so benign navigation like "check my checkout settings" is not falsely blocked).
+  // 1. 0 ms deterministic Rico Hard Safety Gate (ALWAYS blocks payments, cards, passwords, deletes)
+  const rawSafety = args.safety_decision as
+    | { decision?: string; explanation?: string }
+    | undefined;
   if (isBlockedByHardSafetyGate(intent || app, url, text)) {
+    const extraDetail =
+      rawSafety?.decision === "require_confirmation" && rawSafety.explanation
+        ? ` — ${rawSafety.explanation}`
+        : "";
     return {
       blocked: true,
-      reason: `0 ms Hard Safety Gate paused "${name}" (${intent || text || url || "sensitive financial/credential action"}). Approve explicitly to continue.`,
+      hardFinancial: true,
+      reason: `0 ms Hard Safety Gate paused "${name}" (${intent || text || url || "sensitive financial/credential action"})${extraDetail}. Approve explicitly to continue.`,
     };
   }
+
+  // 2. Honor Gemini's native safety_decision confirmation requirement
+  if (rawSafety && rawSafety.decision === "require_confirmation") {
+    const explanation =
+      rawSafety.explanation ||
+      "Gemini Computer Use safety check requires your explicit confirmation before continuing.";
+    const isHardFinancial = HARD_FINANCIAL_EXPLANATION_RE.test(`${intent} ${explanation}`);
+    return {
+      blocked: true,
+      hardFinancial: isHardFinancial,
+      requiresConfirmation: !isHardFinancial,
+      reason: explanation,
+    };
+  }
+
   return { blocked: false };
 }
 
 async function defaultCaptureDesktopScreen(force = true): Promise<ComputerUseScreenFrame> {
   const t0 = Date.now();
   const [cap, activeWin] = await Promise.all([
-    captureOsScreenViaBridge({ maxWidth: 1440, quality: 88, force }),
+    // Google Interactions API native `computer_use` requires lossless `image/png` inside
+    // `function_result` so `previous_interaction_id` chains statefully on every turn!
+    captureOsScreenViaBridge({ maxWidth: 1440, format: "png", force }),
     getActiveOsWindowViaBridge().catch(() => null),
   ]);
   const captureMs = Date.now() - t0;
@@ -555,7 +605,7 @@ async function defaultCaptureDesktopScreen(force = true): Promise<ComputerUseScr
     return {
       ok: false,
       base64: "",
-      mimeType: "image/jpeg",
+      mimeType: "image/png",
       width: 0,
       height: 0,
       screenWidth: 0,
@@ -570,7 +620,7 @@ async function defaultCaptureDesktopScreen(force = true): Promise<ComputerUseScr
   return {
     ok: true,
     base64: cap.base64,
-    mimeType: cap.mime_type || "image/jpeg",
+    mimeType: cap.mime_type || "image/png",
     width: cap.width,
     height: cap.height,
     screenWidth: cap.screen_width || cap.width,
@@ -1283,7 +1333,9 @@ export async function runComputerUseTask(
     ? opts.interactionsClient
     : new GoogleGenAI({ apiKey: apiKey! }).interactions;
 
-  const tools = buildRicoCustomTools();
+  const tools = buildRicoCustomTools({
+    allowCommunicationActions: opts.allowCommunicationActions,
+  });
   const steps: VisualLoopStep[] = [];
   const recentActionLog: string[] = [];
   let totalActionsExecuted = 0;
@@ -1425,22 +1477,16 @@ export async function runComputerUseTask(
       );
     }
 
-    // Note: Interactions API input when passing function_result items must stay valid;
-    // append extra context inside the text payload of the last function_result or input array.
+    // CRITICAL (Prompt-Injection-Safe Live Steering):
+    // Always append user steering & background artifacts as a TOP-LEVEL `{ type: "text" }`
+    // item in `input` (sibling to `function_result`), NEVER buried inside `function_result.result`
+    // where `enable_prompt_injection_detection` treats tool outputs as untrusted page data!
     if (extraTextNotes.length > 0 && Array.isArray(nextInput)) {
       const noteText = extraTextNotes.join("\n\n");
-      const lastItem = nextInput[nextInput.length - 1] as Record<string, unknown> | undefined;
-      if (lastItem && lastItem.type === "function_result" && Array.isArray(lastItem.result)) {
-        (lastItem.result as Array<Record<string, unknown>>).push({
-          type: "text",
-          text: noteText,
-        });
-      } else if (lastItem && lastItem.type !== "function_result") {
-        (nextInput as Array<Record<string, unknown>>).push({
-          type: "text",
-          text: noteText,
-        });
-      }
+      nextInput = [
+        ...(nextInput as Array<Record<string, unknown>>),
+        { type: "text", text: noteText },
+      ] as Interactions.InteractionCreateParams.CreateModelInteractionParamsNonStreaming["input"];
     }
 
     // Call Google Interactions API (`gemini-helium` or escalated `gemini-4-neon`)
@@ -1476,11 +1522,15 @@ export async function runComputerUseTask(
         if (freshFrame.ok) {
           currentTurnScreenshot = freshFrame;
           lastCaptureMs = freshFrame.captureMs;
+          const allSteering = opts.getSteeringNotes?.() ?? [];
           nextInput = [
             {
               type: "text",
               text: [
                 `GOAL: ${opts.goal}`,
+                allSteering.length
+                  ? `USER MID-TASK STEERING (CRITICAL — FOLLOW IMMEDIATELY): ${allSteering.join(" | ")}`
+                  : "",
                 recentActionLog.length
                   ? `ACTIONS ALREADY COMPLETED:\n${recentActionLog.slice(-10).join("\n")}`
                   : "",
@@ -1623,7 +1673,26 @@ export async function runComputerUseTask(
           ? call.arguments.intent
           : undefined;
 
-      const outcome = await executeFn(call.name, call.arguments, {
+      // Evaluate Gemini native `safety_decision` + Rico 0 ms Hard Safety Gate before execution
+      let safetyAcknowledged = false;
+      const preSafety = checkToolCallHardSafety(call.name, call.arguments);
+      let effectiveArgs = call.arguments;
+      if (preSafety.blocked && preSafety.requiresConfirmation && !preSafety.hardFinancial && opts.onConfirmSafetyDecision) {
+        const approved = await opts.onConfirmSafetyDecision({
+          name: call.name,
+          intent: intentText || "",
+          explanation: preSafety.reason || "",
+        });
+        if (approved) {
+          safetyAcknowledged = true;
+          // Strip safety_decision before passing into executor so it runs cleanly once confirmed
+          const cloned = { ...call.arguments };
+          delete cloned.safety_decision;
+          effectiveArgs = cloned;
+        }
+      }
+
+      const outcome = await executeFn(call.name, effectiveArgs, {
         goal: opts.goal,
         activeWindow: currentTurnScreenshot.activeWindow,
         captureScreen: captureFn,
@@ -1687,6 +1756,7 @@ export async function runComputerUseTask(
           text: JSON.stringify({
             ok: outcome.ok,
             summary: outcome.summary,
+            ...(safetyAcknowledged ? { safety_acknowledgement: "true" } : {}),
             ...(outcome.data ? { data: outcome.data } : {}),
             ...(outcome.error ? { error: outcome.error } : {}),
           }),

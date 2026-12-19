@@ -492,11 +492,13 @@ export async function captureOsScreenViaBridge(opts?: {
   maxWidth?: number;
   force?: boolean;
   quality?: number;
+  format?: "jpeg" | "png";
 }): Promise<OsBridgeCaptureResult | null> {
   return requestOsBridge<OsBridgeCaptureResult>("/capture", "POST", {
     maxWidth: opts?.maxWidth ?? 1440,
     force: opts?.force ?? false,
     ...(typeof opts?.quality === "number" ? { quality: opts.quality } : {}),
+    ...(opts?.format ? { format: opts.format } : {}),
   });
 }
 
