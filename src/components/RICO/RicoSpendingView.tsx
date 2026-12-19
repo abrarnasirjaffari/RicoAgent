@@ -1,7 +1,7 @@
 "use client";
 
-import React, { useMemo, useRef, useState } from "react";
-import { Download, Plus, Search, X } from "lucide-react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
+import { ChevronDown, Download, Plus, Search, X } from "lucide-react";
 import { AuditLog, Mandate, Transaction } from "@/components/dashboard/types";
 import { ReceiptData } from "@/components/dashboard/ReceiptDialog";
 import { AgGridMandatesTable } from "@/components/dashboard/AgGridMandatesTable";
@@ -9,6 +9,11 @@ import { AgGridTransactionsTable } from "@/components/dashboard/AgGridTransactio
 import { PersonaSavingsPanel } from "@/components/dashboard/PersonaSavingsPanel";
 import { InvoiceOcrPanel } from "@/components/dashboard/InvoiceOcrPanel";
 import { formatFiat } from "@/lib/format-number";
+import {
+  downloadTextFile,
+  serializeCsv,
+  serializeJson,
+} from "@/lib/export-utils";
 
 export type SpendingTabId =
   | "rules"
@@ -50,13 +55,6 @@ function formatEventLabel(eventType: AuditLog["eventType"]): string {
   }
 }
 
-function escapeCsvCell(value: string): string {
-  if (/[",\n]/.test(value)) {
-    return `"${value.replace(/"/g, '""')}"`;
-  }
-  return value;
-}
-
 export function RicoSpendingView({
   activeTab,
   onSelectTab,
@@ -73,8 +71,28 @@ export function RicoSpendingView({
   onRefreshData,
 }: RicoSpendingViewProps) {
   const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const exportMenuRef = useRef<HTMLDivElement | null>(null);
   const [auditQuery, setAuditQuery] = useState("");
   const [auditFilter, setAuditFilter] = useState<AuditFilter>("ALL");
+  const [exportMenuOpen, setExportMenuOpen] = useState(false);
+
+  useEffect(() => {
+    if (!exportMenuOpen) return;
+    const onPointerDown = (e: MouseEvent) => {
+      if (exportMenuRef.current && !exportMenuRef.current.contains(e.target as Node)) {
+        setExportMenuOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setExportMenuOpen(false);
+    };
+    document.addEventListener("mousedown", onPointerDown);
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("mousedown", onPointerDown);
+      document.removeEventListener("keydown", onKeyDown);
+    };
+  }, [exportMenuOpen]);
 
   const tabs: Array<{
     id: SpendingTabId;
@@ -162,24 +180,103 @@ export function RicoSpendingView({
   };
 
   const handleExportAuditCsv = () => {
-    const headers = ["Event", "Vendor", "Details", "Severity", "Timestamp"];
-    const rows = filteredAuditLogs.map((log) => [
-      escapeCsvCell(formatEventLabel(log.eventType)),
-      escapeCsvCell(log.service),
-      escapeCsvCell(log.details),
-      escapeCsvCell(log.severity),
-      escapeCsvCell(log.timestamp),
-    ]);
-    const csv = [headers.join(","), ...rows.map((r) => r.join(","))].join("\n");
-    const blob = new Blob([csv], { type: "text/csv;charset=utf-8;" });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement("a");
-    link.href = url;
-    link.download = `rico-activity-${new Date().toISOString().slice(0, 10)}.csv`;
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
-    URL.revokeObjectURL(url);
+    const csv = serializeCsv(
+      ["Event", "Vendor", "Details", "Severity", "Timestamp"],
+      filteredAuditLogs.map((log) => [
+        formatEventLabel(log.eventType),
+        log.service,
+        log.details,
+        log.severity,
+        log.timestamp,
+      ])
+    );
+    downloadTextFile(
+      csv,
+      `rico-activity-${new Date().toISOString().slice(0, 10)}.csv`,
+      "text/csv;charset=utf-8;"
+    );
+  };
+
+  const canExportCurrentTab =
+    activeTab === "rules" || activeTab === "transactions" || activeTab === "audit";
+
+  const handleExportCurrentTab = (format: "csv" | "json") => {
+    const dateStamp = new Date().toISOString().slice(0, 10);
+    setExportMenuOpen(false);
+
+    if (activeTab === "rules") {
+      if (format === "json") {
+        downloadTextFile(
+          serializeJson(mandates),
+          `rico-mandates-${dateStamp}.json`,
+          "application/json;charset=utf-8;"
+        );
+      } else {
+        const csv = serializeCsv(
+          [
+            "ID",
+            "Service",
+            "Budget Ceiling",
+            "Last Scraped Price",
+            "Currency",
+            "Status",
+            "Recurrence",
+            "Next Run",
+            "Category",
+          ],
+          mandates.map((m) => [
+            m.id,
+            m.service,
+            m.budgetCeiling,
+            m.lastScrapedPrice,
+            m.currency,
+            m.status,
+            m.recurrence,
+            m.nextRun,
+            m.category,
+          ])
+        );
+        downloadTextFile(csv, `rico-mandates-${dateStamp}.csv`, "text/csv;charset=utf-8;");
+      }
+      return;
+    }
+
+    if (activeTab === "transactions") {
+      if (format === "json") {
+        downloadTextFile(
+          serializeJson(transactions),
+          `rico-transactions-${dateStamp}.json`,
+          "application/json;charset=utf-8;"
+        );
+      } else {
+        const csv = serializeCsv(
+          ["ID", "Order ID", "Service", "Amount", "Currency", "Status", "Timestamp"],
+          transactions.map((tx) => [
+            tx.id,
+            tx.orderId,
+            tx.service,
+            tx.amount,
+            tx.currency,
+            tx.status,
+            tx.timestamp,
+          ])
+        );
+        downloadTextFile(csv, `rico-transactions-${dateStamp}.csv`, "text/csv;charset=utf-8;");
+      }
+      return;
+    }
+
+    if (activeTab === "audit") {
+      if (format === "json") {
+        downloadTextFile(
+          serializeJson(filteredAuditLogs),
+          `rico-activity-${dateStamp}.json`,
+          "application/json;charset=utf-8;"
+        );
+      } else {
+        handleExportAuditCsv();
+      }
+    }
   };
 
   return (
@@ -211,6 +308,46 @@ export function RicoSpendingView({
         </div>
 
         <div className="flex items-center gap-2 shrink-0">
+          {canExportCurrentTab && (
+            <div ref={exportMenuRef} className="relative">
+              <button
+                type="button"
+                aria-haspopup="menu"
+                aria-expanded={exportMenuOpen}
+                onClick={() => setExportMenuOpen((prev) => !prev)}
+                className="min-h-[40px] sm:min-h-0 sm:h-9 px-3 rounded-lg border border-[var(--rico-border-weak)] hover:border-[var(--rico-border-base)] bg-[var(--rico-surface-elevated)] hover:bg-[var(--rico-bg-base)] text-[13px] font-medium text-[var(--rico-text-base)] hover:text-[var(--rico-text-strong)] inline-flex items-center gap-1.5 transition-colors duration-100 motion-reduce:transition-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--rico-accent)]/35"
+              >
+                <Download className="w-3.5 h-3.5" aria-hidden="true" />
+                <span className="hidden sm:inline">Export</span>
+                <ChevronDown className="w-3.5 h-3.5 opacity-70" aria-hidden="true" />
+              </button>
+              {exportMenuOpen && (
+                <div
+                  role="menu"
+                  aria-label="Export spending data"
+                  className="absolute right-0 mt-1.5 w-44 rounded-lg border border-[var(--rico-border-base)] bg-[var(--rico-surface-elevated)] shadow-lg py-1 z-30"
+                >
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => handleExportCurrentTab("csv")}
+                    className="w-full px-3 py-2 text-left text-[13px] text-[var(--rico-text-strong)] hover:bg-[var(--rico-bg-base)] transition-colors"
+                  >
+                    Export CSV
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => handleExportCurrentTab("json")}
+                    className="w-full px-3 py-2 text-left text-[13px] text-[var(--rico-text-strong)] hover:bg-[var(--rico-bg-base)] transition-colors"
+                  >
+                    Export JSON
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
+
           <button
             type="button"
             onClick={onCreateMandateClick}
