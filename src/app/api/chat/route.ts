@@ -10,12 +10,29 @@ export async function POST(req: NextRequest) {
 
   try {
     await ensureOwnerRecord(auth.session);
-    const body = await req.json();
+    let body: Record<string, unknown>;
+    try {
+      body = (await req.json()) as Record<string, unknown>;
+    } catch {
+      return NextResponse.json(
+        {
+          code: "INVALID_JSON",
+          error: "Request body must be valid JSON.",
+          guidance: "Send a JSON payload with a non-empty string 'message' field.",
+        },
+        { status: 400 }
+      );
+    }
+
     const { message, model, strictMode, mandates, workspaceSnapshot, history } = body;
 
     if (!message || typeof message !== "string") {
       return NextResponse.json(
-        { error: "Message is required and must be a string." },
+        {
+          code: "INVALID_MESSAGE",
+          error: "Message is required and must be a string.",
+          guidance: "Provide a non-empty prompt in the 'message' field.",
+        },
         { status: 400 }
       );
     }
@@ -54,11 +71,19 @@ export async function POST(req: NextRequest) {
 
           controller.close();
         } catch (err: unknown) {
-          const errorMsg =
-            err instanceof Error ? err.message : "Internal streaming error";
+          console.warn(
+            "[/api/chat] Stream fallback error:",
+            err instanceof Error ? err.message : String(err)
+          );
           controller.enqueue(
             encoder.encode(
-              `data: ${JSON.stringify({ type: "error", error: errorMsg })}\n\n`
+              `data: ${JSON.stringify({
+                type: "error",
+                code: "CHAT_STREAM_UNAVAILABLE",
+                error: "Rico could not complete the live AI stream.",
+                guidance:
+                  "Verify optional GEMINI_API_KEY / DEEPSEEK_API_KEY settings or retry in local deterministic mode.",
+              })}\n\n`
             )
           );
           controller.close();
@@ -74,7 +99,18 @@ export async function POST(req: NextRequest) {
       },
     });
   } catch (err: unknown) {
-    const msg = err instanceof Error ? err.message : "Invalid request";
-    return NextResponse.json({ error: msg }, { status: 500 });
+    console.warn(
+      "[/api/chat] Request error:",
+      err instanceof Error ? err.message : String(err)
+    );
+    return NextResponse.json(
+      {
+        code: "CHAT_REQUEST_FAILED",
+        error: "Unable to process chat request right now.",
+        guidance:
+          "Check your local setup or optional AI provider keys in Settings, then try again.",
+      },
+      { status: 500 }
+    );
   }
 }

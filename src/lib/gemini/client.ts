@@ -39,6 +39,17 @@ import {
 import { quoteMandatePayment } from "@/lib/payments/mandate-execution";
 import { browserTabPool, priceWorker, KNOWN_MERCHANT_PROFILES } from "@/lib/browser";
 
+const PLACEHOLDER_API_KEY_RE =
+  /^(your[_-].*|placeholder|replace[_-]?me|changeme|null|undefined|none|false|test|demo)$/i;
+
+export function isUsableApiKey(raw?: string | null, minLength = 10): boolean {
+  if (!raw || typeof raw !== "string") return false;
+  const trimmed = raw.trim();
+  if (trimmed.length <= minLength) return false;
+  if (PLACEHOLDER_API_KEY_RE.test(trimmed)) return false;
+  return true;
+}
+
 export function stripStars(text: string): string {
   return stripStarsPreservingRicoUI(text);
 }
@@ -178,13 +189,9 @@ export class GeminiAgentClient {
     this.modelName = process.env.GEMINI_MODEL || "gemini-2.5-flash";
     const apiKey = process.env.GEMINI_API_KEY;
 
-    if (
-      apiKey &&
-      apiKey.trim().length > 10 &&
-      apiKey !== "your_gemini_api_key_here"
-    ) {
+    if (isUsableApiKey(apiKey, 10)) {
       try {
-        this.client = new GoogleGenAI({ apiKey });
+        this.client = new GoogleGenAI({ apiKey: apiKey!.trim() });
       } catch (err) {
         console.warn("Failed to initialize GoogleGenAI client:", err);
         this.client = null;
@@ -321,15 +328,20 @@ export class GeminiAgentClient {
           },
         });
       } catch (apiErr) {
-        if (!fullText && toolOutputsForSynthesis.length === 0) {
-          console.warn(
-            "Live Gemini stream unavailable, falling back to local RicoUI engine:",
-            apiErr instanceof Error ? apiErr.message : String(apiErr)
-          );
+        console.warn(
+          "Live Gemini stream unavailable, falling back to local RicoUI engine:",
+          apiErr instanceof Error ? apiErr.message : String(apiErr)
+        );
+        if (!fullText) {
           yield* this.streamSimulatedReasoning(userMessage, context, routing);
-          return;
+        } else {
+          yield {
+            type: "done",
+            fullText: stripStars(fullText),
+            mode: "SIMULATED_FALLBACK",
+          };
         }
-        throw apiErr;
+        return;
       }
 
       const turnFunctionCalls: Array<{
@@ -338,28 +350,45 @@ export class GeminiAgentClient {
       }> = [];
       let turnText = "";
 
-      for await (const chunk of responseStream) {
-        const candidates = chunk.candidates || [];
-        if (candidates.length > 0) {
-          const parts = candidates[0].content?.parts || [];
-          for (const part of parts) {
-            if (part.text) {
-              turnText += part.text;
-              fullText += part.text;
-              yield {
-                type: "token",
-                text: part.text,
-              };
-            }
+      try {
+        for await (const chunk of responseStream) {
+          const candidates = chunk.candidates || [];
+          if (candidates.length > 0) {
+            const parts = candidates[0].content?.parts || [];
+            for (const part of parts) {
+              if (part.text) {
+                turnText += part.text;
+                fullText += part.text;
+                yield {
+                  type: "token",
+                  text: part.text,
+                };
+              }
 
-            if (part.functionCall) {
-              turnFunctionCalls.push({
-                name: part.functionCall.name || "unknown",
-                args: (part.functionCall.args as Record<string, unknown>) || {},
-              });
+              if (part.functionCall) {
+                turnFunctionCalls.push({
+                  name: part.functionCall.name || "unknown",
+                  args: (part.functionCall.args as Record<string, unknown>) || {},
+                });
+              }
             }
           }
         }
+      } catch (streamErr) {
+        console.warn(
+          "Live Gemini stream interrupted, falling back to local RicoUI engine:",
+          streamErr instanceof Error ? streamErr.message : String(streamErr)
+        );
+        if (!fullText) {
+          yield* this.streamSimulatedReasoning(userMessage, context, routing);
+        } else {
+          yield {
+            type: "done",
+            fullText: stripStars(fullText),
+            mode: "SIMULATED_FALLBACK",
+          };
+        }
+        return;
       }
 
       if (turnFunctionCalls.length === 0) {

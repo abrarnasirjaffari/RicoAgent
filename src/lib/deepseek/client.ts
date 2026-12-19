@@ -10,6 +10,9 @@ import {
 import { DeepSeekRateLimiter } from "./rate-limiter";
 import { posthogServer } from "@/lib/telemetry/posthog-server";
 
+const PLACEHOLDER_KEY_RE =
+  /^(your[_-].*|placeholder|replace[_-]?me|changeme|null|undefined|none|false|test|demo)$/i;
+
 export class DeepSeekClient {
   private apiKey: string | null = null;
   private baseUrl: string;
@@ -22,11 +25,11 @@ export class DeepSeekClient {
     defaultModel?: DeepSeekModel;
     rateLimiter?: DeepSeekRateLimiter;
   }) {
-    const rawKey = options?.apiKey || process.env.DEEPSEEK_API_KEY;
+    const rawKey = options?.apiKey ?? process.env.DEEPSEEK_API_KEY;
     if (
-      rawKey &&
+      typeof rawKey === "string" &&
       rawKey.trim().length > 5 &&
-      rawKey !== "your_deepseek_api_key_here"
+      !PLACEHOLDER_KEY_RE.test(rawKey.trim())
     ) {
       this.apiKey = rawKey.trim();
     }
