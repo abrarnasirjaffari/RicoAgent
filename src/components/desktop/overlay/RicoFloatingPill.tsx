@@ -171,7 +171,6 @@ export function RicoFloatingPill() {
   const burstSignalRef = useRef({ micLevel: 0, activeTasks: 0 });
   const [answerHovered, setAnswerHovered] = useState(false);
 
-  const lastRadarHashRef = useRef<string>("");
 
   const refreshDesktopContext = useCallback(
     async (opts?: { forceFrame?: boolean; knownActive?: DesktopWindowInfo | null }) => {
@@ -195,26 +194,6 @@ export function RicoFloatingPill() {
           screenWidth: shot.screen_width || 1920,
           screenHeight: shot.screen_height || 1080,
         });
-
-        // PROACTIVE MILLISECOND SCREEN RADAR:
-        // Whenever the screen hash changes while Rico is active, pre-index all visible
-        // buttons, game Play/Start controls, DOM & UIA controls IN ADVANCE in the background
-        // so saying "click play" hits the cache in < 1 ms and clicks dead-center immediately!
-        if (shot.hash && shot.hash !== lastRadarHashRef.current) {
-          lastRadarHashRef.current = shot.hash;
-          void fetch("/api/desktop/live/radar", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-              hash: shot.hash,
-              base64: shot.base64,
-              screenWidth: shot.screen_width || 1920,
-              screenHeight: shot.screen_height || 1080,
-              windowTitle: resolvedActive?.title || "",
-              processName: resolvedActive?.process_name || "",
-            }),
-          }).catch(() => {});
-        }
       }
     },
     []
@@ -294,17 +273,10 @@ export function RicoFloatingPill() {
       setAnswerText(summary);
       setStepSummary(null);
       setLatencyMs(null);
-      if (
-        toolName === "open_app" ||
-        toolName === "press_hotkey" ||
-        toolName === "scroll_screen" ||
-        toolName === "focus_window" ||
-        toolName === "type_text" ||
-        toolName === "paste_text" ||
-        toolName === "drag_on_screen" ||
-        toolName === "click_at"
-      ) {
+      if (toolName === "quick_os_action") {
         setCostLabel("Local OS");
+      } else if (toolName === "run_desktop_task" || toolName === "guide_on_screen") {
+        setCostLabel("Helium CU");
       }
       setStatus("idle");
     },

@@ -1,25 +1,15 @@
 import { getChromeExtensionBridge } from "./extension-bridge";
-import { getConfiguredGeminiApiKey } from "./gemini-decision-client";
 import {
   isBlockedByHardSafetyGate,
-  parseNormalizedBox2d,
   type GroundedBox2d,
 } from "./live-brain";
-import { readOsUiaTreeViaBridge } from "./os-bridge-client";
 
 /**
- * Proactive Live Screen Radar (< 1 ms Pre-Indexed Button & Control Lookup)
- *
- * Whenever Rico's Floating Pill is active, Rico continuously watches the screen
- * and pre-indexes visible buttons, game Play/Start controls, inputs, links, and
- * popup dismiss buttons IN ADVANCE on every screen change:
- * - Layer 1 (< 30 ms, $0): Chrome Extension `@eN` DOM + Windows UIA `#N` controls
- * - Layer 2 (~450 ms background): Fast `gemini-3.5-flash-lite` 1-tile vision scan
- *   for `<canvas>` / WebGL / Poki / Canva / custom buttons that aren't in UIA/DOM!
- *
- * When the user says "click play" or "click start", Rico hits the pre-indexed cache
- * in < 1 ms and clicks dead-center in ~25 ms — NEVER clicking Chrome extensions/tabs
- * on top unless the user explicitly asked for a tab or extension!
+ * Lightweight Live Screen Radar (Task 9 Phase 3):
+ * Layer 2 background `gemini-3.5-flash-lite` vision scanning and blind Chrome UIA
+ * polling are DISABLED — Gemini Helium native `computer_use` sees razor-sharp
+ * 1440px–1600px 4:4:4 desktop frames directly without fuzzy cached misclicks.
+ * Layer 1 retains optional $0 Chrome Extension `@eN` DOM snapshotting only when paired.
  */
 
 export interface RadarElement {
@@ -65,22 +55,6 @@ export function isExplicitBrowserChromeQuery(target: string): boolean {
   return /\b(tab|new\s+tab|close\s+tab|extension|extensions|bookmark|bookmarks|address\s+bar|url\s+bar|omnibox|back\s+button|forward\s+button|reload|refresh|minimize|maximize|close\s+window|profile\s+icon|three\s+dots|chrome\s+menu)\b/i.test(
     target
   );
-}
-
-function isTopBrowserChromeElement(opts: {
-  isBrowser: boolean;
-  cyNorm: number;
-  controlType?: string;
-  label?: string;
-}): boolean {
-  if (!opts.isBrowser) return false;
-  if (opts.controlType === "TabItem") return true;
-  // Chrome tabs + toolbar + extensions + bookmarks sit in the top ~11.5% of the screen (y < 115 in 0..1000)
-  if (opts.cyNorm < 115) return true;
-  if (/\b(extensions?|bookmarks?|google\s+chrome\s+menu|customize\s+and\s+control)\b/i.test(opts.label || "")) {
-    return true;
-  }
-  return false;
 }
 
 function normalizeQuery(text: string): string {
@@ -138,8 +112,6 @@ function scoreLabelMatch(rawQuery: string, el: RadarElement): number {
 
 class LiveScreenRadar {
   private latest: ScreenRadarSnapshot | null = null;
-  private scanningHash: string | null = null;
-  private lastVisionScanAt = 0;
 
   public getSnapshot(): ScreenRadarSnapshot | null {
     return this.latest;
@@ -189,10 +161,9 @@ class LiveScreenRadar {
   }
 
   /**
-   * Triggers a non-blocking proactive pre-scan of the current screen in the background:
-   * - Updates Layer 1 (Chrome `@eN` DOM + Windows UIA `#N`) in ~30 ms ($0)
-   * - Updates Layer 2 (fast vision `box_2d` button index for canvas/games/web) in ~450 ms
-   * Deduplicated by `hash` so stationary screens cost $0!
+   * Lightweight Layer 1 pre-scan ($0 Chrome Extension DOM only when paired).
+   * Layer 2 background `gemini-3.5-flash-lite` vision scanning & blind Windows UIA
+   * polling are disabled (Task 9 Phase 3).
    */
   public async preScan(opts: {
     hash: string;
@@ -203,45 +174,28 @@ class LiveScreenRadar {
     processName?: string;
   }): Promise<{ ok: boolean; cached: boolean; elementCount: number; visionIndexed: boolean }> {
     const cleanHash = opts.hash.trim();
-    if (!cleanHash || !opts.base64) {
+    if (!cleanHash) {
       return { ok: false, cached: false, elementCount: 0, visionIndexed: false };
     }
 
-    if (this.latest?.hash === cleanHash && this.latest.visionIndexed) {
+    if (this.latest?.hash === cleanHash) {
       return {
         ok: true,
         cached: true,
         elementCount: this.latest.elements.length,
-        visionIndexed: true,
-      };
-    }
-    if (this.scanningHash === cleanHash) {
-      return {
-        ok: true,
-        cached: true,
-        elementCount: this.latest?.elements.length ?? 0,
-        visionIndexed: Boolean(this.latest?.visionIndexed),
+        visionIndexed: false,
       };
     }
 
-    this.scanningHash = cleanHash;
     const windowTitle = opts.windowTitle || "";
     const isBrowser = CHROME_BROWSER_RE.test(`${opts.processName || ""} ${windowTitle}`);
     const sw = Math.max(1, opts.screenWidth || 1366);
     const sh = Math.max(1, opts.screenHeight || 768);
+    const elements: RadarElement[] = [];
 
-    try {
-      // Layer 1 (~30 ms, $0): Chrome Extension DOM + Windows UIA in parallel!
-      const extBridge = getChromeExtensionBridge();
-      const [extSnap, uiaSnap] = await Promise.all([
-        isBrowser && extBridge.isConnected()
-          ? extBridge.snapshotDom().catch(() => null)
-          : Promise.resolve(null),
-        readOsUiaTreeViaBridge({ maxElements: 55 }).catch(() => null),
-      ]);
-
-      const elements: RadarElement[] = [];
-
+    const extBridge = getChromeExtensionBridge();
+    if (isBrowser && extBridge.isConnected()) {
+      const extSnap = await extBridge.snapshotDom().catch(() => null);
       if (extSnap?.elements?.length) {
         for (const el of extSnap.elements.slice(0, 45)) {
           if (el.sensitive) continue;
@@ -261,215 +215,34 @@ class LiveScreenRadar {
             extRef: el.ref,
             cxNorm,
             cyNorm,
-            isTopChrome: false, // Extension DOM is strictly inside the webpage viewport!
+            isTopChrome: false,
             controlType: el.role || el.tag,
           });
         }
       }
-
-      if (uiaSnap?.ok && uiaSnap.elements.length > 0) {
-        for (const el of uiaSnap.elements.slice(0, 50)) {
-          if (el.is_sensitive || el.is_offscreen || !el.is_enabled) continue;
-          const label = (el.name || "").replace(/\s+/g, " ").trim();
-          if (!label) continue;
-          const cxNorm = Math.max(
-            0,
-            Math.min(1000, Math.round(((el.rect.x + el.rect.width / 2) / sw) * 1000))
-          );
-          const cyNorm = Math.max(
-            0,
-            Math.min(1000, Math.round(((el.rect.y + el.rect.height / 2) / sh) * 1000))
-          );
-          const topChrome = isTopBrowserChromeElement({
-            isBrowser,
-            cyNorm,
-            controlType: el.control_type,
-            label,
-          });
-          const box = parseNormalizedBox2d(
-            [
-              Math.max(0, Math.round((el.rect.y / sh) * 1000)),
-              Math.max(0, Math.round((el.rect.x / sw) * 1000)),
-              Math.min(1000, Math.round(((el.rect.y + el.rect.height) / sh) * 1000)),
-              Math.min(1000, Math.round(((el.rect.x + el.rect.width) / sw) * 1000)),
-            ],
-            sw,
-            sh
-          );
-          elements.push({
-            id: `uia:${el.ref_id}`,
-            label,
-            aliases: [],
-            source: "windows_uia",
-            uiaRef: el.ref_id,
-            hwnd: uiaSnap.window_hwnd,
-            box: box ?? undefined,
-            cxNorm,
-            cyNorm,
-            isTopChrome: topChrome,
-            controlType: el.control_type,
-          });
-        }
-      }
-
-      // Immediately publish Layer 1 cache so lookups work in < 1 ms even while Layer 2 vision runs!
-      this.latest = {
-        hash: cleanHash,
-        updatedAt: Date.now(),
-        windowTitle,
-        isBrowser,
-        screenWidth: sw,
-        screenHeight: sh,
-        elements,
-        visionIndexed: false,
-      };
-
-      // Layer 2 (~450 ms background): Fast 1-tile vision button pre-scan (throttled to <= 1/900 ms)
-      const now = Date.now();
-      const apiKey = getConfiguredGeminiApiKey();
-      if (apiKey && now - this.lastVisionScanAt >= 900) {
-        this.lastVisionScanAt = now;
-        const visionButtons = await this.scanVisibleButtonsWithVision({
-          apiKey,
-          base64: opts.base64,
-          screenWidth: sw,
-          screenHeight: sh,
-          isBrowser,
-        });
-        if (visionButtons.length > 0 && this.latest?.hash === cleanHash) {
-          this.latest = {
-            ...this.latest,
-            updatedAt: Date.now(),
-            elements: [...elements, ...visionButtons],
-            visionIndexed: true,
-          };
-        } else if (this.latest?.hash === cleanHash) {
-          this.latest = { ...this.latest, visionIndexed: true };
-        }
-      }
-
-      return {
-        ok: true,
-        cached: false,
-        elementCount: this.latest?.elements.length ?? 0,
-        visionIndexed: Boolean(this.latest?.visionIndexed),
-      };
-    } finally {
-      if (this.scanningHash === cleanHash) {
-        this.scanningHash = null;
-      }
     }
-  }
 
-  private async scanVisibleButtonsWithVision(opts: {
-    apiKey: string;
-    base64: string;
-    screenWidth: number;
-    screenHeight: number;
-    isBrowser: boolean;
-  }): Promise<RadarElement[]> {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 5000);
-    try {
-      const prompt = [
-        "List the top 14 most prominent clickable buttons, game controls (Play, Play Now, Start, Continue, Restart, Level 1, Fullscreen), search inputs, primary links, and popup Close/Skip/X buttons visible inside the MAIN APP OR WEBPAGE CONTENT.",
-        opts.isBrowser
-          ? "STRICT: IGNORE the browser's top tab bar, address bar, bookmarks bar, and Chrome extension icons (top 11% of screen, ymin < 115)!"
-          : "",
-        'Return STRICT JSON ONLY: {"items":[{"label":"exact visible text","aliases":["short synonym"],"box_2d":[ymin,xmin,ymax,xmax]}]}',
-        "Coordinates MUST be tight integer 0..1000 bounding boxes centered on each clickable button.",
-      ]
-        .filter(Boolean)
-        .join("\n");
+    this.latest = {
+      hash: cleanHash,
+      updatedAt: Date.now(),
+      windowTitle,
+      isBrowser,
+      screenWidth: sw,
+      screenHeight: sh,
+      elements,
+      visionIndexed: false,
+    };
 
-      const res = await fetch(
-        "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent",
-        {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            "x-goog-api-key": opts.apiKey,
-          },
-          signal: controller.signal,
-          body: JSON.stringify({
-            contents: [
-              {
-                role: "user",
-                parts: [
-                  { text: prompt },
-                  {
-                    inline_data: {
-                      mime_type: "image/jpeg",
-                      data: opts.base64,
-                    },
-                  },
-                ],
-              },
-            ],
-            generationConfig: {
-              temperature: 0.05,
-              maxOutputTokens: 600,
-              responseMimeType: "application/json",
-              mediaResolution: "MEDIA_RESOLUTION_MEDIUM",
-              thinkingConfig: { thinkingLevel: "MINIMAL" },
-            },
-          }),
-        }
-      );
-
-      if (!res.ok) return [];
-      const body = (await res.json()) as {
-        candidates?: Array<{
-          content?: { parts?: Array<{ text?: string; thought?: boolean }> };
-        }>;
-      };
-      const raw = (body.candidates?.[0]?.content?.parts ?? [])
-        .filter((p) => !p.thought && typeof p.text === "string")
-        .map((p) => p.text)
-        .join("")
-        .trim()
-        .replace(/^```(?:json)?\s*/i, "")
-        .replace(/\s*```$/, "")
-        .trim();
-      if (!raw) return [];
-      const parsed = JSON.parse(raw) as {
-        items?: Array<{ label?: string; aliases?: string[]; box_2d?: number[] }>;
-      };
-      const out: RadarElement[] = [];
-      for (let i = 0; i < (parsed.items ?? []).length; i++) {
-        const item = parsed.items![i];
-        const label = (item.label || "").trim();
-        if (!label) continue;
-        const box = parseNormalizedBox2d(item.box_2d, opts.screenWidth, opts.screenHeight);
-        if (!box) continue;
-        const topChrome = isTopBrowserChromeElement({
-          isBrowser: opts.isBrowser,
-          cyNorm: box.cyNorm,
-          label,
-        });
-        out.push({
-          id: `vis:${i}:${label.toLowerCase().slice(0, 20)}`,
-          label,
-          aliases: Array.isArray(item.aliases)
-            ? item.aliases.map((a) => String(a || "").trim()).filter(Boolean)
-            : [],
-          source: "vision_prescan",
-          box,
-          cxNorm: box.cxNorm,
-          cyNorm: box.cyNorm,
-          isTopChrome: topChrome,
-        });
-      }
-      return out;
-    } catch {
-      return [];
-    } finally {
-      clearTimeout(timer);
-    }
+    return {
+      ok: true,
+      cached: false,
+      elementCount: elements.length,
+      visionIndexed: false,
+    };
   }
 }
 
-const RADAR_VERSION = 2;
+const RADAR_VERSION = 3;
 const globalForRadar = globalThis as unknown as {
   __ricoLiveScreenRadar?: LiveScreenRadar;
   __ricoLiveScreenRadarVersion?: number;

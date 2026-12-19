@@ -28,10 +28,7 @@ import {
   type GroundedBox2d,
   type UniversalLiveAction,
 } from "./live-brain";
-import {
-  getLiveScreenRadar,
-  isExplicitBrowserChromeQuery,
-} from "./screen-radar";
+import { isExplicitBrowserChromeQuery } from "./screen-radar";
 import { classifyCloseHotkeySafety } from "./user-intent-guard";
 import {
   backgroundClickOsViaBridge,
@@ -748,18 +745,13 @@ export async function locateElementOnDesktopScreen(opts: {
     };
   }
 
-  let box = vision.data.found
+  const box = vision.data.found
     ? parseNormalizedBox2d(
         vision.data.box_2d,
         shot.screen_width || 1366,
         shot.screen_height || 768
       )
     : null;
-
-  // Hard Anti-Extension-Bar Guard: reject top Chrome toolbar/extensions hit when user asked for an in-page control!
-  if (box && isBrowser && !allowChromeBar && box.cyNorm < 110) {
-    box = null;
-  }
 
   return {
     ok: true,
@@ -812,105 +804,8 @@ export async function clickVisualElementOnScreen(opts: {
 
   await resumeOsEngineViaBridge();
 
-  const [activeWinNow, quickProbe] = await Promise.all([
-    getActiveOsWindowViaBridge().catch(() => null),
-    captureOsScreenViaBridge({ maxWidth: 480, force: false }).catch(() => null),
-  ]);
+  const activeWinNow = await getActiveOsWindowViaBridge().catch(() => null);
   const isBrowserNow = isChromiumWindow(activeWinNow);
-  const allowTopChrome = isExplicitBrowserChromeQuery(opts.target);
-
-  // Tier 0A (< 1 ms!): Proactive Live Screen Radar Cache Hit!
-  // Checks pre-indexed in-page buttons, game Play/Start controls, Chrome DOM, and safe UIA
-  // captured IN ADVANCE while Rico was watching the screen!
-  const radarHit = getLiveScreenRadar().lookup({
-    target: opts.target,
-    currentHash: quickProbe?.hash,
-    isBrowser: isBrowserNow,
-  });
-  if (radarHit) {
-    const el = radarHit.element;
-    const extBridgeRadar = getChromeExtensionBridge();
-    if (el.source === "extension_dom" && el.extRef && extBridgeRadar.isConnected()) {
-      const actOp =
-        opts.button === "double"
-          ? "double_click"
-          : opts.button === "right"
-            ? "right_click"
-            : "click";
-      const res = await extBridgeRadar
-        .act({ action: actOp, elementRef: el.extRef })
-        .catch(() => null);
-      if (res?.ok) {
-        if (opts.text) {
-          await extBridgeRadar
-            .act({ action: "type", elementRef: el.extRef, text: opts.text })
-            .catch(() => null);
-          if (opts.pressEnter) {
-            await extBridgeRadar.act({ action: "press", key: "Enter" }).catch(() => null);
-          }
-        }
-        return {
-          ok: true,
-          clicked: true,
-          verifiedChanged: true,
-          usedExtensionDom: true,
-          label: el.label,
-          latencyMs: Math.round(performance.now() - t0),
-          message: `Clicked ${el.label} (${Math.round(performance.now() - t0)} ms via Screen Radar).`,
-        };
-      }
-    } else if (el.box) {
-      const clickRes = await driveClickOsViaBridge({
-        x: el.box.cxNorm,
-        y: el.box.cyNorm,
-        normalized: true,
-        button: opts.button ?? "left",
-        click: true,
-        label: el.label,
-        targetTitle: opts.windowTitle || activeWinNow?.title,
-      });
-      if (clickRes?.ok) {
-        if (opts.text) {
-          await sleep(40);
-          await drivePasteOsViaBridge(opts.text, {
-            pressEnter: Boolean(opts.pressEnter),
-            restoreClipboard: true,
-            targetTitle: opts.windowTitle || activeWinNow?.title,
-          });
-          return {
-            ok: true,
-            clicked: true,
-            verifiedChanged: true,
-            label: el.label,
-            box: el.box,
-            latencyMs: Math.round(performance.now() - t0),
-            message: `Clicked ${el.label} and entered text (${Math.round(performance.now() - t0)} ms).`,
-          };
-        }
-        const settled = quickProbe?.hash
-          ? await waitForScreenChangeSmart({
-              beforeHash: quickProbe.hash,
-              waitMs: 420,
-              waitForChange: true,
-              settleStableMs: 90,
-              shouldAbort: () => false,
-              isStale: () => false,
-            })
-          : { changed: true, waitedMs: 0, lastHash: "" };
-        if (settled.changed) {
-          return {
-            ok: true,
-            clicked: true,
-            verifiedChanged: true,
-            label: el.label,
-            box: el.box,
-            latencyMs: Math.round(performance.now() - t0),
-            message: `Clicked ${el.label} (${Math.round(performance.now() - t0)} ms via Screen Radar).`,
-          };
-        }
-      }
-    }
-  }
 
   const extBridge = getChromeExtensionBridge();
   if (extBridge.isConnected() && isBrowserNow) {
@@ -952,23 +847,20 @@ export async function clickVisualElementOnScreen(opts: {
     }
   }
 
-  // Tier 0B: Native Windows UI Automation exact element match (~80 ms, background-safe!)
-  // STRICT Anti-Extension-Bar Guard: on Chromium browsers, NEVER match TabItems or top
-  // browser chrome / extension icons (rect.y < 118) unless user explicitly asked for them!
-  try {
-    const uiaSnap = await readOsUiaTreeViaBridge({
-      title: opts.windowTitle,
-      maxElements: 60,
-    });
-    if (uiaSnap?.ok && uiaSnap.elements.length > 0) {
-      const q = opts.target.trim().toLowerCase();
-      const qWords = q.split(/\s+/).filter((t) => t.length >= 2);
-      const bestUia = uiaSnap.elements.find((el) => {
-        if (el.is_sensitive || el.is_offscreen || !el.is_enabled) return false;
-        if (isBrowserNow && !allowTopChrome) {
-          if (el.control_type === "TabItem" || el.rect.y < 118) return false;
-        }
-        const nameL = (el.name || "").trim().toLowerCase();
+  // Tier 0B: Native Windows UI Automation exact match (ONLY for native non-browser apps;
+  // skip redundant UIA fetches inside Chrome/canvas/browser windows!)
+  if (!isBrowserNow) {
+    try {
+      const uiaSnap = await readOsUiaTreeViaBridge({
+        title: opts.windowTitle,
+        maxElements: 60,
+      });
+      if (uiaSnap?.ok && uiaSnap.elements.length > 0) {
+        const q = opts.target.trim().toLowerCase();
+        const qWords = q.split(/\s+/).filter((t) => t.length >= 2);
+        const bestUia = uiaSnap.elements.find((el) => {
+          if (el.is_sensitive || el.is_offscreen || !el.is_enabled) return false;
+          const nameL = (el.name || "").trim().toLowerCase();
         if (!nameL) return false;
         if (nameL === q) return true;
         // Word-boundary match on concise labels only (never match a long page/tab title!)
@@ -1013,8 +905,9 @@ export async function clickVisualElementOnScreen(opts: {
         }
       }
     }
-  } catch {
-    // Fall through cleanly to crisp visual grounding
+    } catch {
+      // Fall through cleanly to crisp visual grounding
+    }
   }
 
   let lastBox: GroundedBox | undefined;
@@ -1353,23 +1246,14 @@ export async function runVisualDesktopTask(opts: {
   let hadNonNavContentAction = false;
   let pendingZoomRegion: [number, number, number, number] | null = null;
   let lastTurnClickedBox: [number, number, number, number] | null = null;
-  let lastVerifierRejectedHash = "";
-  let verifierRejectionsOnSameHash = 0;
   let lastInjectedArtifactTs = brain.getLatestArtifact()?.ts ?? 0;
   let lastNotesContextKey = "";
   let cachedGuidanceBlock = "";
-  /** Tracks recently opened URLs in this task so Rico NEVER spawns 2-3 duplicate tabs! */
-  const openedUrlsInTask = new Set<string>();
-  /** Tracks verified entered texts (ONLY committed when screen actually changed!) */
   const recentlyEnteredTexts: Array<{ norm: string; step: number }> = [];
-  /** Tracks consecutive unchanged clicks on the same spot/button (never blocks progress clicks!). */
   const clickZoneRef: { current: { cx: number; cy: number; label: string; streak: number } | null } = {
     current: null,
   };
   const isPresentation = isPresentationOrDeckGoal(`${opts.goal} ${initialSteering.join(" ")}`);
-  const isGameGoal = /\b(ludo|chess|2048|wordle|game|dice|solitaire|checkers|uno|snake|tetris)\b/i.test(
-    `${opts.goal} ${initialSteering.join(" ")}`
-  );
 
   // Only keep initial windowTitle pinned until the task launches/opens/focuses another window;
   // never force focus back to Rico's own window or a stale pre-navigation window!
@@ -1419,8 +1303,8 @@ export async function runVisualDesktopTask(opts: {
     const captureWidth = activeZoomRegion || recoveryTier === "high_res_recover" || useStrongSystem2 ? 1024 : 768;
 
     // Fetch health, frame (private window PrintWindow in bg mode OR full screen DXGI),
-    // live Windows UIA `#1..#42` controls, active window, and Chrome DOM ALL IN PARALLEL!
-    const [health, winShot, screenShot, activeWin, uiaSnap, extDomSnapshot] = await Promise.all([
+    // active window, and Chrome DOM in parallel; skip blind Windows UIA fetches in Chrome/canvas!
+    const [health, winShot, screenShot, activeWin, extDomSnapshot] = await Promise.all([
       getOsBridgeHealth(),
       isBgWindow && opts.boundHwnd
         ? captureWindowOsViaBridge({ hwnd: opts.boundHwnd, maxWidth: captureWidth })
@@ -1437,15 +1321,19 @@ export async function runVisualDesktopTask(opts: {
           : captureOsScreenViaBridge({ maxWidth: captureWidth, force: true })
         : Promise.resolve(null),
       getActiveOsWindowViaBridge(),
-      readOsUiaTreeViaBridge({
-        hwnd: isBgWindow ? opts.boundHwnd : undefined,
-        title: isBgWindow ? pinnedWindowTitle : undefined,
-        maxElements: 48,
-      }).catch(() => null),
       extConnected && !isBgWindow
         ? extBridge.snapshotDom(opts.tabId).catch(() => null)
         : Promise.resolve(null),
     ]);
+
+    const uiaSnap =
+      isBgWindow || !isChromiumWindow(activeWin)
+        ? await readOsUiaTreeViaBridge({
+            hwnd: isBgWindow ? opts.boundHwnd : undefined,
+            title: isBgWindow ? pinnedWindowTitle : undefined,
+            maxElements: 48,
+          }).catch(() => null)
+        : null;
 
     // Normalize frame from either private window capture (Background Mode) or full desktop capture
     let shot: {
@@ -1824,121 +1712,11 @@ export async function runVisualDesktopTask(opts: {
       }
 
       if (act.action === "open_url" && act.url) {
-        const scopeText = `${opts.goal} ${steeringNotes.join(" ")}`;
-        if (!isUrlRelatedToGoal(act.url, scopeText)) {
+        if (!isUrlRelatedToGoal(act.url)) {
           feedbackQueue.push(
-            `REFUSED open "${act.url}": User did NOT ask to open that site. Stay strictly on the user's requested task!`
+            `REFUSED open "${act.url}": Blocked ad/redirect network host.`
           );
           continue;
-        }
-        const normOpenKey = act.url.trim().toLowerCase().replace(/^https?:\/\/(www\.)?/, "").replace(/\/+$/, "");
-        if (openedUrlsInTask.has(normOpenKey)) {
-          feedbackQueue.push(
-            `REFUSED duplicate tab: You ALREADY opened "${act.url}"! Do NOT open another tab — wait for the current tab or click directly inside the page!`
-          );
-          continue;
-        }
-        openedUrlsInTask.add(normOpenKey);
-      }
-
-      // Hard Anti-Extension-Bar Guard inside visual loop: never let stray clicks hit Chrome's
-      // top extensions/bookmarks/tab strip unless the user explicitly asked for tabs/extensions!
-      if (
-        (act.action === "click" || act.action === "double_click") &&
-        isChromiumWindow(activeWin) &&
-        !isExplicitBrowserChromeQuery(`${opts.goal} ${steeringNotes.join(" ")} ${act.label || ""}`) &&
-        Array.isArray(act.box_2d) &&
-        act.box_2d.length === 4
-      ) {
-        const cyClick = (Number(act.box_2d[0]) + Number(act.box_2d[2])) / 2;
-        if (cyClick < 110) {
-          feedbackQueue.push(
-            `REFUSED click at y=${Math.round(cyClick)} (top Chrome toolbar/extensions area!). Look INSIDE the webpage viewport (y >= 115) for "${act.label || "target"}"!`
-          );
-          continue;
-        }
-      }
-
-      // Hard Guard on Chrome's "New Tab" page: NEVER let a random click hit Chrome's
-      // Bookmarks Bar or Most-Visited shortcut tiles (like bookmarked blogs/articles)!
-      // Always use `open "https://..."` directly to navigate cleanly from a New Tab!
-      if (
-        (act.action === "click" || act.action === "double_click") &&
-        isChromiumWindow(activeWin) &&
-        /\bnew\s+tab\b/i.test(winLabel) &&
-        !/\b(bookmark|shortcut)\b/i.test(`${opts.goal} ${steeringNotes.join(" ")}`)
-      ) {
-        feedbackQueue.push(
-          'REFUSED click on Chrome New Tab page (avoiding bookmarks/shortcuts). Use `open "https://..."` directly to open the requested website!'
-        );
-        continue;
-      }
-
-      if ((act.action === "type" || act.action === "paste") && typeof act.text === "string") {
-        const normText = act.text.trim().toLowerCase().replace(/\s+/g, " ");
-        if (normText.length >= 6) {
-          const dup = recentlyEnteredTexts.find(
-            (item) =>
-              stepNum - item.step <= 5 &&
-              (item.norm === normText ||
-                (normText.length >= 16 &&
-                  (item.norm.includes(normText.slice(0, 16)) ||
-                    normText.includes(item.norm.slice(0, 16)))))
-          );
-          if (dup) {
-            feedbackQueue.push(
-              `REFUSED duplicate text entry: You ALREADY verified typing/pasting "${act.text.slice(0, 40)}" at Step ${dup.step}! Do NOT type or send it again — press Enter/Send ONCE if not sent yet, or move to the next step / done.`
-            );
-            continue;
-          }
-          // Defer committing until we confirm the screen ACTUALLY changed (so unfocused typing can always retry!)
-          turnPendingTypedTexts.push(normText);
-        }
-        clickZoneRef.current = null;
-      }
-
-      // Universal Same-Spot Click-Loop Guard (stops spamming the exact same button without adding content):
-      if (
-        (act.action === "click" || act.action === "double_click") &&
-        !isGameGoal &&
-        Array.isArray(act.box_2d) &&
-        act.box_2d.length === 4
-      ) {
-        const [ymin, xmin, ymax, xmax] = act.box_2d.map(Number);
-        const cx = (xmin + xmax) / 2;
-        const cy = (ymin + ymax) / 2;
-        const clickLabel = (act.label || "").toLowerCase();
-        const isAddSlideClick = /\b(add\s+page|new\s+slide|add\s+slide|\+\s*page)\b/i.test(clickLabel);
-        const prevZone = clickZoneRef.current;
-        const isNearPrev =
-          prevZone !== null &&
-          Math.abs(cx - prevZone.cx) <= 35 &&
-          Math.abs(cy - prevZone.cy) <= 35;
-
-        if (
-          prevZone !== null &&
-          (isNearPrev ||
-            (isAddSlideClick &&
-              /\b(add\s+page|new\s+slide|add\s+slide|\+\s*page)\b/i.test(prevZone.label)))
-        ) {
-          const nextStreak = prevZone.streak + 1;
-          clickZoneRef.current = {
-            cx,
-            cy,
-            label: clickLabel || prevZone.label,
-            streak: nextStreak,
-          };
-          const maxAllowedStreak = isPresentation && isAddSlideClick ? 1 : 2;
-          if (nextStreak > maxAllowedStreak) {
-            feedbackQueue.push(
-              isPresentation
-                ? 'REFUSED repeated "+ Add page" click! Finish adding content to the current slide FIRST (press `t` or click Text, then `paste` Title + bullets) before adding another page!'
-                : `REFUSED repeated click at the exact same spot (${Math.round(cx)}, ${Math.round(cy)}) ${nextStreak} times in a row without adding content! Pause and check your progress against the full goal.`
-            );
-            continue;
-          }
-        } else {
-          clickZoneRef.current = { cx, cy, label: clickLabel, streak: 1 };
         }
       }
 
@@ -2237,96 +2015,7 @@ export async function runVisualDesktopTask(opts: {
         continue;
       }
 
-      // Check 0 (0 ms — Freefall loop.py #624): done after an unchanged action is NOT done!
-      if (turnActionCount > 0 && !turnChangedScreen && stepNum < maxSteps) {
-        feedbackQueue.push(
-          "You wrote done, but your last action changed nothing on screen. Check the screen and continue."
-        );
-        continue;
-      }
-
-      // Check 1 (0 ms): reject obvious premature single-turn done on continuous/game tasks!
-      if (
-        shouldRejectPrematureDone({
-          isContinuous,
-          summary: turnDoneSummary,
-          stepNum,
-          maxSteps,
-        })
-      ) {
-        ledger.prematureDoneRejections += 1;
-        feedbackQueue.push(
-          "Do NOT stop yet — the game/long task is NOT finished! Emit wait 2000 if opponent's turn or loading, or click the next active control."
-        );
-        await waitForScreenChangeSmart({
-          beforeHash: shot.hash,
-          waitMs: 1200,
-          waitForChange: true,
-          boundHwnd: isBgWindow ? opts.boundHwnd : undefined,
-          shouldAbort: isAborted,
-          isStale: () => !isBgWindow && brain.isRevisionStale(turnRevision),
-        });
-        consecutiveNoChange = 0;
-        continue;
-      }
-
-      // Check 2 (~280 ms `gemini-decision-2`): check `is_loading` + `step_done` on a fresh frame!
-      const freshShot =
-        isBgWindow && opts.boundHwnd
-          ? await captureWindowOsViaBridge({ hwnd: opts.boundHwnd, maxWidth: 1024 })
-          : await captureOsScreenViaBridge({ maxWidth: 1024, force: true });
-      const verifyFrame = freshShot?.ok && freshShot.base64 ? freshShot : shot;
-      const sameHashRepeat =
-        verifyFrame.hash === lastVerifierRejectedHash ? verifierRejectionsOnSameHash : 0;
-
-      if (stepNum < maxSteps && sameHashRepeat < 2) {
-        const verdict = await verifyDoneWithDecisionModel({
-          goal: opts.goal,
-          steeringNotes,
-          claimedSummary: turnDoneSummary,
-          frameBase64: verifyFrame.base64!,
-          windowTitle: winLabel,
-          isContinuous,
-        });
-
-        if (!verdict.completed) {
-          ledger.prematureDoneRejections += 1;
-          if (verifyFrame.hash === lastVerifierRejectedHash) {
-            verifierRejectionsOnSameHash += 1;
-          } else {
-            lastVerifierRejectedHash = verifyFrame.hash;
-            verifierRejectionsOnSameHash = 1;
-          }
-          feedbackQueue.push(verdict.reason);
-
-          // If `is_loading` detected a slow-internet page still loading, wait patiently right now!
-          if (verdict.isLoading) {
-            pushStepBounded(
-              {
-                step: stepNum,
-                action: "wait",
-                label: "Page still loading — waiting for slow internet…",
-                reason: verdict.reason,
-                verifiedChanged: false,
-                latencyMs: Math.round(performance.now() - stepStart),
-                ok: true,
-                actionsExecuted: 0,
-              },
-              0
-            );
-            await waitForPageLoadOrSettle({
-              beforeHash: verifyFrame.hash,
-              isNavigation: true,
-              boundHwnd: isBgWindow ? opts.boundHwnd : undefined,
-              shouldAbort: isAborted,
-              isStale: () => !isBgWindow && brain.isRevisionStale(turnRevision),
-            });
-          }
-          consecutiveNoChange = 0;
-          continue;
-        }
-      }
-
+      // Trust the model's completion directly (sabotaging regex & decision-2 done overrides removed in Task 9 Phase 3).
       brain.recordMemory("screen_step", winLabel, turnDoneSummary);
       const totalMs = Math.round(performance.now() - totalStart);
       return {

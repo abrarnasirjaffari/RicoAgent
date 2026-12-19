@@ -31,54 +31,21 @@ const KNOWN_AD_OR_REDIRECT_HOSTS = [
   "popads.net",
 ];
 
-const SEARCH_ENGINE_HOSTS = ["google.com", "duckduckgo.com", "bing.com"];
-
-const GOAL_STOP_WORDS = new Set([
-  "open",
-  "play",
-  "start",
-  "launch",
-  "go",
-  "to",
-  "the",
-  "a",
-  "an",
-  "in",
-  "on",
-  "and",
-  "for",
-  "of",
-  "with",
-  "online",
-  "game",
-  "site",
-  "website",
-  "page",
-  "tab",
-  "new",
-  "chrome",
-  "browser",
-  "please",
-  "rico",
-  "keep",
-  "playing",
-  "it",
-  "me",
-  "my",
-]);
-
-const RESEARCH_OR_BROWSE_RE =
-  /\b(research|search|look\s+up|find\s+out|compare|pricing|plans?|docs|documentation|news|article|summary|summarize|latest|review|reviews|benchmarks?|alternatives?|github|install)\b/i;
-
 /**
- * Strict URL Scope Guard: ensures Rico NEVER opens an unrequested website (like an ad
- * banner or unrelated site such as higgsfield.ai) when executing a user's task!
+ * Clean Ad / Malware / Redirect Blocklist Guard (Task 9 Phase 3):
+ * Blocks known ad networks & malicious redirect hosts without sabotaging legitimate
+ * websites via a hardcoded domain whitelist.
  */
-export function isUrlRelatedToGoal(rawUrl: string, goalAndSteering: string): boolean {
+export function isUrlRelatedToGoal(rawUrl: string, goalAndSteering?: string): boolean {
+  void goalAndSteering;
   let parsed: URL;
   try {
     parsed = new URL(/^https?:\/\//i.test(rawUrl) ? rawUrl : `https://${rawUrl}`);
   } catch {
+    return false;
+  }
+
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
     return false;
   }
 
@@ -87,46 +54,7 @@ export function isUrlRelatedToGoal(rawUrl: string, goalAndSteering: string): boo
     return false;
   }
 
-  if (SEARCH_ENGINE_HOSTS.some((se) => host === se || host.endsWith(`.${se}`))) {
-    return true;
-  }
-
-  const goalLower = goalAndSteering.toLowerCase();
-  const goalKeywords = (goalLower.match(/[a-z0-9]{3,}/g) ?? []).filter(
-    (w) => !GOAL_STOP_WORDS.has(w)
-  );
-  if (goalKeywords.length === 0) {
-    return true;
-  }
-
-  const urlHaystack = `${host}${parsed.pathname}${parsed.search}`.toLowerCase();
-  if (goalKeywords.some((kw) => urlHaystack.includes(kw))) {
-    return true;
-  }
-
-  const asksForGame = /\b(ludo|chess|2048|checkers|uno|solitaire|tetris|sudoku|wordle|game)\b/i.test(goalLower);
-  if (
-    asksForGame &&
-    /\b(poki|crazygames|ludoking|miniclip|coolmathgames|msn|arkadium|boardgamearena|lichess|chess\.com|247games|cardgames|playhop|y8|play2048|2048game|2048|nytimes\.com|tetris|sudoku)\b/i.test(
-      host
-    )
-  ) {
-    return true;
-  }
-
-  // For multi-step research/lookup/comparison goals, allow standard reference & documentation domains
-  // (still blocking ad networks and never opening unrelated sites on single-app/game goals).
-  if (!asksForGame && RESEARCH_OR_BROWSE_RE.test(goalLower)) {
-    if (
-      /\b(github\.com|wikipedia\.org|npmjs\.com|pypi\.org|stackoverflow\.com|docs\.|developer\.|learn\.microsoft\.com|arxiv\.org|youtube\.com|medium\.com|substack\.com|stripe\.com|vercel\.com|openai\.com|anthropic\.com|ai\.google\.dev)\b/i.test(
-        host
-      )
-    ) {
-      return true;
-    }
-  }
-
-  return false;
+  return true;
 }
 
 /**

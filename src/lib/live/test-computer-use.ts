@@ -438,6 +438,40 @@ async function runTests() {
     }
   });
 
+  await test("6c. Phase 3 bloat cleanup: radar Layer 2 disabled, ad-only URL guard, 5-tool voice surface", async () => {
+    const { getLiveScreenRadar } = await import("./screen-radar");
+    const { isUrlRelatedToGoal } = await import("./user-intent-guard");
+
+    const radarRes = await getLiveScreenRadar().preScan({
+      hash: `phase3_radar_${Date.now()}`,
+      base64: samplePng,
+      screenWidth: 1920,
+      screenHeight: 1080,
+      windowTitle: "Canva - Google Chrome",
+      processName: "chrome.exe",
+    });
+    assert.equal(radarRes.ok, true);
+    assert.equal(radarRes.visionIndexed, false, "Background flash-lite Layer 2 radar MUST be disabled");
+
+    assert.equal(isUrlRelatedToGoal("https://linear.app/roadmap"), true);
+    assert.equal(isUrlRelatedToGoal("https://doubleclick.net/ad"), false);
+    assert.equal(isUrlRelatedToGoal("https://popads.net/pop"), false);
+
+    const voiceSrc = await fs.readFile(
+      path.join(process.cwd(), "src", "components", "desktop", "useGeminiLiveVoice.ts"),
+      "utf8"
+    );
+    const declMatches = Array.from(voiceSrc.matchAll(/name:\s*"([a-z_]+)"/g)).map((m) => m[1]);
+    assert.deepEqual(declMatches, [
+      "run_desktop_task",
+      "quick_os_action",
+      "steer_task",
+      "stop_all",
+      "guide_on_screen",
+    ]);
+    assert.equal(voiceSrc.includes("voicedFramesSinceReadyRef"), false);
+  });
+
   // Live API verification against real Google Interactions API (`gemini-helium` + `gemini-4-neon`)
   const apiKey = getConfiguredGeminiApiKey();
   if (apiKey) {

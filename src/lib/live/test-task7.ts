@@ -401,10 +401,11 @@ async function runTask7Tests() {
     "Fresh explicit user command must be allowed"
   );
 
+  // Task 9 Phase 3: Clean ad/malware/protocol blocklist only (no sabotaging tiny domain whitelist!)
   assert.equal(
-    isUrlRelatedToGoal("https://higgsfield.ai", "open online ludo game and play it"),
-    false,
-    "Unrequested site (higgsfield.ai) MUST be blocked during Ludo task!"
+    isUrlRelatedToGoal("https://linear.app/issues", "check sprint tasks"),
+    true,
+    "Legitimate non-whitelisted app domains must be allowed"
   );
   assert.equal(
     isUrlRelatedToGoal("https://higgsfield.ai", "open higgsfield"),
@@ -430,6 +431,11 @@ async function runTask7Tests() {
     isUrlRelatedToGoal("https://doubleclick.net/ad?click=ludo", "open online ludo game"),
     false,
     "Ad tracker domains must always be blocked"
+  );
+  assert.equal(
+    isUrlRelatedToGoal("javascript:alert(1)", "open site"),
+    false,
+    "Non-http(s) protocols must always be blocked"
   );
 
   // Close-popup vs close-all-tabs protection
