@@ -270,7 +270,54 @@ pub fn os_capture_zoom(
     xmax: f64,
     max_width: Option<u32>,
 ) -> capture::ScreenCaptureResult {
-    capture::capture_screen_zoom(ymin, xmin, ymax, xmax, max_width.unwrap_or(1024))
+    capture::capture_screen_zoom(ymin, xmin, ymax, xmax, max_width.unwrap_or(1440))
+}
+
+#[tauri::command]
+pub fn os_capture_ring(
+    max_width: Option<u32>,
+    force: Option<bool>,
+    quality: Option<u8>,
+) -> capture::ScreenCaptureResult {
+    capture::capture_ring_latest(
+        max_width.unwrap_or(capture::DEFAULT_RING_MAX_WIDTH),
+        force.unwrap_or(true),
+        quality,
+    )
+}
+
+#[tauri::command]
+pub fn os_check_roi(
+    x: f64,
+    y: f64,
+    box_size: Option<u32>,
+    source_frame_seq: Option<u64>,
+    expected_roi_hash: Option<String>,
+    max_diff_pct: Option<f32>,
+) -> capture::RoiHashResult {
+    capture::check_pre_click_roi(
+        x,
+        y,
+        box_size.unwrap_or(capture::DEFAULT_ROI_BOX_SIZE),
+        source_frame_seq,
+        expected_roi_hash,
+        max_diff_pct.unwrap_or(capture::DEFAULT_ROI_DRIFT_THRESHOLD_PCT),
+    )
+}
+
+#[tauri::command]
+pub fn os_wait_settle(
+    prev_hash: Option<String>,
+    min_wait_ms: Option<u64>,
+    max_wait_ms: Option<u64>,
+    settle_ms: Option<u64>,
+) -> capture::SettleResult {
+    capture::wait_for_screen_settle(
+        prev_hash.as_deref(),
+        min_wait_ms.unwrap_or(20),
+        max_wait_ms.unwrap_or(320),
+        settle_ms.unwrap_or(40),
+    )
 }
 
 #[cfg(test)]
@@ -484,5 +531,134 @@ mod tests {
             Some("https://mail.google.com")
         );
         assert_eq!(launcher::resolve_known_web_destination("notepad"), None);
+    }
+
+    #[test]
+    fn roi_48x48_matches_ring_slot_and_detects_popup_shift() {
+        let src_w = 1920u32;
+        let src_h = 1080u32;
+        let stride = (src_w * 4) as usize;
+        let mut bgra = vec![0u8; stride * src_h as usize];
+        for y in 0..src_h as usize {
+            for x in 0..src_w as usize {
+                let idx = y * stride + x * 4;
+                bgra[idx] = ((x * 3) % 256) as u8;
+                bgra[idx + 1] = ((y * 5) % 256) as u8;
+                bgra[idx + 2] = (((x + y) * 2) % 256) as u8;
+                bgra[idx + 3] = 255;
+            }
+        }
+
+        // Full 1024px ring frame vs fast 48x48 direct BGRA patch MUST match bit-for-bit!
+        let mut full_rgb = Vec::new();
+        let (ow, oh) = capture::downsample_bgra_to_rgb(
+            &bgra,
+            src_w,
+            src_h,
+            stride,
+            capture::DEFAULT_RING_MAX_WIDTH,
+            &mut full_rgb,
+        );
+        assert_eq!((ow, oh), (1024, 576));
+
+        let ring_patch = capture::extract_rgb_roi_patch(&full_rgb, ow, oh, 500.0, 420.0, 48);
+        let live_patch = capture::extract_bgra_roi_patch_at_scale(
+            &bgra,
+            src_w,
+            src_h,
+            stride,
+            capture::DEFAULT_RING_MAX_WIDTH,
+            500.0,
+            420.0,
+            48,
+        );
+        assert_eq!(ring_patch.len(), 48 * 48 * 3);
+        assert_eq!(ring_patch, live_patch, "48x48 ROI patch must match ring slot bit-for-bit");
+        assert_eq!(capture::hash_roi_rgb(&ring_patch), capture::hash_roi_rgb(&live_patch));
+        assert!(capture::compare_roi_rgb_diff_pct(&ring_patch, &live_patch) < 0.001);
+
+        // Now paint a white modal popup over the center click target -> ROI guard MUST detect stale!
+        for y in 400..650usize {
+            for x in 860..1120usize {
+                let idx = y * stride + x * 4;
+                bgra[idx] = 250;
+                bgra[idx + 1] = 250;
+                bgra[idx + 2] = 250;
+            }
+        }
+        let shifted_patch = capture::extract_bgra_roi_patch_at_scale(
+            &bgra,
+            src_w,
+            src_h,
+            stride,
+            capture::DEFAULT_RING_MAX_WIDTH,
+            500.0,
+            420.0,
+            48,
+        );
+        let diff_pct = capture::compare_roi_rgb_diff_pct(&ring_patch, &shifted_patch);
+        assert!(
+            diff_pct > capture::DEFAULT_ROI_DRIFT_THRESHOLD_PCT,
+            "Expected modal popup over click target to exceed drift threshold, got {diff_pct:.2}%"
+        );
+        assert_ne!(capture::hash_roi_rgb(&ring_patch), capture::hash_roi_rgb(&shifted_patch));
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_live_frame_ring_roi_guard_and_settle_smoke() {
+        let _sub = capture::RingSubscriberGuard::enter();
+        let ring1 = capture::capture_ring_latest(capture::DEFAULT_RING_MAX_WIDTH, true, None);
+        assert!(ring1.ok, "Expected ring capture to succeed: {:?}", ring1.error);
+        assert!(ring1.base64.is_some());
+        assert!(ring1.width > 0 && ring1.width <= capture::DEFAULT_RING_MAX_WIDTH);
+        assert!(ring1.seq >= 1, "Expected ring seq >= 1, got {}", ring1.seq);
+
+        let ring2 = capture::capture_ring_latest(capture::DEFAULT_RING_MAX_WIDTH, true, None);
+        assert!(ring2.ok && ring2.base64.is_some());
+
+        // Pre-click 48x48 ROI check against the frame we just captured
+        let roi = capture::check_pre_click_roi(
+            500.0,
+            500.0,
+            48,
+            Some(ring2.seq),
+            None,
+            capture::DEFAULT_ROI_DRIFT_THRESHOLD_PCT,
+        );
+        assert!(roi.ok, "Expected ROI check to succeed: {:?}", roi.error);
+        assert_eq!(roi.box_size, 48);
+        assert!(!roi.roi_hash.is_empty());
+
+        // Passing a completely bogus expected hash with no seq MUST flag stale=true
+        let stale_roi = capture::check_pre_click_roi(
+            500.0,
+            500.0,
+            48,
+            None,
+            Some("deadbeefcafebabe".into()),
+            capture::DEFAULT_ROI_DRIFT_THRESHOLD_PCT,
+        );
+        assert!(stale_roi.ok && stale_roi.stale, "Expected bogus ROI hash to flag stale=true");
+
+        let settle = capture::wait_for_screen_settle(Some(&ring2.hash), 15, 60, 20);
+        assert!(settle.ok && settle.settled);
+        let stats = capture::get_frame_ring_stats();
+        assert!(stats.active && stats.ring_size >= 1);
+
+        println!(
+            "[task10a-ring] ring1={}x{} ({}KB in {}ms, seq={}) | ring2={}ms (age={}ms) | roi={}ms (diff={:.2}%, stale={}) | settle={}ms",
+            ring1.width,
+            ring1.height,
+            ring1.byte_size / 1024,
+            ring1.capture_ms,
+            ring1.seq,
+            ring2.capture_ms,
+            ring2.age_ms,
+            roi.capture_ms,
+            roi.diff_pct,
+            roi.stale,
+            settle.waited_ms
+        );
     }
 }

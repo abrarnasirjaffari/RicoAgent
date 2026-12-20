@@ -43,6 +43,7 @@ import {
   getOsBridgeHealth,
   readOsUiaTreeViaBridge,
   resumeOsEngineViaBridge,
+  waitForOsSettleViaBridge,
   windowActionOsViaBridge,
   type OsBridgeWindowInfo,
 } from "./os-bridge-client";
@@ -431,15 +432,34 @@ async function waitForScreenChangeSmart(opts: {
   isStale: () => boolean;
 }): Promise<{ changed: boolean; waitedMs: number; lastHash: string }> {
   const t0 = performance.now();
-  const clampedMs = Math.max(200, Math.min(10000, opts.waitMs));
-  const settleStableMs = opts.settleStableMs ?? 160;
+  const clampedMs = Math.max(40, Math.min(10000, opts.waitMs));
+  const settleStableMs = opts.settleStableMs ?? 45;
+
+  // Task 10A fast path: delegate primary-screen settle directly to Rust's native 15 ms DXGI
+  // hash poller over persistent WS (zero blind 150 ms sleep + zero per-poll HTTP overhead!).
+  if (opts.waitForChange && !opts.boundHwnd) {
+    const nativeSettle = await waitForOsSettleViaBridge({
+      prevHash: opts.beforeHash || undefined,
+      minWaitMs: Math.min(20, clampedMs),
+      maxWaitMs: clampedMs,
+      settleMs: Math.min(settleStableMs, clampedMs),
+    }).catch(() => null);
+    if (nativeSettle?.ok) {
+      return {
+        changed: nativeSettle.changed,
+        waitedMs: nativeSettle.waited_ms || Math.round(performance.now() - t0),
+        lastHash: nativeSettle.hash || opts.beforeHash,
+      };
+    }
+  }
+
   const deadline = Date.now() + clampedMs;
 
   let sawChange = false;
   let lastHash = opts.beforeHash;
   let lastChangeAt = 0;
 
-  await sleep(Math.min(150, clampedMs));
+  await sleep(Math.min(25, clampedMs));
   while (Date.now() < deadline) {
     if (opts.shouldAbort() || opts.isStale()) {
       return { changed: sawChange, waitedMs: Math.round(performance.now() - t0), lastHash };
@@ -458,7 +478,7 @@ async function waitForScreenChangeSmart(opts: {
         }
       }
     }
-    await sleep(120);
+    await sleep(35);
   }
   return { changed: sawChange, waitedMs: Math.round(performance.now() - t0), lastHash };
 }

@@ -18,6 +18,7 @@ import {
   readOsUiaTreeViaBridge,
   resumeOsEngineViaBridge,
   stopOsEngineViaBridge,
+  waitForOsSettleViaBridge,
   type OsBridgeUiaNode,
 } from "./os-bridge-client";
 import type { LivePendingApproval } from "./types";
@@ -482,11 +483,18 @@ class ContinuousStreamingPlanner {
    * Replaces blind sleep(900/650/420) waits: polls the fast persistent DXGI frame hash
    * every 40 ms and returns immediately once the UI paints a change and settles.
    */
-  private async waitForUiSettle(maxMs: number, minMs = 45): Promise<void> {
+  private async waitForUiSettle(maxMs: number, minMs = 25): Promise<void> {
     if (!this.osBridgeAvailable) {
-      await sleep(Math.min(maxMs, Math.max(minMs, 140)));
+      await sleep(Math.min(maxMs, Math.max(minMs, 60)));
       return;
     }
+    const settled = await waitForOsSettleViaBridge({
+      minWaitMs: minMs,
+      maxWaitMs: maxMs,
+      settleMs: 40,
+    }).catch(() => null);
+    if (settled?.ok) return;
+
     const deadline = Date.now() + maxMs;
     await sleep(minMs);
     let sawChange = false;
@@ -494,19 +502,19 @@ class ContinuousStreamingPlanner {
       if (this.aborted || this.status === "stopped") return;
       const probe = await captureOsScreenViaBridge({ maxWidth: 480, force: false });
       if (!probe?.ok) {
-        await sleep(40);
+        await sleep(35);
         continue;
       }
       if (probe.changed) {
         sawChange = true;
-        await sleep(40);
+        await sleep(35);
         continue;
       }
       if (sawChange) {
-        // Screen updated and has now settled for >= 40 ms!
+        // Screen updated and has now settled for >= 35 ms!
         return;
       }
-      await sleep(40);
+      await sleep(35);
     }
   }
 

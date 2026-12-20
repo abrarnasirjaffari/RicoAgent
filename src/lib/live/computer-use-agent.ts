@@ -25,10 +25,13 @@ import {
   drivePasteOsViaBridge,
   driveScrollAtOsViaBridge,
   driveTypeOsViaBridge,
+  ensureOsBridgeWsConnected,
   getActiveOsWindowViaBridge,
   getOsBridgeHealth,
+  isOsBridgeWsConnected,
   launchOsAppViaBridge,
   resumeOsEngineViaBridge,
+  waitForOsSettleViaBridge,
   type OsBridgeCaptureResult,
 } from "./os-bridge-client";
 import { getRelevantTaughtSkillsForContext } from "./taught-skills";
@@ -50,6 +53,7 @@ export interface ComputerUseScreenFrame {
   screenHeight: number;
   hash: string;
   captureMs: number;
+  seq?: number;
   activeWindow?: string;
   error?: string;
 }
@@ -75,6 +79,8 @@ export type ComputerUseToolExecutor = (
   ctx: {
     goal: string;
     activeWindow?: string;
+    prevHash?: string;
+    sourceFrameSeq?: number;
     captureScreen: (force?: boolean) => Promise<ComputerUseScreenFrame>;
     shouldAbort: () => boolean;
   }
@@ -656,8 +662,27 @@ async function defaultCaptureDesktopScreen(force = true): Promise<ComputerUseScr
     screenHeight: cap.screen_height || cap.height,
     hash: cap.hash,
     captureMs: cap.capture_ms || captureMs,
+    seq: typeof cap.seq === "number" && cap.seq > 0 ? cap.seq : undefined,
     activeWindow: activeWin?.title || undefined,
   };
+}
+
+/**
+ * Task 10A: Native change-gated settle over persistent WS (replaces hardcoded `sleep(120..800)`).
+ * Returns immediately (~35–55 ms) once DXGI sees the UI repaint and settle. Skips extra network
+ * traffic when the persistent OS WebSocket isn't active (e.g. offline / HTTP mock unit tests).
+ */
+async function settlePostAction(
+  prevHash: string | undefined,
+  opts: { minWaitMs: number; maxWaitMs: number; settleMs?: number }
+): Promise<void> {
+  if (!isOsBridgeWsConnected()) return;
+  await waitForOsSettleViaBridge({
+    prevHash,
+    minWaitMs: opts.minWaitMs,
+    maxWaitMs: opts.maxWaitMs,
+    settleMs: opts.settleMs ?? 35,
+  }).catch(() => null);
 }
 
 /**
@@ -670,6 +695,8 @@ export async function executeComputerUseToolCall(
   ctx: {
     goal: string;
     activeWindow?: string;
+    prevHash?: string;
+    sourceFrameSeq?: number;
     captureScreen: (force?: boolean) => Promise<ComputerUseScreenFrame>;
     shouldAbort: () => boolean;
   }
@@ -715,7 +742,11 @@ export async function executeComputerUseToolCall(
     if (!res) {
       return { ok: false, summary: `Could not reach OS bridge to open ${appName}.`, error: "OS bridge offline" };
     }
-    await sleep(res.already_open ? 250 : 750);
+    await settlePostAction(ctx.prevHash, {
+      minWaitMs: 25,
+      maxWaitMs: res.already_open ? 220 : 650,
+      settleMs: 40,
+    });
     return {
       ok: res.ok,
       summary: res.message || `Opened ${appName}`,
@@ -735,7 +766,7 @@ export async function executeComputerUseToolCall(
     if (ext.isConnected()) {
       try {
         const tab = await ext.openTab(url, newTab);
-        await sleep(600);
+        await settlePostAction(ctx.prevHash, { minWaitMs: 30, maxWaitMs: 520, settleMs: 45 });
         return {
           ok: true,
           summary: `Opened ${tab.url} in real Chrome (tab ${tab.tabId})`,
@@ -746,7 +777,7 @@ export async function executeComputerUseToolCall(
       }
     }
     const res = await launchOsAppViaBridge("chrome", url);
-    await sleep(800);
+    await settlePostAction(ctx.prevHash, { minWaitMs: 30, maxWaitMs: 650, settleMs: 45 });
     return {
       ok: Boolean(res?.ok),
       summary: res?.message || `Opened ${url} in Chrome`,
@@ -765,7 +796,7 @@ export async function executeComputerUseToolCall(
     if (!res) {
       return { ok: false, summary: "OS bridge unavailable for paste_text.", error: "OS bridge offline" };
     }
-    await sleep(120);
+    await settlePostAction(ctx.prevHash, { minWaitMs: 15, maxWaitMs: 110, settleMs: 30 });
     return {
       ok: res.ok,
       summary: res.ok ? `Pasted ${text.length} chars${pressEnter ? " + Enter" : ""}` : res.message,
@@ -804,12 +835,12 @@ export async function executeComputerUseToolCall(
       }
       if (action === "open_tab" && typeof args.url === "string") {
         const tab = await ext.openTab(args.url, true);
-        await sleep(500);
+        await settlePostAction(ctx.prevHash, { minWaitMs: 25, maxWaitMs: 420, settleMs: 40 });
         return { ok: true, summary: `Opened Chrome tab ${tab.url}`, data: tab };
       }
       if (action === "click" && typeof args.ref === "string") {
         const res = await ext.act({ action: "click", elementRef: args.ref });
-        await sleep(180);
+        await settlePostAction(ctx.prevHash, { minWaitMs: 15, maxWaitMs: 140, settleMs: 30 });
         return { ok: res.ok, summary: res.summary || `Clicked ${args.ref}`, error: res.error };
       }
       if (action === "type" && typeof args.ref === "string") {
@@ -818,7 +849,7 @@ export async function executeComputerUseToolCall(
           elementRef: args.ref,
           text: String(args.text ?? ""),
         });
-        await sleep(150);
+        await settlePostAction(ctx.prevHash, { minWaitMs: 15, maxWaitMs: 110, settleMs: 30 });
         return { ok: res.ok, summary: res.summary || `Typed into ${args.ref}`, error: res.error };
       }
       if (action === "batch_fill" && Array.isArray(args.fields)) {
@@ -826,7 +857,7 @@ export async function executeComputerUseToolCall(
           .filter((f) => typeof f.ref === "string" && typeof f.value === "string")
           .map((f) => ({ elementRef: f.ref!, text: f.value! }));
         const res = await ext.act({ action: "batch_fill", batchFills });
-        await sleep(220);
+        await settlePostAction(ctx.prevHash, { minWaitMs: 15, maxWaitMs: 160, settleMs: 35 });
         return {
           ok: res.ok,
           summary: res.summary || `Batch-filled ${batchFills.length} fields`,
@@ -836,7 +867,7 @@ export async function executeComputerUseToolCall(
       if (action === "scroll") {
         const deltaY = Number(args.delta_y ?? 540);
         const res = await ext.act({ action: "scroll", deltaY });
-        await sleep(180);
+        await settlePostAction(ctx.prevHash, { minWaitMs: 15, maxWaitMs: 140, settleMs: 30 });
         return { ok: res.ok, summary: res.summary || `Scrolled Chrome tab`, error: res.error };
       }
       return { ok: false, summary: `Unsupported chrome_dom_action: ${action}`, error: "invalid_action" };
@@ -951,11 +982,26 @@ export async function executeComputerUseToolCall(
       button,
       click: true,
       label: intent.slice(0, 48) || undefined,
+      ...(typeof ctx.sourceFrameSeq === "number"
+        ? { sourceFrameSeq: ctx.sourceFrameSeq }
+        : {}),
     });
     if (!res) {
       return { ok: false, summary: `OS bridge offline for ${name}.`, error: "os_bridge_offline" };
     }
-    await sleep(180);
+    if (res.stale_roi) {
+      return {
+        ok: false,
+        summary: res.message,
+        data: {
+          stale_roi: true,
+          roi_diff_pct: res.roi_diff_pct,
+          roi_hash: res.roi_hash,
+        },
+        error: "stale_roi",
+      };
+    }
+    await settlePostAction(ctx.prevHash, { minWaitMs: 15, maxWaitMs: 140, settleMs: 35 });
     return {
       ok: res.ok,
       summary: res.ok ? `${name} at (${x}, ${y})` : res.message,
@@ -974,7 +1020,7 @@ export async function executeComputerUseToolCall(
       normalized: true,
       label: intent.slice(0, 48) || "hover",
     });
-    await sleep(140);
+    await settlePostAction(ctx.prevHash, { minWaitMs: 15, maxWaitMs: 65, settleMs: 25 });
     return {
       ok: Boolean(res?.ok),
       summary: res?.ok ? `Moved cursor to (${x}, ${y})` : res?.message || "OS bridge offline",
@@ -1006,7 +1052,7 @@ export async function executeComputerUseToolCall(
             button,
             label: intent.slice(0, 48) || name,
           });
-    await sleep(80);
+    await settlePostAction(ctx.prevHash, { minWaitMs: 12, maxWaitMs: 55, settleMs: 25 });
     return {
       ok: Boolean(res?.ok),
       summary: res?.ok ? `${name} (${button}) at (${x}, ${y})` : res?.message || "OS bridge offline",
@@ -1029,7 +1075,7 @@ export async function executeComputerUseToolCall(
       normalized: true,
       label: intent.slice(0, 48) || "drag",
     });
-    await sleep(220);
+    await settlePostAction(ctx.prevHash, { minWaitMs: 20, maxWaitMs: 180, settleMs: 40 });
     return {
       ok: Boolean(res?.ok),
       summary: res?.ok
@@ -1051,7 +1097,7 @@ export async function executeComputerUseToolCall(
         pressEnter,
         restoreClipboard: true,
       });
-      await sleep(140);
+      await settlePostAction(ctx.prevHash, { minWaitMs: 15, maxWaitMs: 110, settleMs: 30 });
       return {
         ok: Boolean(res?.ok),
         summary: res?.ok
@@ -1074,10 +1120,9 @@ export async function executeComputerUseToolCall(
       };
     }
     if (pressEnter) {
-      await sleep(50);
       await driveHotkeyOsViaBridge("Enter");
     }
-    await sleep(140);
+    await settlePostAction(ctx.prevHash, { minWaitMs: 15, maxWaitMs: 110, settleMs: 30 });
     return {
       ok: true,
       summary: `Typed "${text.slice(0, 32)}"${pressEnter ? " + Enter" : ""}`,
@@ -1095,7 +1140,11 @@ export async function executeComputerUseToolCall(
         : name === "key_up"
           ? await driveKeyUpOsViaBridge(key)
           : await driveHotkeyOsViaBridge(key);
-    await sleep(name === "press_key" ? 120 : 60);
+    await settlePostAction(ctx.prevHash, {
+      minWaitMs: 12,
+      maxWaitMs: name === "press_key" ? 95 : 50,
+      settleMs: 30,
+    });
     return {
       ok: Boolean(res?.ok),
       summary: res?.ok
@@ -1113,7 +1162,7 @@ export async function executeComputerUseToolCall(
       return { ok: false, summary: "Empty hotkey combination.", error: "keys_required" };
     }
     const res = await driveHotkeyOsViaBridge(combo);
-    await sleep(150);
+    await settlePostAction(ctx.prevHash, { minWaitMs: 15, maxWaitMs: 120, settleMs: 35 });
     return {
       ok: Boolean(res?.ok),
       summary: res?.ok ? `Pressed hotkey ${combo}` : res?.message || "OS bridge offline",
@@ -1147,7 +1196,7 @@ export async function executeComputerUseToolCall(
       direction,
       magnitude,
     });
-    await sleep(160);
+    // Native Rust drive_scroll_at already verifies scroll movement via DXGI settle — zero blind sleep!
     return {
       ok: Boolean(res?.ok),
       summary: res?.ok
@@ -1356,8 +1405,9 @@ export async function runComputerUseTask(
   const shouldAbort = () =>
     Boolean(globalComputerUseAbort.__ricoComputerUseAbort || opts.shouldAbort?.());
 
-  // Clear stale OS stop state before starting a fresh user task
+  // Warm the persistent Rust WebSocket + clear stale OS stop state before starting a fresh user task
   if (!opts.executeTool) {
+    await ensureOsBridgeWsConnected(200).catch(() => false);
     await resumeOsEngineViaBridge().catch(() => {});
   }
 
@@ -1750,6 +1800,8 @@ export async function runComputerUseTask(
       const outcome = await executeFn(call.name, effectiveArgs, {
         goal: opts.goal,
         activeWindow: currentTurnScreenshot.activeWindow,
+        prevHash: currentTurnScreenshot.hash,
+        sourceFrameSeq: currentTurnScreenshot.seq,
         captureScreen: captureFn,
         shouldAbort,
       });

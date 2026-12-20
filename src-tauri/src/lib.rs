@@ -122,6 +122,9 @@ pub fn run() {
             os_control::os_drive_drag,
             os_control::os_capture_screen,
             os_control::os_capture_zoom,
+            os_control::os_capture_ring,
+            os_control::os_check_roi,
+            os_control::os_wait_settle,
             vault::vault_store_secret,
             vault::vault_delete_secret,
             vault::vault_has_secret

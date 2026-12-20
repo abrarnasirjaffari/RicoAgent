@@ -1184,9 +1184,13 @@ pub fn drive_scroll_at<R: Runtime>(
 
         // Attempt 1: Real multi-tick wheel (WHEEL or HWHEEL) at target coordinate
         send_wheel_burst(primary_pt.0, primary_pt.1);
-        std::thread::sleep(Duration::from_millis(85));
-        let after1_hash = crate::os_control::capture::capture_screen(480, true).hash;
-        if before_hash.is_empty() || after1_hash != before_hash {
+        let settle1 = crate::os_control::capture::wait_for_screen_settle(
+            Some(&before_hash),
+            18,
+            85,
+            22,
+        );
+        if before_hash.is_empty() || settle1.changed || settle1.hash != before_hash {
             return DriveActionResult {
                 ok: true,
                 action: "drive_scroll".into(),
@@ -1202,9 +1206,13 @@ pub fn drive_scroll_at<R: Runtime>(
         // Attempt 2: If no explicit (x, y) was given, shift to right-center pane (escapes left sidebars)
         if let Some(sec) = secondary_pt {
             send_wheel_burst(sec.0, sec.1);
-            std::thread::sleep(Duration::from_millis(85));
-            let after2_hash = crate::os_control::capture::capture_screen(480, true).hash;
-            if after2_hash != before_hash {
+            let settle2 = crate::os_control::capture::wait_for_screen_settle(
+                Some(&before_hash),
+                18,
+                85,
+                22,
+            );
+            if settle2.changed || settle2.hash != before_hash {
                 return DriveActionResult {
                     ok: true,
                     action: "drive_scroll".into(),
@@ -1227,9 +1235,13 @@ pub fn drive_scroll_at<R: Runtime>(
         for _ in 0..key_repeats {
             let _ = drive_hotkey(key_combo);
         }
-        std::thread::sleep(Duration::from_millis(90));
-        let after3_hash = crate::os_control::capture::capture_screen(480, true).hash;
-        if after3_hash != before_hash {
+        let settle3 = crate::os_control::capture::wait_for_screen_settle(
+            Some(&before_hash),
+            18,
+            90,
+            22,
+        );
+        if settle3.changed || settle3.hash != before_hash {
             return DriveActionResult {
                 ok: true,
                 action: "drive_scroll".into(),
@@ -1723,7 +1735,7 @@ pub fn drive_execute_batch<R: Runtime>(
         }
 
         if idx + 1 < total {
-            std::thread::sleep(Duration::from_millis(32));
+            std::thread::sleep(Duration::from_millis(12));
         }
     }
 
