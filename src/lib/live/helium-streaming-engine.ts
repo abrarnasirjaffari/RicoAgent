@@ -957,12 +957,14 @@ export async function executeHeliumStreamAction(
     const cx = Math.min(999, Math.round(box.cxNorm));
     const cy = Math.min(999, Math.round(box.cyNorm));
     if (isBgWindow && bgHwnd) {
-      const bgBtn: "left" | "right" | "double" =
+      const bgBtn: "left" | "right" | "double" | "triple" =
         action.action === "right_click"
           ? "right"
-          : action.action === "double_click" || action.action === "triple_click"
-            ? "double"
-            : "left";
+          : action.action === "triple_click"
+            ? "triple"
+            : action.action === "double_click"
+              ? "double"
+              : "left";
       const bgRes = await backgroundPointClickOsViaBridge({
         hwnd: bgHwnd,
         x: cx,
@@ -1226,6 +1228,13 @@ export async function executeHeliumStreamAction(
 
   // 9. Focus / Minimize / Maximize / Restore
   if (action.action === "focus" && action.app) {
+    if (isBgWindow) {
+      return {
+        ok: true,
+        usedBackgroundWindow: true,
+        summary: `Already bound to background window (${ctx.frame.activeWindow || action.app}) — focus untouched`,
+      };
+    }
     const ok = await focusOsWindowViaBridge({ title: action.app });
     return { ok, summary: ok ? `Focused ${action.app}` : `Could not focus ${action.app}` };
   }
@@ -1247,8 +1256,16 @@ export async function executeHeliumStreamAction(
     };
   }
 
-  // 10. Explicit `inspect` / `screenshot_zoom` (5 ms 1440px ROI zoom)
+  // 10. Explicit `inspect` / `screenshot_zoom` (5 ms 1440px ROI zoom — Drive Mode only!)
   if (action.action === "screenshot_zoom") {
+    if (isBgWindow) {
+      return {
+        ok: false,
+        usedBackgroundWindow: true,
+        summary: "Screen ROI zoom is disabled in occluded background window mode.",
+        error: "zoom_unavailable_in_bg",
+      };
+    }
     const box = parseNormalizedBox2d(
       action.box_2d,
       ctx.frame.screenWidth || 1920,
@@ -2079,13 +2096,17 @@ export async function runHeliumStreamingTask(
             `Completed: ${actionLabels || opts.goal}`
           );
         }
-        if (sidekickVerdict.isLoading && !opts.executeAction && isOsBridgeWsConnected()) {
-          await waitForOsSettleViaBridge({
-            prevHash: nextFrame.hash,
-            minWaitMs: 120,
-            maxWaitMs: 1800,
-            settleMs: 120,
-          }).catch(() => null);
+        if (sidekickVerdict.isLoading && !opts.executeAction) {
+          if (isBgWindow) {
+            await new Promise((r) => setTimeout(r, 120));
+          } else if (isOsBridgeWsConnected()) {
+            await waitForOsSettleViaBridge({
+              prevHash: nextFrame.hash,
+              minWaitMs: 120,
+              maxWaitMs: 1800,
+              settleMs: 120,
+            }).catch(() => null);
+          }
         }
         if (sidekickVerdict.needsReplan) {
           pendingSidekickAlert =
@@ -2123,7 +2144,16 @@ export async function runHeliumStreamingTask(
       zoomRecoveries += 1;
     } else if ((!screenChanged || turnHadRoiAbort) && lastVisualClickBox) {
       consecutiveNoChange += 1;
-      if (consecutiveNoChange === 1 || turnHadRoiAbort) {
+      if (isBgWindow) {
+        // Never crop the foreground monitor DXGI frame for an occluded background window!
+        // If 2 consecutive background clicks cause zero pixel change, self-heal to Drive Mode.
+        if (consecutiveNoChange >= 2) {
+          return finishAndRemember(
+            "needs_drive_escalation",
+            "Background window clicks caused zero pixel change — escalating cleanly to Drive Mode."
+          );
+        }
+      } else if (consecutiveNoChange === 1 || turnHadRoiAbort) {
         const padded = padZoomBox(lastVisualClickBox);
         const zoomed = await captureZoomFn({ ...padded, maxWidth: 1440 }).catch(() => null);
         if (zoomed?.ok && zoomed.base64) {

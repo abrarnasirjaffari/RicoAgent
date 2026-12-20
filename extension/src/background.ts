@@ -114,6 +114,9 @@ async function handleCoreMessage(msg: CoreToExtensionMessage): Promise<void> {
 
     case "open_tab": {
       try {
+        if (controlState === "killed") {
+          await broadcastControlState("idle");
+        }
         const isBackground = Boolean(msg.background);
         let tab: chrome.tabs.Tab | undefined;
         if (isBackground) {
@@ -163,6 +166,32 @@ async function handleCoreMessage(msg: CoreToExtensionMessage): Promise<void> {
           requestId: msg.requestId,
           ok: false,
           error: err instanceof Error ? err.message : "OPEN_TAB_ERROR",
+        });
+      }
+      return;
+    }
+
+    case "focus_tab": {
+      try {
+        const tab = await chrome.tabs.update(msg.tabId, { active: true });
+        backgroundTabIds.delete(msg.tabId);
+        activeControlledTabId = msg.tabId;
+        if (tab && typeof tab.windowId === "number") {
+          await chrome.windows.update(tab.windowId, { focused: true }).catch(() => {});
+        }
+        sendToCore({
+          type: "tab_focused",
+          requestId: msg.requestId,
+          ok: true,
+          tabId: msg.tabId,
+        });
+      } catch (err) {
+        sendToCore({
+          type: "tab_focused",
+          requestId: msg.requestId,
+          ok: false,
+          tabId: msg.tabId,
+          error: err instanceof Error ? err.message : "FOCUS_TAB_ERROR",
         });
       }
       return;

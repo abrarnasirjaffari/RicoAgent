@@ -17,7 +17,9 @@ export interface ChromeTabBridgeLike {
     newTab?: boolean,
     opts?: { background?: boolean }
   ): Promise<{ tabId: number; url: string; title: string; active?: boolean }>;
+  focusTab?(tabId: number): Promise<boolean>;
   closeTab(tabId: number): Promise<boolean>;
+  setControlState?(state: "idle" | "driving" | "user_takeover" | "teaching" | "killed"): void;
   snapshotDom(
     tabId?: number,
     opts?: { background?: boolean }
@@ -84,6 +86,7 @@ export interface ParallelChromeTabWorkerOptions {
   closeTabOnReadOnlyDone?: boolean;
   shouldAbort: () => boolean;
   getSteeringNotes?: () => string[];
+  onTabOpened?: (tabId: number) => void;
   onProgress: (msg: string) => void;
   bridge?: ChromeTabBridgeLike;
   decideTurn?: ChromeTabTurnDecider;
@@ -175,6 +178,26 @@ function looksLikeFormFillGoal(goal: string): boolean {
   return /\b(fill(?:\s+out)?|auto-?fill|complete\s+(?:the\s+)?(?:form|application|profile|signup)|apply\s+(?:for|to)|enter\s+my\s+(?:details|info|company|email)|from\s+(?:my\s+)?memory)\b/i.test(
     goal
   );
+}
+
+/**
+ * Returns true if the user supplied explicit custom field values right inside their prompt
+ * (e.g. `with Company: Acme Corp, Email: ceo@acme.com` or `"Acme Corp"`), in which case
+ * we MUST NOT blindly overwrite them with the 0-LLM MEMORY.md fast path — let `gemini-helium`
+ * merge the user's explicit values + MEMORY.md defaults cleanly!
+ */
+function hasExplicitCustomFieldValues(goal: string): boolean {
+  if (/\b(?:from\s+(?:my\s+)?memory|using\s+my\s+(?:memory|profile|details|info))\b/i.test(goal)) {
+    return false;
+  }
+  if (/[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}/i.test(goal)) return true;
+  if (/\b(?:company|email|name|founder|country|stage|phone|title)\s*[:=]\s*\S+/i.test(goal)) {
+    return true;
+  }
+  if (/\bwith\s+(?:company|email|name|founder|country)\s+[A-Z0-9"']/i.test(goal)) {
+    return true;
+  }
+  return false;
 }
 
 function looksLikeReadOnlyGoal(goal: string): boolean {
@@ -449,9 +472,12 @@ export async function runParallelChromeTabWorker(
   let autoMemoryBatchAttempted = false;
 
   try {
+    // Clear any stale `killed` state from an earlier Esc Esc before starting a brand-new user task
+    bridge.setControlState?.("idle");
     opts.onProgress(`Opening silent Chrome tab: ${opts.url.slice(0, 38)}…`);
     const opened = await bridge.openTab(opts.url, true, { background: true });
     tabId = opened.tabId;
+    opts.onTabOpened?.(tabId);
     pageTitle = opened.title || opts.url;
     pageUrl = opened.url || opts.url;
 
@@ -524,7 +550,13 @@ export async function runParallelChromeTabWorker(
       }
 
       // 0 ms Fast Path: Batched `MEMORY.md` form fill (64+ fields/sec in 1 single round-trip!)
-      if (!autoMemoryBatchAttempted && looksLikeFormFillGoal(opts.goal) && Object.keys(memoryProfile).length > 0) {
+      // Skipped when the user specified explicit custom field values in their prompt.
+      if (
+        !autoMemoryBatchAttempted &&
+        looksLikeFormFillGoal(opts.goal) &&
+        !hasExplicitCustomFieldValues(opts.goal) &&
+        Object.keys(memoryProfile).length > 0
+      ) {
         autoMemoryBatchAttempted = true;
         const nodes = toBrowserSemanticNodes(domSnap);
         const fills = buildBatchMemoryFills(nodes, memoryProfile);

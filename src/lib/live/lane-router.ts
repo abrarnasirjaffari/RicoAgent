@@ -36,8 +36,6 @@ const DOM_FRIENDLY_WEB_DESTINATIONS: Array<{ pattern: RegExp; url: string; name:
   { pattern: /\bhacker\s*news\b|\bnews\.ycombinator\b/i, url: "https://news.ycombinator.com", name: "Hacker News" },
   { pattern: /\bgoogle\s+drive\b/i, url: "https://drive.google.com", name: "Google Drive" },
   { pattern: /\bgoogle\s+calendar\b/i, url: "https://calendar.google.com", name: "Google Calendar" },
-  { pattern: /\bgoogle\s+docs\b/i, url: "https://docs.google.com", name: "Google Docs" },
-  { pattern: /\bgoogle\s+sheets\b/i, url: "https://sheets.google.com", name: "Google Sheets" },
   { pattern: /\bchatgpt\b/i, url: "https://chatgpt.com", name: "ChatGPT" },
   { pattern: /\bclaude\.ai\b/i, url: "https://claude.ai", name: "Claude" },
   { pattern: /\bwhatsapp\s+web\b/i, url: "https://web.whatsapp.com", name: "WhatsApp Web" },
@@ -50,11 +48,19 @@ const DOM_FRIENDLY_WEB_DESTINATIONS: Array<{ pattern: RegExp; url: string; name:
 ];
 
 /**
+ * Pure research/pricing/comparison questions without an explicit URL should route
+ * to grounded background research instead of forcing open a logged-in SaaS dashboard
+ * (e.g. "Compare Stripe vs Paddle pricing" -> background research, NOT dashboard.stripe.com!).
+ */
+const PURE_BRAND_RESEARCH_QUESTION_RE =
+  /^(?:please\s+)?(?:compare|what\s+is|what\s+are|who\s+is|how\s+much|how\s+many|how\s+does|explain|research|find\s+out|tell\s+me|summarize\s+the\s+difference)\b|\b(?:vs\.?|versus)\b.*\b(?:pricing|plans?|cost|fees|comparison|compare)\b/i;
+
+/**
  * Canvas, creative editors, games, and video-watching surfaces that MUST stay on
  * the Main Screen lane (never forced into a headless/DOM-only background tab).
  */
 const CANVAS_OR_GAME_HOSTS_RE =
-  /\b(canva(?:\.com)?|figma(?:\.com)?|excalidraw(?:\.com)?|miro(?:\.com)?|photopea(?:\.com)?|poki(?:\.com)?|neal\.fun|ludoking(?:\.com)?|chess\.com|lichess\.org|nytimes\.com\/games\/wordle|2048|playhop|crazygames)\b/i;
+  /\b(canva(?:\.com)?|figma(?:\.com)?|excalidraw(?:\.com)?|miro(?:\.com)?|photopea(?:\.com)?|poki(?:\.com)?|neal\.fun|ludoking(?:\.com)?|chess\.com|lichess\.org|nytimes\.com\/games\/wordle|2048|playhop|crazygames|docs\.google\.com|sheets\.google\.com|slides\.google\.com|google\s+(?:docs|sheets|slides))\b/i;
 
 const CANVAS_OR_VISUAL_SCREEN_INTENT_RE =
   /\b(play\s+(?:ludo|chess|2048|wordle|sudoku|tetris|snake|game|the\s+password\s+game)|password\s+game|i'?m\s+not\s+a\s+robot|draw\s+(?:a|an|the|on)|sketch\s+|drag\s+(?:and\s+drop|this|that|the)|create\s+(?:a\s+)?(?:slide|slides|presentation|pitch\s+deck|deck|poster|logo|banner|thumbnail|design)|make\s+(?:a\s+)?(?:slide|slides|presentation|pitch\s+deck|deck|poster|logo|banner|thumbnail|design)|guide\s+me|show\s+me\s+where|circle\s+the|highlight\s+the|on\s+(?:my\s+|the\s+)?screen|click\s+this|type\s+here|minimize\s+(?:the\s+|this\s+)?window|maximize\s+(?:the\s+|this\s+)?window|close\s+the\s+app\s+on\s+the)\b/i;
@@ -96,15 +102,20 @@ export function extractTargetDesktopAppFromGoal(goal: string): string | null {
   // Never confuse "WhatsApp Web" with the native WhatsApp Desktop app
   if (/\bwhatsapp\s+web\b/i.test(clean)) return null;
 
+  // Match explicit native desktop app references while avoiding English false positives
+  // like "with promo code", "how to excel at sales", or "in word count".
   const explicitMatch = clean.match(
-    /\b(?:in|on|inside|using|with|open|switch\s+to|focus|to)\s+(notepad|calculator|calc|whatsapp|excel|word|powerpoint|outlook|slack|discord|notion|vs\s*code|visual\s+studio\s+code|code|explorer|file\s+explorer|terminal|powershell|cmd|paint|mspaint|telegram|spotify|postman|obsidian|teams)\b/i
+    /\b(?:in|on|inside|using|open|launch|switch\s+to|focus)\s+(notepad|calculator|calc|whatsapp|microsoft\s+excel|excel|microsoft\s+word|word(?!\s+(?:count|limit|wrap|bank|list|search|game))|powerpoint|outlook|slack|discord|notion|vs\s*code|vscode|visual\s+studio\s+code|file\s+explorer|explorer|terminal|powershell|cmd|paint|mspaint|telegram|spotify|postman|obsidian|microsoft\s+teams|teams)\b/i
   );
   if (explicitMatch) {
     const raw = explicitMatch[1].toLowerCase().replace(/\s+/g, " ");
     if (raw === "calc") return "calculator";
-    if (raw === "vs code" || raw === "visual studio code") return "code";
+    if (raw === "vs code" || raw === "vscode" || raw === "visual studio code") return "code";
     if (raw === "mspaint") return "paint";
     if (raw === "file explorer") return "explorer";
+    if (raw === "microsoft excel") return "excel";
+    if (raw === "microsoft word") return "word";
+    if (raw === "microsoft teams") return "teams";
     return raw;
   }
   return null;
@@ -154,7 +165,7 @@ export function resolveWebUrlFromGoal(
   );
   if (domainMatch) return `https://${domainMatch[1].replace(/[.,;!?)]+$/, "")}`;
 
-  if (allowKnownAppNames) {
+  if (allowKnownAppNames && !PURE_BRAND_RESEARCH_QUESTION_RE.test(goal.trim())) {
     for (const dest of DOM_FRIENDLY_WEB_DESTINATIONS) {
       if (dest.pattern.test(goal)) {
         return dest.url;

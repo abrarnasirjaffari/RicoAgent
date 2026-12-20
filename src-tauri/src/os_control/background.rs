@@ -335,6 +335,16 @@ mod win_bg {
                     PostMessageW(Some(target), WM_LBUTTONDBLCLK, WPARAM(MK_LBUTTON), lp).is_ok()
                         && PostMessageW(Some(target), WM_LBUTTONUP, WPARAM(0), lp).is_ok()
                 }
+                "triple" => {
+                    let _ = PostMessageW(Some(target), WM_LBUTTONDOWN, WPARAM(MK_LBUTTON), lp);
+                    let _ = PostMessageW(Some(target), WM_LBUTTONUP, WPARAM(0), lp);
+                    std::thread::sleep(Duration::from_millis(20));
+                    let _ = PostMessageW(Some(target), WM_LBUTTONDBLCLK, WPARAM(MK_LBUTTON), lp);
+                    let _ = PostMessageW(Some(target), WM_LBUTTONUP, WPARAM(0), lp);
+                    std::thread::sleep(Duration::from_millis(20));
+                    PostMessageW(Some(target), WM_LBUTTONDOWN, WPARAM(MK_LBUTTON), lp).is_ok()
+                        && PostMessageW(Some(target), WM_LBUTTONUP, WPARAM(0), lp).is_ok()
+                }
                 _ => {
                     PostMessageW(Some(target), WM_LBUTTONDOWN, WPARAM(MK_LBUTTON), lp).is_ok()
                         && PostMessageW(Some(target), WM_LBUTTONUP, WPARAM(0), lp).is_ok()

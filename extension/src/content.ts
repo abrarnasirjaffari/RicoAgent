@@ -12,6 +12,7 @@ let controlState: BrowserControlState = "idle";
 let lastEscTimestamp = 0;
 const refMap = new Map<string, HTMLElement>();
 let highlightEl: HTMLDivElement | null = null;
+let lastInteractedElement: HTMLElement | null = null;
 
 function isSensitiveElement(el: HTMLElement): boolean {
   if (el instanceof HTMLInputElement) {
@@ -257,7 +258,10 @@ chrome.runtime.onMessage.addListener((message: CoreToExtensionMessage, _sender, 
         if (isSensitiveElement(el) && !message.allowSensitive) {
           return false;
         }
-        if (!isBg) el.focus();
+        // Focusing inside a background tab never steals OS window focus, and ensures
+        // subsequent `press Enter` lands on this exact input!
+        el.focus({ preventScroll: isBg });
+        lastInteractedElement = el;
         const proto =
           el instanceof HTMLTextAreaElement
             ? HTMLTextAreaElement.prototype
@@ -273,7 +277,8 @@ chrome.runtime.onMessage.addListener((message: CoreToExtensionMessage, _sender, 
         return true;
       }
       if (el.isContentEditable) {
-        if (!isBg) el.focus();
+        el.focus({ preventScroll: isBg });
+        lastInteractedElement = el;
         el.textContent = text;
         el.dispatchEvent(new Event("input", { bubbles: true }));
         el.dispatchEvent(new Event("change", { bubbles: true }));
@@ -288,6 +293,18 @@ chrome.runtime.onMessage.addListener((message: CoreToExtensionMessage, _sender, 
         renderHighlight(message.elementRef, "Clicking");
         target.scrollIntoView({ block: "center", behavior: "instant" });
       }
+      lastInteractedElement = target;
+      const rect = target.getBoundingClientRect();
+      const mouseOpts: MouseEventInit = {
+        bubbles: true,
+        cancelable: true,
+        clientX: Math.round(rect.left + rect.width / 2),
+        clientY: Math.round(rect.top + rect.height / 2),
+      };
+      target.dispatchEvent(new PointerEvent("pointerdown", { ...mouseOpts, pointerId: 1 }));
+      target.dispatchEvent(new MouseEvent("mousedown", mouseOpts));
+      target.dispatchEvent(new PointerEvent("pointerup", { ...mouseOpts, pointerId: 1 }));
+      target.dispatchEvent(new MouseEvent("mouseup", mouseOpts));
       target.click();
       sendResponse({ type: "act_result", requestId: message.requestId, ok: true });
       return true;
@@ -413,9 +430,27 @@ chrome.runtime.onMessage.addListener((message: CoreToExtensionMessage, _sender, 
 
     if (message.action === "press") {
       const key = message.key ?? message.text ?? "Enter";
-      const active = (document.activeElement as HTMLElement | null) ?? document.body;
-      active.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true }));
-      active.dispatchEvent(new KeyboardEvent("keyup", { key, bubbles: true, cancelable: true }));
+      const docActive =
+        document.activeElement instanceof HTMLElement && document.activeElement !== document.body
+          ? document.activeElement
+          : null;
+      const pressTarget = target ?? docActive ?? lastInteractedElement ?? document.body;
+      pressTarget.dispatchEvent(
+        new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true })
+      );
+      pressTarget.dispatchEvent(
+        new KeyboardEvent("keypress", { key, bubbles: true, cancelable: true })
+      );
+      pressTarget.dispatchEvent(
+        new KeyboardEvent("keyup", { key, bubbles: true, cancelable: true })
+      );
+      if (
+        key === "Enter" &&
+        (pressTarget instanceof HTMLInputElement || pressTarget instanceof HTMLTextAreaElement) &&
+        pressTarget.form
+      ) {
+        pressTarget.form.requestSubmit();
+      }
       sendResponse({ type: "act_result", requestId: message.requestId, ok: true });
       return true;
     }

@@ -845,6 +845,10 @@ export class RicoMultiTaskHub {
     guideMode?: boolean;
   }): ManagedTaskSnapshot {
     this.ensureExtensionBridgeAlwaysOn();
+    const ext = getChromeExtensionBridge();
+    if (ext.isConnected()) {
+      ext.setControlState("idle");
+    }
 
     const hasActiveScreen =
       this.screenQueueRunning ||
@@ -983,6 +987,8 @@ export class RicoMultiTaskHub {
     }
 
     if (route.lane === "bg_window" && route.boundWindow) {
+      // Reserve HWND synchronously before async worker yields so same-tick calls never double-bind!
+      this.activeBgHwnds.add(route.boundWindow.hwnd);
       task.boundHwnd = route.boundWindow.hwnd;
       task.boundWindowTitle = route.boundWindow.title;
       task.windowTitle = route.boundWindow.title;
@@ -1157,11 +1163,18 @@ export class RicoMultiTaskHub {
     }
 
     const runChrome = this.deps.runChromeTab ?? runParallelChromeTabWorker;
+    let openedTabId: number | undefined;
     const res = await runChrome({
       goal: task.goal,
       url: targetUrl,
       shouldAbort: () => task.aborted,
       getSteeringNotes: () => task.steeringNotes,
+      onTabOpened: (tid) => {
+        openedTabId = tid;
+        task.boundTabId = tid;
+        this.activeChromeTabIds.add(tid);
+        this.emit();
+      },
       onProgress: (msg) => {
         task.stepSummary = msg;
         task.updatedAt = Date.now();
@@ -1169,9 +1182,10 @@ export class RicoMultiTaskHub {
       },
     });
 
-    if (typeof res.tabId === "number") {
-      task.boundTabId = res.tabId;
-      this.activeChromeTabIds.delete(res.tabId);
+    const finalTabId = typeof res.tabId === "number" ? res.tabId : openedTabId;
+    if (typeof finalTabId === "number") {
+      task.boundTabId = finalTabId;
+      this.activeChromeTabIds.delete(finalTabId);
     }
     if (res.modelUsed) {
       task.modelUsed = res.modelUsed;
@@ -1194,8 +1208,11 @@ export class RicoMultiTaskHub {
       (res.status === "needs_screen_escalation" || task.retryCount < 1) &&
       task.retryCount < 1
     ) {
-      // Self-healing escalation: if real Chrome tab has a prominent `<canvas>` or needs visual driving,
-      // promote cleanly to Main Screen lane!
+      // Self-healing escalation: bring the already-loaded background tab to front in Chrome
+      // so the Main Screen lane continues from the exact same page with zero lost progress!
+      if (typeof finalTabId === "number" && getChromeExtensionBridge().isConnected()) {
+        await getChromeExtensionBridge().focusTab(finalTabId).catch(() => false);
+      }
       task.retryCount += 1;
       task.kind = "visual";
       task.lane = "screen";
@@ -1535,6 +1552,10 @@ export class RicoMultiTaskHub {
     abortRunningComputerUseTask();
     abortRunningVisualTask();
     getStreamingPlanner().stop();
+    const ext = getChromeExtensionBridge();
+    if (ext.isConnected()) {
+      ext.emergencyStop("Stopped all tasks");
+    }
     void stopOsEngineViaBridge();
     for (const t of this.tasks) {
       if (t.status === "running" || t.status === "queued") {

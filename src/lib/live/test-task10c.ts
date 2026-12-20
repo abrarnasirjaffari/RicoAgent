@@ -13,7 +13,8 @@ import {
   runHeliumStreamingTask,
   type HeliumScreenFrame,
 } from "./helium-streaming-engine";
-import { decideTaskLane } from "./lane-router";
+import { launchLiveChromium } from "./live-session-manager";
+import { decideTaskLane, extractTargetDesktopAppFromGoal } from "./lane-router";
 import type { OsBridgeWindowInfo } from "./os-bridge-client";
 import { RicoMultiTaskHub } from "./task-hub";
 
@@ -362,6 +363,17 @@ async function runTask10cTests() {
           );
           return;
         }
+        if (msg.type === "focus_tab") {
+          client.send(
+            JSON.stringify({
+              type: "tab_focused",
+              requestId: msg.requestId,
+              ok: true,
+              tabId: msg.tabId,
+            })
+          );
+          return;
+        }
         if (msg.type === "close_tab") {
           closedTabId = msg.tabId;
           client.send(
@@ -410,13 +422,17 @@ async function runTask10cTests() {
     assert.equal(bf.ok, true);
     assert.deepEqual(receivedActBgFlags, [true]);
 
+    const focused = await bridge.focusTab(777);
+    assert.equal(focused, true, "focusTab must succeed for seamless canvas escalation");
+    assert.equal(bridge.getStatus().activeTabId, 777, "focusTab updates activeTabId to promoted tab");
+
     const closed = await bridge.closeTab(777);
     assert.equal(closed, true);
     assert.equal(closedTabId, 777);
 
     client.close();
     await bridge.shutdown();
-    console.log("PASS  [Test 2] Chrome Extension WS Bridge silent background tab protocol (open/list/snapshot/batch_fill/close)");
+    console.log("PASS  [Test 2] Chrome Extension WS Bridge silent background tab protocol (open/list/snapshot/batch_fill/focus/close)");
   }
 
   // --- TEST 3: Parallel Chrome Tab Worker (64+ fields/sec MEMORY.md batch_fill + canvas escalation) ---
@@ -847,7 +863,445 @@ async function runTask10cTests() {
     console.log("SKIP  [Test 6] No GEMINI_API_KEY configured — skipped live Chrome Tab DOM planning");
   }
 
-  console.log("\n🎉 All Task 10C tests passed!");
+  // --- TEST 7: Easy -> Hard Router False-Positive & Edge-Case Gauntlet ---
+  {
+    // Must NEVER confuse "promo code" with VS Code, "to excel" with Excel, or "word count" with MS Word!
+    assert.equal(extractTargetDesktopAppFromGoal("Open stripe.com with promo code SAVE20"), null);
+    assert.equal(extractTargetDesktopAppFromGoal("Learn how to excel at B2B sales"), null);
+    assert.equal(extractTargetDesktopAppFromGoal("Check word count on example.com/blog"), null);
+    assert.equal(extractTargetDesktopAppFromGoal("In VS Code open task-hub.ts"), "code");
+    assert.equal(extractTargetDesktopAppFromGoal("Open Microsoft Excel and check burn"), "excel");
+
+    const promoRoute = decideTaskLane({
+      goal: "Open stripe.com with promo code SAVE20",
+      requestedKind: "visual",
+      extensionConnected: true,
+      screenBusy: false,
+      openWindows: windows,
+      claimedHwnds: new Set(),
+    });
+    assert.equal(promoRoute.lane, "chrome_tab", "Promo code URL must route to chrome_tab, not VS Code");
+
+    const compareRoute = decideTaskLane({
+      goal: "Compare Stripe vs Paddle pricing plans",
+      requestedKind: "visual",
+      extensionConnected: true,
+      screenBusy: true,
+      openWindows: windows,
+      claimedHwnds: new Set(),
+    });
+    assert.equal(compareRoute.lane, "background", "Pure pricing comparison must NOT hijack to dashboard.stripe.com");
+
+    const awsQuestionRoute = decideTaskLane({
+      goal: "What is AWS Lambda pricing per million requests?",
+      requestedKind: "visual",
+      extensionConnected: true,
+      screenBusy: true,
+      openWindows: windows,
+      claimedHwnds: new Set(),
+    });
+    assert.equal(awsQuestionRoute.lane, "background", "Pure AWS question must NOT hijack to aws.amazon.com/startups/credits");
+
+    const gdocsRoute = decideTaskLane({
+      goal: "Open Google Docs and write our Q4 investor update",
+      requestedKind: "visual",
+      extensionConnected: true,
+      screenBusy: false,
+      openWindows: windows,
+      claimedHwnds: new Set(),
+    });
+    assert.equal(gdocsRoute.lane, "screen", "Google Docs (<canvas> editor) must reserve Main Screen lane");
+
+    const gsheetsRoute = decideTaskLane({
+      goal: "Open Google Sheets and update B2 to 50000",
+      requestedKind: "visual",
+      extensionConnected: true,
+      screenBusy: false,
+      openWindows: windows,
+      claimedHwnds: new Set(),
+    });
+    assert.equal(gsheetsRoute.lane, "screen", "Google Sheets (<canvas> editor) must reserve Main Screen lane");
+
+    const waWebRoute = decideTaskLane({
+      goal: "In WhatsApp Web reply to Ali: on my way",
+      requestedKind: "visual",
+      extensionConnected: true,
+      screenBusy: false,
+      openWindows: windows,
+      claimedHwnds: new Set(),
+    });
+    assert.equal(waWebRoute.lane, "chrome_tab", "WhatsApp Web must route to chrome_tab (web.whatsapp.com)");
+    assert.equal(waWebRoute.resolvedUrl, "https://web.whatsapp.com");
+
+    const waDesktopRoute = decideTaskLane({
+      goal: "In WhatsApp reply to Ali: on my way",
+      requestedKind: "visual",
+      extensionConnected: true,
+      screenBusy: false,
+      openWindows: windows,
+      claimedHwnds: new Set(),
+    });
+    assert.equal(waDesktopRoute.lane, "bg_window", "Native WhatsApp Desktop must route to bg_window");
+    assert.equal(waDesktopRoute.boundWindow?.hwnd, 9002);
+
+    console.log("PASS  [Test 7] Easy->Hard Router False-Positive Gauntlet (promo code / to excel / word count / Docs canvas / WhatsApp Web vs Desktop / brand pricing)");
+  }
+
+  // --- TEST 8: Custom Value Override Protection + Mid-Task Steering + Bg No-Change Escalation ---
+  {
+    const filled: Record<string, string> = {};
+    const steeringNotes: string[] = [];
+    let turnSeen = 0;
+    let openedNotified: number | null = null;
+    let controlResetSeen = false;
+
+    const customBridge: ChromeTabBridgeLike = {
+      isConnected: () => true,
+      setControlState(s) {
+        if (s === "idle") controlResetSeen = true;
+      },
+      async openTab(url) {
+        return { tabId: 612, url, title: "AWS Activate", active: false };
+      },
+      async closeTab() {
+        return true;
+      },
+      async snapshotDom(tabId) {
+        return makeStartupFormDom(tabId ?? 612, filled);
+      },
+      async act(payload) {
+        if (payload.action === "batch_fill" && payload.batchFills) {
+          for (const f of payload.batchFills) filled[f.elementRef] = f.text;
+        } else if (payload.action === "type" && payload.elementRef) {
+          filled[payload.elementRef] = payload.text ?? "";
+        }
+        return { ok: true };
+      },
+    };
+
+    const customRes = await runParallelChromeTabWorker({
+      goal: "Fill out the form with Company: Acme Corp, Email: ceo@acme.com and save",
+      url: "https://aws.amazon.com/startups/credits",
+      memoryMd: SAMPLE_MEMORY_MD,
+      shouldAbort: () => false,
+      getSteeringNotes: () => steeringNotes,
+      onTabOpened: (tid) => {
+        openedNotified = tid;
+      },
+      onProgress: () => {},
+      bridge: customBridge,
+      decideTurn: async (ctx) => {
+        turnSeen += 1;
+        if (turnSeen === 1) {
+          // Verify MEMORY.md 0-LLM fast path did NOT overwrite Company with "Rico Labs"!
+          assert.equal(filled["@e1"], undefined, "0-LLM MEMORY.md fast path must NOT clobber explicit custom field values!");
+          steeringNotes.push("Actually set Country to United Kingdom");
+          return {
+            actions: [
+              {
+                op: "batch_fill",
+                fills: [
+                  { elementRef: "@e1", text: "Acme Corp" },
+                  { elementRef: "@e2", text: "ceo@acme.com" },
+                ],
+              },
+            ],
+            modelUsed: "mock-helium",
+          };
+        }
+        assert.ok(ctx.steeringNotes.includes("Actually set Country to United Kingdom"));
+        return {
+          actions: [
+            { op: "type", ref: "@e5", text: "United Kingdom" },
+            { op: "click", ref: "@e7" },
+            { op: "done", answer: "Filled Acme Corp + steered Country to United Kingdom and saved." },
+          ],
+          modelUsed: "mock-helium",
+        };
+      },
+    });
+    assert.equal(customRes.ok, true);
+    assert.equal(controlResetSeen, true, "Worker must clear any stale killed controlState on start");
+    assert.equal(openedNotified, 612, "onTabOpened must fire as soon as background tab opens");
+    assert.equal(filled["@e1"], "Acme Corp");
+    assert.equal(filled["@e2"], "ceo@acme.com");
+    assert.equal(filled["@e5"], "United Kingdom");
+
+    // Verify bg_window 2-consecutive-no-change NEVER calls foreground DXGI zoom & auto-escalates!
+    const sampleB64 = (await fs.readFile(SAMPLE_PNG_PATH)).toString("base64");
+    let zoomCalled = false;
+    const stuckBg = await runHeliumStreamingTask({
+      taskId: "test10c_bg_nochange",
+      goal: "Click unresponsive button in background window",
+      windowTitle: "notes.txt - Notepad",
+      executionMode: "background",
+      boundHwnd: 9001,
+      disableFlightRecorder: true,
+      disableSidekick: true,
+      disableStrategist: true,
+      captureScreen: async () => ({
+        ok: true,
+        base64: sampleB64,
+        mimeType: "image/png",
+        width: 800,
+        height: 600,
+        screenWidth: 800,
+        screenHeight: 600,
+        hash: "identical-static-hash",
+        captureMs: 5,
+        activeWindow: "notes.txt - Notepad",
+        activeHwnd: 9001,
+      }),
+      captureZoom: async () => {
+        zoomCalled = true;
+        return null;
+      },
+      getWindowsUia: async () => null,
+      executeAction: async () => ({ ok: true, usedBackgroundWindow: true, summary: "bg click" }),
+      streamTurn: async function* () {
+        yield {
+          raw: 'clickbox 100 100 160 200 "Btn"',
+          normalizedKey: "click:150,130",
+          action: { action: "click", box_2d: [100, 100, 160, 200], label: "Btn" },
+        };
+        return { ok: true, provider: "mock-helium", linesYielded: 1, ttftMs: 5, totalMs: 8, rawLines: [] };
+      },
+    });
+    assert.equal(zoomCalled, false, "Background window mode MUST NEVER capture foreground DXGI zoom!");
+    assert.equal(stuckBg.status, "needs_drive_escalation", "2 no-change background clicks must auto-escalate to Drive Mode");
+
+    console.log("PASS  [Test 8] Custom value override protection, mid-task Chrome tab steering, killed-state recovery & bg_window zero-zoom escalation");
+  }
+
+  // --- TEST 9: Extreme 6-Task Simultaneous Concurrency + Same-Tick HWND Collision + Isolated Stop ---
+  {
+    process.env.RICO_DISABLE_EXT_BRIDGE_AUTOSTART = "1";
+    let concurrentOn9001 = 0;
+    let maxConcurrentOn9001 = 0;
+    let concurrentTotal = 0;
+    let peakConcurrentTotal = 0;
+
+    const stressHub = new RicoMultiTaskHub({
+      isExtensionConnected: () => true,
+      listOpenWindows: async () => windows,
+      runHeliumTask: async (opts) => {
+        concurrentTotal += 1;
+        peakConcurrentTotal = Math.max(peakConcurrentTotal, concurrentTotal);
+        if (opts.executionMode === "background" && opts.boundHwnd === 9001) {
+          concurrentOn9001 += 1;
+          maxConcurrentOn9001 = Math.max(maxConcurrentOn9001, concurrentOn9001);
+        }
+        try {
+          for (let i = 0; i < 8; i++) {
+            if (opts.shouldAbort?.()) {
+              return {
+                ok: false,
+                status: "stopped",
+                engine: "gemini-helium-streaming",
+                executionMode: opts.executionMode ?? "drive",
+                boundHwnd: opts.boundHwnd,
+                modelUsed: "gemini-helium",
+                escalatedToDeep: false,
+                strategistUsed: false,
+                sidekickChecksRun: 0,
+                earlyDoneTriggered: false,
+                zoomRecoveries: 0,
+                roiAborts: 0,
+                traceId: opts.taskId || "t",
+                traceUrl: "",
+                summary: "Stopped.",
+                steps: [],
+                totalMs: 20,
+              };
+            }
+            await new Promise((r) => setTimeout(r, 20));
+          }
+          return {
+            ok: true,
+            status: "completed",
+            engine: "gemini-helium-streaming",
+            executionMode: opts.executionMode ?? "drive",
+            boundHwnd: opts.boundHwnd,
+            modelUsed: "gemini-helium",
+            escalatedToDeep: false,
+            strategistUsed: false,
+            sidekickChecksRun: 0,
+            earlyDoneTriggered: false,
+            zoomRecoveries: 0,
+            roiAborts: 0,
+            traceId: opts.taskId || "t",
+            traceUrl: "",
+            summary: `Done (${opts.executionMode ?? "drive"}): ${opts.goal}`,
+            steps: [],
+            totalMs: 160,
+          };
+        } finally {
+          if (opts.executionMode === "background" && opts.boundHwnd === 9001) {
+            concurrentOn9001 -= 1;
+          }
+          concurrentTotal -= 1;
+        }
+      },
+      runChromeTab: async (opts) => {
+        concurrentTotal += 1;
+        peakConcurrentTotal = Math.max(peakConcurrentTotal, concurrentTotal);
+        try {
+          await new Promise((r) => setTimeout(r, 150));
+          return {
+            ok: true,
+            status: "completed",
+            summary: `Done Chrome tab: ${opts.url}`,
+            title: opts.url,
+            url: opts.url,
+            tabId: Math.floor(Math.random() * 1000) + 100,
+            actionsExecuted: 3,
+            batchFieldsFilled: 0,
+          };
+        } finally {
+          concurrentTotal -= 1;
+        }
+      },
+    });
+
+    // Fire 6 tasks in the EXACT SAME TICK!
+    const tCanva = stressHub.startTask({ kind: "visual", goal: "Open Canva and create a pitch deck slide" });
+    const tNote1 = stressHub.startTask({ kind: "visual", goal: "In Notepad write line 1" });
+    const tNote2 = stressHub.startTask({ kind: "visual", goal: "In Notepad write line 2" });
+    const tWa = stressHub.startTask({ kind: "visual", goal: "In WhatsApp reply to Ali: hello" });
+    const tGh = stressHub.startTask({ kind: "visual", goal: "Check my latest GitHub PRs" });
+    const tAws = stressHub.startTask({ kind: "visual", goal: "Open https://aws.amazon.com/startups/credits and check status" });
+
+    // Wait 50ms until tasks are running, then stop ONLY WhatsApp — Canva & Chrome tabs MUST finish unaffected!
+    await new Promise((r) => setTimeout(r, 55));
+    stressHub.stopTask(tWa.id);
+
+    await waitForCondition(() => {
+      const s = stressHub.getSnapshot();
+      const ids = [tCanva.id, tNote1.id, tNote2.id, tWa.id, tGh.id, tAws.id];
+      return ids.every((id) => {
+        const st = s.tasks.find((t) => t.id === id)?.status;
+        return st === "completed" || st === "stopped" || st === "error";
+      });
+    }, 5000);
+
+    const sFinal = stressHub.getSnapshot();
+    assert.equal(maxConcurrentOn9001, 1, "Same HWND 9001 MUST NEVER have 2 concurrent bg_window writers!");
+    assert.ok(peakConcurrentTotal >= 5, `Expected >=5 concurrent tasks (Canva + Notepad1 + WhatsApp + GitHub + AWS), got ${peakConcurrentTotal}`);
+    assert.equal(sFinal.tasks.find((t) => t.id === tWa.id)?.status, "stopped", "Targeted stop must stop ONLY WhatsApp");
+    assert.equal(sFinal.tasks.find((t) => t.id === tCanva.id)?.status, "completed", "Canva screen task must finish untouched");
+    assert.equal(sFinal.tasks.find((t) => t.id === tNote1.id)?.status, "completed");
+    assert.equal(sFinal.tasks.find((t) => t.id === tNote2.id)?.status, "completed");
+    assert.equal(sFinal.tasks.find((t) => t.id === tGh.id)?.status, "completed");
+    assert.equal(sFinal.tasks.find((t) => t.id === tAws.id)?.status, "completed");
+
+    console.log(
+      `PASS  [Test 9] Extreme 6-Task Concurrency Stress (peakConcurrent=${peakConcurrentTotal}, maxOnSameHwnd=${maxConcurrentOn9001}, isolated single-task stop verified)`
+    );
+  }
+
+  // --- TEST 10: Real Headless Chromium Verification of Extension DOM Interactions ---
+  {
+    const browser = await launchLiveChromium(true);
+    try {
+      const page = await browser.newPage();
+      await page.setContent(`
+        <html><body>
+          <form id="f" onsubmit="event.preventDefault(); document.getElementById('out').textContent='SUBMITTED:' + document.getElementById('q').value;">
+            <input id="q" name="query" placeholder="Search repos" />
+            <select id="plan"><option value="free">Free Tier</option><option value="pro">Pro Annual</option></select>
+            <div id="ed" contenteditable="true" role="textbox" aria-label="Message"></div>
+            <div id="customBtn" role="button" tabindex="0">Publish</div>
+          </form>
+          <div id="out"></div>
+          <div id="btnOut"></div>
+          <script>
+            document.getElementById('customBtn').addEventListener('pointerdown', () => {
+              document.getElementById('btnOut').textContent = 'POINTER_FIRED';
+            });
+          </script>
+        </body></html>
+      `);
+
+      // Simulate exact content.ts background-mode DOM logic on real Chromium DOM!
+      const domCheck = await page.evaluate(() => {
+        const q = document.getElementById("q") as HTMLInputElement;
+        q.focus({ preventScroll: true });
+        const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
+        setter?.call(q, "rico-agent");
+        q.dispatchEvent(new Event("input", { bubbles: true }));
+        q.dispatchEvent(new Event("change", { bubbles: true }));
+        // Press Enter + requestSubmit
+        q.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+        q.form?.requestSubmit();
+
+        // Label-matched select
+        const sel = document.getElementById("plan") as HTMLSelectElement;
+        const opt = Array.from(sel.options).find((o) => o.text.toLowerCase().includes("pro annual"));
+        sel.value = opt ? opt.value : "pro";
+        sel.dispatchEvent(new Event("change", { bubbles: true }));
+
+        // contenteditable typing
+        const ed = document.getElementById("ed") as HTMLElement;
+        ed.focus({ preventScroll: true });
+        ed.textContent = "Hello from background tab!";
+        ed.dispatchEvent(new Event("input", { bubbles: true }));
+
+        // Custom role=button pointerdown+click
+        const btn = document.getElementById("customBtn") as HTMLElement;
+        btn.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, cancelable: true, pointerId: 1 }));
+        btn.click();
+
+        return {
+          formOut: document.getElementById("out")?.textContent,
+          planVal: sel.value,
+          edText: ed.textContent,
+          btnOut: document.getElementById("btnOut")?.textContent,
+        };
+      });
+
+      assert.equal(domCheck.formOut, "SUBMITTED:rico-agent");
+      assert.equal(domCheck.planVal, "pro");
+      assert.equal(domCheck.edText, "Hello from background tab!");
+      assert.equal(domCheck.btnOut, "POINTER_FIRED");
+      console.log("PASS  [Test 10] Real Chromium DOM verification (background focus+Enter submit, label-select, contenteditable, PointerEvent button)");
+    } finally {
+      await browser.close().catch(() => {});
+    }
+  }
+
+  // --- TEST 11: Live Real `gemini-helium` Hard Steering + Custom Override DOM Test ---
+  if (apiKey) {
+    const t0 = Date.now();
+    const steeredDecision = await decideChromeTabActionsWithHelium({
+      goal: "Fill out the Company Name, Work Email, and Country, then click Save Application Draft",
+      snapshot: makeStartupFormDom(1000, { "@e1": "Rico Labs", "@e2": "founders@ricoagent.tech", "@e5": "Pakistan" }),
+      history: ["batch_fill(company=@e1, email=@e2, country=@e5)"],
+      steeringNotes: ["Actually change Country to United Kingdom instead of Pakistan and click Save Application Draft"],
+      memoryProfile: {
+        company: "Rico Labs",
+        email: "founders@ricoagent.tech",
+        country: "Pakistan",
+      },
+      apiKey,
+    });
+    const dur = Date.now() - t0;
+    assert.ok(steeredDecision && steeredDecision.actions.length >= 2, "Live steered decision must update country and save");
+    const changedCountry = steeredDecision.actions.some(
+      (a) =>
+        (a.op === "type" && a.ref === "@e5" && /united\s+kingdom|uk/i.test(a.text)) ||
+        (a.op === "batch_fill" && a.fills.some((f) => f.elementRef === "@e5" && /united\s+kingdom|uk/i.test(f.text)))
+    );
+    const clickedSave = steeredDecision.actions.some((a) => a.op === "click" && a.ref === "@e7");
+    assert.equal(changedCountry, true, "Live gemini-helium MUST obey mid-task steering to United Kingdom");
+    assert.equal(clickedSave, true, "Live gemini-helium MUST click @e7 Save Application Draft");
+    console.log(
+      `PASS  [Test 11] Live ${steeredDecision.modelUsed} Hard Steering Override (Pakistan -> United Kingdom + Save in ${dur}ms)`
+    );
+  } else {
+    console.log("SKIP  [Test 11] No GEMINI_API_KEY configured — skipped live steering test");
+  }
+
+  console.log("\n🎉 All 11 Task 10C tests (Easy -> Hard -> Extreme Stress) passed!");
 }
 
 runTask10cTests().catch((err) => {

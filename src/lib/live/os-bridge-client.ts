@@ -616,7 +616,7 @@ export async function backgroundPointClickOsViaBridge(opts: {
   x: number;
   y: number;
   normalized?: boolean;
-  button?: "left" | "right" | "double";
+  button?: "left" | "right" | "double" | "triple";
 }): Promise<OsBridgeBackgroundRawResult | null> {
   return requestOsBridge<OsBridgeBackgroundRawResult>("/bg/click", "POST", opts);
 }

@@ -503,6 +503,25 @@ class ChromeExtensionBridge {
     };
   }
 
+  public async focusTab(tabId: number): Promise<boolean> {
+    try {
+      const res = await this.request<Extract<ExtensionToCoreMessage, { type: "tab_focused" }>>(
+        {
+          type: "focus_tab",
+          requestId: `focus-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+          tabId,
+        },
+        4000
+      );
+      if (res.ok) {
+        this.activeTabId = tabId;
+      }
+      return Boolean(res.ok);
+    } catch {
+      return false;
+    }
+  }
+
   public async closeTab(tabId: number): Promise<boolean> {
     try {
       const res = await this.request<Extract<ExtensionToCoreMessage, { type: "tab_closed" }>>(

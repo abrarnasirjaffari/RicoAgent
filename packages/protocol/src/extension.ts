@@ -80,6 +80,7 @@ export type CoreToExtensionMessage =
       /** When true, opens silently in a background tab (`active: false`, zero window focus steal). */
       background?: boolean;
     }
+  | { type: "focus_tab"; requestId: string; tabId: number }
   | { type: "close_tab"; requestId: string; tabId: number }
   | { type: "list_tabs"; requestId: string }
   | { type: "capture_tab"; requestId: string; tabId?: number }
@@ -143,6 +144,13 @@ export type ExtensionToCoreMessage =
       url?: string;
       title?: string;
       active?: boolean;
+      error?: string;
+    }
+  | {
+      type: "tab_focused";
+      requestId: string;
+      ok: boolean;
+      tabId?: number;
       error?: string;
     }
   | {
