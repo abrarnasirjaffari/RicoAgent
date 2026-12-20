@@ -69,6 +69,7 @@ interface TaskActionPayload {
   preferBackgroundWindow?: boolean;
   deepMode?: boolean;
   guideMode?: boolean;
+  cursorPoint?: { x: number; y: number };
   force?: boolean;
 }
 
@@ -94,6 +95,7 @@ export async function POST(req: NextRequest) {
           preferBackgroundWindow: body.preferBackgroundWindow,
           deepMode: body.deepMode,
           guideMode: body.guideMode,
+          cursorPoint: body.cursorPoint,
         });
         return NextResponse.json({
           ok: true,

@@ -66,6 +66,68 @@ pub struct BatchDriveResult {
     pub message: String,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct CursorPositionInfo {
+    pub ok: bool,
+    pub px_x: i32,
+    pub px_y: i32,
+    pub norm_x: f64,
+    pub norm_y: f64,
+    pub screen_width: i32,
+    pub screen_height: i32,
+}
+
+/// Converts a physical cursor `(px_x, px_y)` into `0..999` normalized coordinates inside
+/// `(left, top, width, height)` for hover-pointer `"this"` / `"here"` voice targeting.
+pub fn normalize_xy_in_rect(
+    px_x: i32,
+    px_y: i32,
+    left: i32,
+    top: i32,
+    width: i32,
+    height: i32,
+) -> (f64, f64) {
+    let w = (width - 1).max(1) as f64;
+    let h = (height - 1).max(1) as f64;
+    let nx = (((px_x - left) as f64 / w) * 999.0).clamp(0.0, 999.0).round();
+    let ny = (((px_y - top) as f64 / h) * 999.0).clamp(0.0, 999.0).round();
+    (nx, ny)
+}
+
+pub fn get_normalized_cursor_position() -> CursorPositionInfo {
+    #[cfg(target_os = "windows")]
+    {
+        let (px_x, px_y) = get_cursor_xy();
+        let (left, top, w, h) = crate::os_control::capture::get_primary_capture_rect()
+            .unwrap_or_else(|| {
+                let (vx, vy, vw, vh) = screen_virtual_metrics();
+                (vx, vy, vw.max(1), vh.max(1))
+            });
+        let (norm_x, norm_y) = normalize_xy_in_rect(px_x, px_y, left, top, w, h);
+        CursorPositionInfo {
+            ok: true,
+            px_x,
+            px_y,
+            norm_x,
+            norm_y,
+            screen_width: w,
+            screen_height: h,
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        CursorPositionInfo {
+            ok: false,
+            px_x: 0,
+            px_y: 0,
+            norm_x: 500.0,
+            norm_y: 500.0,
+            screen_width: 1920,
+            screen_height: 1080,
+        }
+    }
+}
+
 #[cfg(target_os = "windows")]
 fn get_cursor_xy() -> (i32, i32) {
     use windows::Win32::Foundation::POINT;

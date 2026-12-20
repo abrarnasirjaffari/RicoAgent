@@ -419,6 +419,11 @@ mod tests {
             input::resolve_normalized_in_rect(999.0, 999.0, 1920, 0, 2560, 1440),
             (1920 + 2559, 1439)
         );
+
+        // Inverse cursor normalization (`osmodive` hover pointer "this"/"here" targeting)
+        assert_eq!(input::normalize_xy_in_rect(0, 0, 0, 0, 1920, 1080), (0.0, 0.0));
+        assert_eq!(input::normalize_xy_in_rect(960, 540, 0, 0, 1920, 1080), (500.0, 500.0));
+        assert_eq!(input::normalize_xy_in_rect(1919, 1079, 0, 0, 1920, 1080), (999.0, 999.0));
     }
 
     #[cfg(target_os = "windows")]

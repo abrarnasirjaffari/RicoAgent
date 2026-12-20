@@ -138,6 +138,10 @@ pub(crate) fn dispatch_bridge_request<R: Runtime>(
             let stats = capture::set_ring_explicit_active(active);
             ("200 OK", json!({ "ok": true, "frameRing": stats }))
         }
+        ("GET", "/cursor") => (
+            "200 OK",
+            json!(input::get_normalized_cursor_position()),
+        ),
         ("GET", "/windows") => (
             "200 OK",
             json!({

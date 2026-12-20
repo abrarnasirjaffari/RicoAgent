@@ -2013,6 +2013,25 @@ export function RicoFloatingPill() {
             <div className="flex items-center gap-[6px]">
               <button
                 type="button"
+                onClick={() => liveVoice.toggleVoiceMode()}
+                title="Switch between WebRTC Standard (gemini-live-1) and Pure Full-Duplex (gemini-live-duplex-1)"
+                className={`h-[24px] px-[9px] rounded-full text-[11px] font-medium flex items-center gap-[4px] cursor-pointer ${
+                  liveVoice.voiceMode === "duplex"
+                    ? "bg-[#A855F7]/25 text-[#D8B4FE]"
+                    : liveVoice.transportMode === "webrtc"
+                      ? "bg-[#34D399]/20 text-[#6EE7B7]"
+                      : "bg-white/10 text-white/75 hover:bg-white/15"
+                }`}
+              >
+                {liveVoice.voiceMode === "duplex"
+                  ? "Duplex RTC"
+                  : liveVoice.transportMode === "websocket"
+                    ? "WS Fallback"
+                    : "WebRTC"}
+              </button>
+
+              <button
+                type="button"
                 onClick={() => liveVoice.toggleSpeakReplies()}
                 className={`h-[24px] px-[9px] rounded-full text-[11px] font-medium flex items-center gap-[4px] cursor-pointer ${
                   liveVoice.speakReplies

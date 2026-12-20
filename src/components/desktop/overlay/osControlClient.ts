@@ -158,6 +158,26 @@ export async function osLaunchApp(
   return postBridge<AppLaunchResult>("/launch", { app: appName, arg });
 }
 
+export async function osGetCursorPosition(): Promise<{
+  ok: boolean;
+  px_x: number;
+  px_y: number;
+  norm_x: number;
+  norm_y: number;
+  screen_width: number;
+  screen_height: number;
+} | null> {
+  return postBridge<{
+    ok: boolean;
+    px_x: number;
+    px_y: number;
+    norm_x: number;
+    norm_y: number;
+    screen_width: number;
+    screen_height: number;
+  }>("/cursor");
+}
+
 export async function osListWindows(): Promise<DesktopWindowInfo[]> {
   if (isTauriDesktopRuntime()) {
     try {
@@ -1123,12 +1143,45 @@ export function parseDirectOsActionCommand(
   return null;
 }
 
-// Non-blocking Continuous Scroll Controller ("keep scrolling", "scroll to bottom")
+// Non-blocking Continuous Scroll Controller ("keep scrolling", "scroll down slowly", "faster", "slower", "scroll to bottom")
+export type ContinuousScrollPace = "slow" | "normal" | "fast";
+
 let activeScrollRunId = 0;
 let activeScrollRunning = false;
+let activeScrollPace: ContinuousScrollPace = "normal";
+
+function scrollParamsForPace(
+  direction: "up" | "down",
+  pace: ContinuousScrollPace
+): { deltaY: number; intervalMs: number } {
+  const sign = direction === "up" ? 1 : -1;
+  if (pace === "slow") {
+    return { deltaY: sign * 240, intervalMs: 900 };
+  }
+  if (pace === "fast") {
+    return { deltaY: sign * 720, intervalMs: 260 };
+  }
+  return { deltaY: sign * 480, intervalMs: 520 };
+}
 
 export function isContinuousScrollActive(): boolean {
   return activeScrollRunning;
+}
+
+export function getContinuousScrollPace(): ContinuousScrollPace {
+  return activeScrollPace;
+}
+
+export function adjustContinuousScrollPace(
+  change: "faster" | "slower"
+): ContinuousScrollPace | null {
+  if (!activeScrollRunning) return null;
+  if (change === "faster") {
+    activeScrollPace = activeScrollPace === "slow" ? "normal" : "fast";
+  } else {
+    activeScrollPace = activeScrollPace === "fast" ? "normal" : "slow";
+  }
+  return activeScrollPace;
 }
 
 export function stopContinuousScroll(): boolean {
@@ -1141,19 +1194,20 @@ export function stopContinuousScroll(): boolean {
 export function startContinuousScroll(opts: {
   direction: "up" | "down";
   fast?: boolean;
+  pace?: ContinuousScrollPace;
   target?: TargetWindowHint;
   onStop?: (reason: string) => void;
 }): void {
   const runId = ++activeScrollRunId;
   activeScrollRunning = true;
-  const deltaY = opts.direction === "up" ? (opts.fast ? 720 : 480) : opts.fast ? -720 : -480;
-  const intervalMs = opts.fast ? 260 : 520;
+  activeScrollPace = opts.pace ?? (opts.fast ? "fast" : "normal");
 
   void (async () => {
     let unchangedStreak = 0;
     try {
-      for (let tick = 0; tick < 240; tick++) {
+      for (let tick = 0; tick < 360; tick++) {
         if (activeScrollRunId !== runId) return;
+        const { deltaY, intervalMs } = scrollParamsForPace(opts.direction, activeScrollPace);
         const res = await osDriveScroll(deltaY, opts.target);
         if (activeScrollRunId !== runId) return;
 

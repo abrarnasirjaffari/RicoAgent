@@ -35,9 +35,11 @@ import {
 } from "./computer-use-agent";
 import {
   abortRunningHeliumStreamingTask,
+  getRecentTaskMemory,
   runHeliumStreamingTask,
   type HeliumStreamingTaskOptions,
   type HeliumStreamingTaskResult,
+  type RecentTaskEntry,
 } from "./helium-streaming-engine";
 import {
   abortRunningVisualTask,
@@ -93,6 +95,7 @@ export interface TaskHubSnapshot {
   activeCount: number;
   steeringRevision: number;
   extensionConnected: boolean;
+  recentTasks: RecentTaskEntry[];
   laneCounts: {
     screen: number;
     chrome_tab: number;
@@ -130,6 +133,7 @@ interface InternalTask extends ManagedTaskSnapshot {
   preferBackgroundWindow?: boolean;
   deepMode?: boolean;
   guideMode?: boolean;
+  cursorPoint?: { x: number; y: number };
 }
 
 function makeShortTitle(goal: string): string {
@@ -789,6 +793,7 @@ export class RicoMultiTaskHub {
       activeCount: runningCount + queuedCount,
       steeringRevision: getUnifiedLiveBrain().getSteeringRevision(),
       extensionConnected: this.isExtConnected(),
+      recentTasks: getRecentTaskMemory(),
       laneCounts,
     };
   }
@@ -843,6 +848,7 @@ export class RicoMultiTaskHub {
     preferBackgroundWindow?: boolean;
     deepMode?: boolean;
     guideMode?: boolean;
+    cursorPoint?: { x: number; y: number };
   }): ManagedTaskSnapshot {
     this.ensureExtensionBridgeAlwaysOn();
     const ext = getChromeExtensionBridge();
@@ -911,6 +917,7 @@ export class RicoMultiTaskHub {
       preferBackgroundWindow: opts.preferBackgroundWindow,
       deepMode: opts.deepMode,
       guideMode: opts.guideMode,
+      cursorPoint: opts.cursorPoint,
     };
 
     if (this.tasks.length > 24) {
@@ -1367,6 +1374,7 @@ export class RicoMultiTaskHub {
                 executionMode: "drive",
                 deepMode: task.deepMode,
                 guideMode: task.guideMode,
+                cursorPoint: task.cursorPoint,
                 shouldAbort: () => task.aborted,
                 getSteeringNotes: () => task.steeringNotes,
                 onNote: (note) => getLocalTaskBook().addNote(task.id, note),

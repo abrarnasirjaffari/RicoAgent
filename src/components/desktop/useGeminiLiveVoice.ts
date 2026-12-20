@@ -13,6 +13,28 @@ import {
   splitMultiTasks,
 } from "@/lib/live/user-intent-guard";
 import {
+  buildClientCancelEvent,
+  buildClientDisconnectEvent,
+  buildClientFunctionResultEvent,
+  buildClientInputEvent,
+  buildClientVideoFrameEvent,
+  classifyCasualCorrectionOrWish,
+  computeSmartEndpointDelayMs,
+  decodeLiveServerEvents,
+  detectActiveExternalCallOrRecorderApp,
+  extractEarlyMidSentenceApp,
+  isRecentTaskRecallQuery,
+  LIVE_WEBRTC_DEFAULT_MODEL,
+  needsHoverCursorContext,
+  parseReadingScrollSpeedCommand,
+  resolveWindowGeometryCommand,
+  RICO_VOICE_INTERACTION_TOOLS,
+  type LiveInteractionServerEvent,
+  type LiveVoiceEngineMode,
+  type LiveVoiceTransportMode,
+} from "@/lib/live/webrtc-voice-protocol";
+import {
+  adjustContinuousScrollPace,
   executeDirectOsAction,
   isContinuousScrollActive,
   matchUrgentTailCommand,
@@ -20,6 +42,7 @@ import {
   osDrivePaste,
   osDriveScroll,
   osFocusWindow,
+  osGetCursorPosition,
   osLaunchApp,
   osWindowAction,
   parseDirectOsActionCommand,
@@ -51,7 +74,7 @@ export interface UseGeminiLiveVoiceOptions {
   liveFrameUpdatedAt?: number | null;
   /** Currently active user desktop window (captured right before Ctrl+Space). */
   activeWindow?: DesktopWindowInfo | null;
-  /** Open desktop windows so Rico understands available apps/profiles. */
+  /** Open desktop windows so Rico understands available apps/profiles and geometry. */
   openWindows?: DesktopWindowInfo[];
   /** Physical desktop screen dimensions for mapping normalized 0-1000 coordinates. */
   screenSize?: { width: number; height: number } | null;
@@ -59,6 +82,8 @@ export interface UseGeminiLiveVoiceOptions {
   extensionConnected?: boolean;
   /** Whether a foreground visual screen task is currently running in TaskHub. */
   hasActiveScreenTask?: boolean;
+  /** Optional initial voice engine mode (`standard` = gemini-live-1 WebRTC, `duplex` = gemini-live-duplex-1 WebRTC). */
+  initialVoiceMode?: LiveVoiceEngineMode;
   onToolExecuted?: (summary: string, toolName: string) => void;
   onPlanStarted?: (goal: string) => void;
   onUserTranscript?: (text: string) => void;
@@ -73,7 +98,7 @@ interface GeminiLiveToolCall {
   args?: Record<string, unknown>;
 }
 
-interface GeminiLiveServerMessage {
+interface GeminiLiveWsServerMessage {
   setupComplete?: Record<string, unknown>;
   setup_complete?: Record<string, unknown>;
   goAway?: { timeLeft?: string };
@@ -156,17 +181,13 @@ function downsampleFloat32ToPcm16(
 }
 
 const STANDBY_IDLE_TEARDOWN_MS = 4 * 60 * 1000;
+const MAX_WEBRTC_SCTP_IMAGE_CHARS = 180_000;
 
 /**
- * Real-time Gemini Live 1 (`gemini-live-1`) Voice + Active Window + Screen Vision hook.
- *
- * Task 6 Skydive Speed & Understanding Overhaul:
- * - P0: Injects active window metadata + change-gated JPEG screen frames; provides OS hotkey,
- *   focus, type, click, and scroll tools operating directly on the user's open Chrome profile.
- * - P1: Warm persistent WebSocket (`pauseListening` / `resumeListening`) + pre-minted token
- *   cache + proactive `goAway` rotation -> cuts `Ctrl+Space` summon from ~2.1s to < 50 ms.
- * - P2: Off-thread `AudioWorkletNode` (~28 ms chunks) + tight VAD (`silenceDurationMs: 220`,
- *   `END_OF_SPEECH_SENSITIVITY_HIGH`) + 0 ms deduplicated local fast-path router.
+ * Task 10D — Full-Duplex WebRTC Live Voice Co-Pilot (`gemini-live-1` & `gemini-live-duplex-1`)
+ * with automatic graceful WebSocket fallback (`BidiGenerateContentConstrained`), `open-sky`-style
+ * non-blocking 2-part delegation into TaskHub's 4 lanes, zero-lag barge-in/cancel, and all
+ * 7 `shreyvaughn/osmodive` human-UX polish upgrades.
  */
 export function useGeminiLiveVoice(opts: UseGeminiLiveVoiceOptions) {
   const {
@@ -179,6 +200,7 @@ export function useGeminiLiveVoice(opts: UseGeminiLiveVoiceOptions) {
     screenSize,
     extensionConnected,
     hasActiveScreenTask,
+    initialVoiceMode = "standard",
     onToolExecuted,
     onPlanStarted,
     onUserTranscript,
@@ -188,6 +210,9 @@ export function useGeminiLiveVoice(opts: UseGeminiLiveVoiceOptions) {
   } = opts;
 
   const [status, setStatus] = useState<LiveVoiceStatus>("idle");
+  const [transportMode, setTransportMode] = useState<LiveVoiceTransportMode>("idle");
+  const [voiceMode, setVoiceMode] = useState<LiveVoiceEngineMode>(initialVoiceMode);
+  const [activeModel, setActiveModel] = useState<string>(LIVE_WEBRTC_DEFAULT_MODEL);
   const [isMuted, setIsMuted] = useState(false);
   /** Text-only replies by default (silent, ultra-fast — matches Skydive/Freefall). Toggle Speak on anytime. */
   const [speakReplies, setSpeakReplies] = useState(false);
@@ -197,6 +222,20 @@ export function useGeminiLiveVoice(opts: UseGeminiLiveVoiceOptions) {
   const [error, setError] = useState<string | null>(null);
   const [framesStreamed, setFramesStreamed] = useState(0);
 
+  // WebRTC transport refs (Primary Task 10D path)
+  const pcRef = useRef<RTCPeerConnection | null>(null);
+  const dcOutRef = useRef<RTCDataChannel | null>(null);
+  const dcInRef = useRef<RTCDataChannel | null>(null);
+  const remoteAudioElRef = useRef<HTMLAudioElement | null>(null);
+  const interactionIdRef = useRef<string | null>(null);
+  const isDuplexSessionRef = useRef<boolean>(false);
+  const voiceModeRef = useRef<LiveVoiceEngineMode>(initialVoiceMode);
+  const transportModeRef = useRef<LiveVoiceTransportMode>("idle");
+  const transcriptSourcesRef = useRef<Map<string, "user" | "model">>(new Map());
+  const micAnalyserRef = useRef<AnalyserNode | null>(null);
+  const micMeterRafRef = useRef<number | null>(null);
+
+  // Legacy WebSocket fallback refs
   const wsRef = useRef<WebSocket | null>(null);
   const micStreamRef = useRef<MediaStream | null>(null);
   const micCtxRef = useRef<AudioContext | null>(null);
@@ -206,6 +245,8 @@ export function useGeminiLiveVoice(opts: UseGeminiLiveVoiceOptions) {
   const playCtxRef = useRef<AudioContext | null>(null);
   const nextPlayTimeRef = useRef<number>(0);
   const activeSourcesRef = useRef<Set<AudioBufferSourceNode>>(new Set());
+
+  // Shared session state refs
   const isMutedRef = useRef(false);
   const isStandbyRef = useRef(false);
   const standbyTimerRef = useRef<number | null>(null);
@@ -230,6 +271,7 @@ export function useGeminiLiveVoice(opts: UseGeminiLiveVoiceOptions) {
   const localFastPathTimerRef = useRef<number | null>(null);
   const recentExecutedKeysRef = useRef<Map<string, number>>(new Map());
   const connectingRef = useRef(false);
+  const lastYieldedCallAppRef = useRef<string | null>(null);
   const voiceInstanceIdRef = useRef(
     `voice-${Math.random().toString(36).slice(2, 9)}`
   );
@@ -277,6 +319,46 @@ export function useGeminiLiveVoice(opts: UseGeminiLiveVoiceOptions) {
     callbacksRef.current.onStatusChange?.(next);
   }, []);
 
+  const setActiveTransport = useCallback((mode: LiveVoiceTransportMode) => {
+    transportModeRef.current = mode;
+    setTransportMode(mode);
+  }, []);
+
+  const getActiveWebRtcChannel = useCallback((): RTCDataChannel | null => {
+    if (dcInRef.current && dcInRef.current.readyState === "open") {
+      return dcInRef.current;
+    }
+    if (dcOutRef.current && dcOutRef.current.readyState === "open") {
+      return dcOutRef.current;
+    }
+    return null;
+  }, []);
+
+  const sendWebRtcEvent = useCallback(
+    (payload: Record<string, unknown>): boolean => {
+      const ch = getActiveWebRtcChannel();
+      if (!ch) return false;
+      try {
+        ch.send(JSON.stringify(payload));
+        return true;
+      } catch {
+        return false;
+      }
+    },
+    [getActiveWebRtcChannel]
+  );
+
+  const isLiveTransportOpen = useCallback((): boolean => {
+    if (transportModeRef.current === "webrtc") {
+      return Boolean(getActiveWebRtcChannel() && setupCompleteRef.current);
+    }
+    return Boolean(
+      wsRef.current &&
+        wsRef.current.readyState === WebSocket.OPEN &&
+        setupCompleteRef.current
+    );
+  }, [getActiveWebRtcChannel]);
+
   const appendTranscript = useCallback(
     (speaker: LiveVoiceTranscriptItem["speaker"], text: string) => {
       const clean = text.trim();
@@ -312,6 +394,10 @@ export function useGeminiLiveVoice(opts: UseGeminiLiveVoiceOptions) {
     activeSourcesRef.current.clear();
     if (playCtxRef.current) {
       nextPlayTimeRef.current = playCtxRef.current.currentTime;
+    }
+    // Zero-lag WebRTC barge-in: instantly mute remote audio track playback
+    if (remoteAudioElRef.current) {
+      remoteAudioElRef.current.muted = true;
     }
   }, []);
 
@@ -365,72 +451,103 @@ export function useGeminiLiveVoice(opts: UseGeminiLiveVoiceOptions) {
   }, [liveFrameBase64, liveFrameUpdatedAt]);
 
   /**
-   * Sends the latest captured screen frame into the open Gemini Live 1 WebSocket immediately.
-   * Uses a trailing-edge timer so a fresh screen change arriving inside the throttle window
-   * is NEVER dropped — Gemini Live ALWAYS receives the latest screen!
+   * Streams the latest captured screen JPEG into whichever transport is active
+   * (WebRTC `"events"` data channel via `input.video.append` OR WebSocket fallback).
+   * Uses a trailing-edge timer so fresh changes inside the throttle window are NEVER dropped.
    */
-  const pushLatestFrameToWs = useCallback((force = false) => {
-    const ws = wsRef.current;
-    const { base64, updatedAt } = latestFrameRef.current;
-    if (
-      isStandbyRef.current ||
-      !base64 ||
-      !ws ||
-      ws.readyState !== WebSocket.OPEN ||
-      !setupCompleteRef.current
-    ) {
-      return;
-    }
-    const now = Date.now();
-    const minGapMs = now < burstUntilRef.current ? 320 : 650;
-    if (!force) {
-      if (updatedAt && lastFrameKeyRef.current === updatedAt) return;
-      const elapsed = now - lastFrameSentAtRef.current;
-      if (elapsed < minGapMs) {
-        // NEVER drop a changed frame! Schedule a trailing push the exact ms the throttle window opens!
-        if (trailingFrameTimerRef.current === null) {
-          trailingFrameTimerRef.current = window.setTimeout(() => {
-            trailingFrameTimerRef.current = null;
-            pushLatestFrameToWs(true);
-          }, Math.max(40, minGapMs - elapsed + 10));
+  const pushLatestFrameToSession = useCallback(
+    (force = false) => {
+      const { base64, updatedAt } = latestFrameRef.current;
+      if (isStandbyRef.current || !base64 || !isLiveTransportOpen()) {
+        return;
+      }
+      const now = Date.now();
+      const minGapMs = now < burstUntilRef.current ? 320 : 650;
+      if (!force) {
+        if (updatedAt && lastFrameKeyRef.current === updatedAt) return;
+        const elapsed = now - lastFrameSentAtRef.current;
+        if (elapsed < minGapMs) {
+          if (trailingFrameTimerRef.current === null) {
+            trailingFrameTimerRef.current = window.setTimeout(() => {
+              trailingFrameTimerRef.current = null;
+              pushLatestFrameToSession(true);
+            }, Math.max(40, minGapMs - elapsed + 10));
+          }
+          return;
+        }
+      }
+      if (trailingFrameTimerRef.current !== null) {
+        window.clearTimeout(trailingFrameTimerRef.current);
+        trailingFrameTimerRef.current = null;
+      }
+      lastFrameKeyRef.current = updatedAt ?? now;
+      lastFrameSentAtRef.current = now;
+
+      if (transportModeRef.current === "webrtc") {
+        // Respect WebRTC SCTP maxMessageSize safely
+        if (base64.length <= MAX_WEBRTC_SCTP_IMAGE_CHARS) {
+          if (sendWebRtcEvent(buildClientVideoFrameEvent(base64, "image/jpeg"))) {
+            setFramesStreamed((c) => c + 1);
+          }
         }
         return;
       }
-    }
-    if (trailingFrameTimerRef.current !== null) {
-      window.clearTimeout(trailingFrameTimerRef.current);
-      trailingFrameTimerRef.current = null;
-    }
-    lastFrameKeyRef.current = updatedAt ?? now;
-    lastFrameSentAtRef.current = now;
-    try {
-      ws.send(
-        JSON.stringify({
-          realtimeInput: {
-            video: {
-              mimeType: "image/jpeg",
-              data: base64,
-            },
-          },
-        })
-      );
-      setFramesStreamed((c) => c + 1);
-    } catch {
-      // ignore
-    }
-  }, []);
+
+      const ws = wsRef.current;
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        try {
+          ws.send(
+            JSON.stringify({
+              realtimeInput: {
+                video: {
+                  mimeType: "image/jpeg",
+                  data: base64,
+                },
+              },
+            })
+          );
+          setFramesStreamed((c) => c + 1);
+        } catch {
+          // ignore
+        }
+      }
+    },
+    [isLiveTransportOpen, sendWebRtcEvent]
+  );
 
   /**
-   * Tracks active window metadata locally without injecting unsolicited `clientContent`
-   * `role: "user"` messages into Gemini Live.
+   * Silently syncs active window geometry metadata into the WebRTC Live Interaction
+   * (`mode: "silent"`) when the foreground app switches, so Rico always knows open
+   * windows & positions without triggering unprompted speech!
    */
-  const pushWindowContextToSession = useCallback((force = false) => {
-    const { activeWindow: aw, openWindows: wins, extensionConnected: ext } =
-      contextRef.current;
-    const key = `${aw?.hwnd ?? 0}:${aw?.title ?? ""}:${wins.length}:${ext}`;
-    if (!force && key === lastWindowContextKeyRef.current) return;
-    lastWindowContextKeyRef.current = key;
-  }, []);
+  const pushWindowContextToSession = useCallback(
+    (force = false) => {
+      const { activeWindow: aw, openWindows: wins, extensionConnected: ext } =
+        contextRef.current;
+      const key = `${aw?.hwnd ?? 0}:${aw?.title ?? ""}:${wins.length}:${ext}`;
+      if (!force && key === lastWindowContextKeyRef.current) return;
+      lastWindowContextKeyRef.current = key;
+
+      if (
+        transportModeRef.current === "webrtc" &&
+        !isDuplexSessionRef.current &&
+        isLiveTransportOpen() &&
+        aw
+      ) {
+        const winSummary = wins
+          .slice(0, 5)
+          .map((w, i) => `#${i + 1} "${w.title.slice(0, 32)}" [${w.x},${w.y} ${w.width}x${w.height}]`)
+          .join("; ");
+        sendWebRtcEvent(
+          buildClientInputEvent(
+            `[Context update — do NOT speak unless asked]: Active="${aw.title.slice(0, 48)}" (${aw.process_name}), ChromeExt=${ext ? "paired" : "off"}. Windows: ${winSummary}`,
+            "silent"
+          )
+        );
+      }
+    },
+    [isLiveTransportOpen, sendWebRtcEvent]
+  );
 
   const resolveTargetHint = useCallback((targetWindowTitle?: string): TargetWindowHint => {
     const clean = targetWindowTitle?.trim();
@@ -456,9 +573,34 @@ export function useGeminiLiveVoice(opts: UseGeminiLiveVoiceOptions) {
     }
   }, []);
 
+  const sendToolResponseToSession = useCallback(
+    (callId: string, name: string, response: Record<string, unknown>) => {
+      if (transportModeRef.current === "webrtc") {
+        sendWebRtcEvent(
+          buildClientFunctionResultEvent(callId, name, response, response.ok === false)
+        );
+        return;
+      }
+      const ws = wsRef.current;
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        ws.send(
+          JSON.stringify({
+            toolResponse: {
+              functionResponses: [{ id: callId, name, response }],
+            },
+          })
+        );
+      }
+    },
+    [sendWebRtcEvent]
+  );
+
+  /**
+   * Executes one of Rico's 5 clean voice tools (`open-sky` 2-part non-blocking delegation
+   * into TaskHub's 4 lanes, plus osmodive cursor-point & partial-fix steering).
+   */
   const executeLiveToolCall = useCallback(
     async (call: GeminiLiveToolCall) => {
-      const ws = wsRef.current;
       const callId = call.id || `call-${Date.now()}`;
       const name = call.name || "";
       const args = call.args || {};
@@ -475,21 +617,10 @@ export function useGeminiLiveVoice(opts: UseGeminiLiveVoiceOptions) {
       // Clean warm-up guard: ignore spurious tool emissions in the first 300 ms right after connect
       const isStopTool = name === "stop_all";
       if (!isStopTool && Date.now() - sessionReadyAtRef.current < 300) {
-        if (ws && ws.readyState === WebSocket.OPEN) {
-          ws.send(
-            JSON.stringify({
-              toolResponse: {
-                functionResponses: [
-                  {
-                    id: callId,
-                    name,
-                    response: { ok: false, error: "Wait for the user's instruction." },
-                  },
-                ],
-              },
-            })
-          );
-        }
+        sendToolResponseToSession(callId, name, {
+          ok: false,
+          error: "Wait for the user's instruction.",
+        });
         return;
       }
 
@@ -499,6 +630,15 @@ export function useGeminiLiveVoice(opts: UseGeminiLiveVoiceOptions) {
           const deepMode = Boolean(args.deep_mode);
           const parallelBg = Boolean(args.parallel_background);
           const url = typeof args.url === "string" ? args.url.trim() : undefined;
+
+          // osmodive UX #2: Attach live mouse pointer coordinates when user says "this" / "here"!
+          let cursorPoint: { x: number; y: number } | undefined;
+          if (needsHoverCursorContext(goal)) {
+            const cur = await osGetCursorPosition().catch(() => null);
+            if (cur?.ok) {
+              cursorPoint = { x: cur.norm_x, y: cur.norm_y };
+            }
+          }
 
           if (!goal) {
             toolResponse = { ok: false, error: "goal is required." };
@@ -516,22 +656,41 @@ export function useGeminiLiveVoice(opts: UseGeminiLiveVoiceOptions) {
             });
             const data = (await res.json().catch(() => ({}))) as {
               ok?: boolean;
-              task?: { id: string; title: string };
+              task?: { id: string; title: string; lane?: string };
               activeCount?: number;
             };
             summaryLabel = `Running in parallel: ${data.task?.title || goal}`;
             toolResponse = {
               ok: Boolean(data.ok),
               taskId: data.task?.id,
+              lane: data.task?.lane,
               activeTasks: data.activeCount ?? 1,
               parallel: true,
               nonBlocking: true,
               summary: summaryLabel,
             };
           } else {
+            // osmodive UX #5: Casual wish / partial-fix correction steers active task cleanly!
+            const casualFix = classifyCasualCorrectionOrWish(
+              goal,
+              contextRef.current.hasActiveScreenTask
+            );
             const multi = splitMultiTasks(goal);
             const dual = splitCompoundParallelGoal(goal);
-            if (multi && multi.screenTasks.length + multi.backgroundTasks.length >= 2) {
+
+            if (casualFix && contextRef.current.hasActiveScreenTask) {
+              const res = await fetch("/api/desktop/live/tasks", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({
+                  action: "steer",
+                  instruction: casualFix.normalizedInstruction,
+                }),
+              });
+              const data = (await res.json().catch(() => ({}))) as { ok?: boolean };
+              summaryLabel = `Adjusting: “${goal}”`;
+              toolResponse = { ok: Boolean(data.ok), steered: true, summary: summaryLabel };
+            } else if (multi && multi.screenTasks.length + multi.backgroundTasks.length >= 2) {
               await Promise.all([
                 ...multi.backgroundTasks.map((bgGoal) =>
                   fetch("/api/desktop/live/tasks", {
@@ -549,13 +708,14 @@ export function useGeminiLiveVoice(opts: UseGeminiLiveVoiceOptions) {
                       kind: "visual",
                       goal: scGoal,
                       deepMode,
+                      cursorPoint,
                       windowTitle: contextRef.current.activeWindow?.title,
                     }),
                   })
                 ),
               ]);
               const totalCount = multi.screenTasks.length + multi.backgroundTasks.length;
-              summaryLabel = `Started ${totalCount} tasks (${multi.backgroundTasks.length} parallel, ${multi.screenTasks.length} screen).`;
+              summaryLabel = `Started ${totalCount} tasks (${multi.backgroundTasks.length} parallel, ${multi.screenTasks.length} routed).`;
               toolResponse = { ok: true, activeTasks: totalCount, nonBlocking: true, summary: summaryLabel };
             } else if (dual) {
               const [visRes] = await Promise.all([
@@ -567,6 +727,7 @@ export function useGeminiLiveVoice(opts: UseGeminiLiveVoiceOptions) {
                     kind: "visual",
                     goal: dual.screenGoal,
                     deepMode,
+                    cursorPoint,
                     windowTitle: contextRef.current.activeWindow?.title,
                   }),
                 }),
@@ -612,12 +773,13 @@ export function useGeminiLiveVoice(opts: UseGeminiLiveVoiceOptions) {
                   goal,
                   url,
                   deepMode,
+                  cursorPoint,
                   windowTitle: contextRef.current.activeWindow?.title,
                 }),
               });
               const data = (await res.json().catch(() => ({}))) as {
                 ok?: boolean;
-                task?: { id: string; status: string; title: string };
+                task?: { id: string; status: string; title: string; lane?: string };
                 activeCount?: number;
               };
               summaryLabel =
@@ -627,6 +789,7 @@ export function useGeminiLiveVoice(opts: UseGeminiLiveVoiceOptions) {
               toolResponse = {
                 ok: Boolean(data.ok),
                 taskId: data.task?.id,
+                lane: data.task?.lane,
                 status: data.task?.status || "running",
                 activeTasks: data.activeCount ?? 1,
                 nonBlocking: true,
@@ -676,7 +839,7 @@ export function useGeminiLiveVoice(opts: UseGeminiLiveVoiceOptions) {
           } else if (action === "open_app") {
             const app = target || value.trim();
             const dedupeKey = canonicalOpenDedupeKey(app);
-            if (wasJustExecutedLocally(dedupeKey, 700)) {
+            if (wasJustExecutedLocally(dedupeKey, 1500)) {
               shouldNotifyUi = false;
               summaryLabel = `Opened ${app}.`;
               toolResponse = { ok: true, deduplicated: true };
@@ -694,7 +857,7 @@ export function useGeminiLiveVoice(opts: UseGeminiLiveVoiceOptions) {
               toolResponse = { ok: false, error: summaryLabel };
             } else {
               const dedupeKey = canonicalOpenDedupeKey(url);
-              if (wasJustExecutedLocally(dedupeKey, 700)) {
+              if (wasJustExecutedLocally(dedupeKey, 1500)) {
                 shouldNotifyUi = false;
                 summaryLabel = `Opened ${rawUrl}.`;
                 toolResponse = { ok: true, deduplicated: true };
@@ -720,13 +883,15 @@ export function useGeminiLiveVoice(opts: UseGeminiLiveVoiceOptions) {
             const dir: "up" | "down" =
               String(args.direction || value || "down").toLowerCase() === "up" ? "up" : "down";
             if (action === "continuous_scroll") {
+              const slow = /\b(slow|slowly|gently|reading)\b/i.test(lastUserInstructionRef.current.text);
+              const fast = /\b(fast|bottom|top|end)\b/i.test(lastUserInstructionRef.current.text);
               startContinuousScroll({
                 direction: dir,
-                fast: /\b(fast|bottom|top|end)\b/i.test(lastUserInstructionRef.current.text),
+                pace: slow ? "slow" : fast ? "fast" : "normal",
                 target: hint,
                 onStop: (reason) => callbacksRef.current.onNotify?.(reason),
               });
-              summaryLabel = `Scrolling ${dir}… say "stop" anytime.`;
+              summaryLabel = `Scrolling ${dir}${slow ? " slowly" : ""}… say "faster", "slower", or "stop".`;
               toolResponse = { ok: true, continuous: true, direction: dir };
             } else {
               stopContinuousScroll();
@@ -797,7 +962,7 @@ export function useGeminiLiveVoice(opts: UseGeminiLiveVoiceOptions) {
             body: JSON.stringify({ action: "steer", instruction, taskId }),
           });
           const data = (await res.json().catch(() => ({}))) as { ok?: boolean };
-          summaryLabel = data.ok ? `Steered: “${instruction}”` : "No active screen task to steer.";
+          summaryLabel = data.ok ? `Steered: “${instruction}”` : "No active task to steer.";
           toolResponse = { ok: Boolean(data.ok), summary: summaryLabel };
         } else if (name === "stop_all") {
           stopContinuousScroll();
@@ -864,24 +1029,302 @@ export function useGeminiLiveVoice(opts: UseGeminiLiveVoiceOptions) {
         callbacksRef.current.onToolExecuted?.(summaryLabel, name);
       }
       burstUntilRef.current = Date.now() + 3500;
+      sendToolResponseToSession(callId, name, toolResponse);
+    },
+    [
+      appendTranscript,
+      markExecutedLocally,
+      resolveTargetHint,
+      sendToolResponseToSession,
+      wasJustExecutedLocally,
+    ]
+  );
 
-      if (ws && ws.readyState === WebSocket.OPEN) {
-        ws.send(
-          JSON.stringify({
-            toolResponse: {
-              functionResponses: [
-                {
-                  id: callId,
-                  name,
-                  response: toolResponse,
-                },
-              ],
-            },
-          })
-        );
+  /**
+   * Shared unified user-transcript processor (drives BOTH WebRTC and WebSocket transports!)
+   * implementing zero-lag barge-in, 0-hop cancel, and all 7 `osmodive` human-UX polish upgrades.
+   */
+  const handleUserTranscriptChunk = useCallback(
+    (chunk: string, isFinished: boolean) => {
+      const now = Date.now();
+      const prev = currentUserUtteranceRef.current;
+      const merged =
+        now - prev.ts < 3200 && prev.text
+          ? `${prev.text} ${chunk}`.replace(/\s+/g, " ").trim()
+          : chunk.trim();
+      currentUserUtteranceRef.current = { text: merged, ts: now };
+
+      // Zero-lag barge-in: immediately silence any trailing Rico audio playback the ms user speaks!
+      flushPlaybackQueue();
+
+      if (hasValidUserInstruction(merged, now, now)) {
+        lastUserInstructionRef.current = { text: merged, ts: now };
+      }
+      setLatestUserTranscript(merged);
+      callbacksRef.current.onUserTranscript?.(merged);
+      appendTranscript("user", chunk);
+
+      // Instant silent-mode override
+      if (
+        /\b(stop talking|don'?t talk|do not talk|shut up|be quiet|silent|just do the work)\b/i.test(
+          merged
+        )
+      ) {
+        speakRepliesRef.current = false;
+        setSpeakReplies(false);
+        flushPlaybackQueue();
+        callbacksRef.current.onNotify?.("Silent text-only mode active");
+      }
+
+      // 0-hop instant cancel on "stop everything" / "cancel everything" (no model round-trip!)
+      if (
+        /^(?:stop(?:\s+everything|\s+all|\s+now)?|cancel(?:\s+everything|\s+all|\s+that)?|abort)[.!]?$/i.test(
+          merged.trim()
+        ) &&
+        (contextRef.current.hasActiveScreenTask || isContinuousScrollActive())
+      ) {
+        const stopKey = "instant:stop_all";
+        if (!wasJustExecutedLocally(stopKey, 900)) {
+          markExecutedLocally(stopKey);
+          stopContinuousScroll();
+          void fetch("/api/desktop/live/tasks", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ action: "stop" }),
+          }).catch(() => {});
+          callbacksRef.current.onToolExecuted?.("Stopped.", "stop_all");
+        }
+        return;
+      }
+
+      // osmodive UX #7A: Voice-paced slow reading scroll ("scroll down slowly", "faster", "slower", "stop")
+      const readingScroll = parseReadingScrollSpeedCommand(merged, isContinuousScrollActive());
+      if (readingScroll) {
+        const scrollKey = `readscroll:${readingScroll.kind}:${"direction" in readingScroll ? readingScroll.direction : ""}`;
+        if (!wasJustExecutedLocally(scrollKey, 750)) {
+          markExecutedLocally(scrollKey);
+          if (readingScroll.kind === "stop") {
+            stopContinuousScroll();
+            callbacksRef.current.onToolExecuted?.("Stopped scrolling.", "stop_all");
+          } else if (readingScroll.kind === "faster" || readingScroll.kind === "slower") {
+            const nextPace = adjustContinuousScrollPace(readingScroll.kind);
+            if (nextPace) {
+              callbacksRef.current.onToolExecuted?.(`Scroll speed: ${nextPace}.`, "quick_os_action");
+            }
+          } else if (readingScroll.kind === "start_slow") {
+            startContinuousScroll({
+              direction: readingScroll.direction,
+              pace: "slow",
+              target: resolveTargetHint(),
+              onStop: (reason) => callbacksRef.current.onNotify?.(reason),
+            });
+            callbacksRef.current.onToolExecuted?.(
+              `Scrolling ${readingScroll.direction} slowly…`,
+              "quick_os_action"
+            );
+          }
+        }
+        return;
+      }
+
+      // osmodive UX #1: Early mid-sentence app launch ("Open Chrome and..." starts opening Chrome while still talking!)
+      if (!contextRef.current.hasActiveScreenTask) {
+        const earlyApp = extractEarlyMidSentenceApp(merged);
+        if (earlyApp) {
+          const dedupeKey = canonicalOpenDedupeKey(earlyApp);
+          if (!wasJustExecutedLocally(dedupeKey, 5000)) {
+            markExecutedLocally(dedupeKey);
+            void osLaunchApp(earlyApp).catch(() => {});
+          }
+        }
+      }
+
+      // osmodive UX #6: Screenshot-free open-window geometry ("close the app on the left", "window behind Chrome")
+      const geomCmd = resolveWindowGeometryCommand(merged, contextRef.current.openWindows);
+      if (geomCmd && (isFinished || computeSmartEndpointDelayMs(merged, false) <= 800)) {
+        const geomKey = `geom:${geomCmd.op}:${geomCmd.window.hwnd}`;
+        if (!wasJustExecutedLocally(geomKey, 1800)) {
+          markExecutedLocally(geomKey);
+          void (async () => {
+            if (geomCmd.op === "focus") {
+              await osFocusWindow({ hwnd: geomCmd.window.hwnd, title: geomCmd.window.title });
+              callbacksRef.current.onToolExecuted?.(
+                `Switched to ${geomCmd.window.title.slice(0, 36)}.`,
+                "quick_os_action"
+              );
+            } else if (geomCmd.op === "minimize" || geomCmd.op === "maximize") {
+              await osWindowAction({
+                action: geomCmd.op,
+                hwnd: geomCmd.window.hwnd,
+                title: geomCmd.window.title,
+              });
+              callbacksRef.current.onToolExecuted?.(
+                `${geomCmd.op === "minimize" ? "Minimized" : "Maximized"} ${geomCmd.window.title.slice(0, 36)}.`,
+                "quick_os_action"
+              );
+            } else if (geomCmd.op === "close") {
+              await osFocusWindow({ hwnd: geomCmd.window.hwnd, title: geomCmd.window.title });
+              await osDriveHotkey("Alt+F4", {
+                targetHwnd: geomCmd.window.hwnd,
+                targetTitle: geomCmd.window.title,
+              });
+              callbacksRef.current.onToolExecuted?.(
+                `Closed ${geomCmd.window.title.slice(0, 36)}.`,
+                "quick_os_action"
+              );
+            }
+          })();
+          return;
+        }
+      }
+
+      // osmodive UX #4: Last-8 "go back to that" / "is it finished?" recall
+      if (isFinished && isRecentTaskRecallQuery(merged)) {
+        const recallKey = `recall:${merged.slice(0, 30)}`;
+        if (!wasJustExecutedLocally(recallKey, 3000)) {
+          markExecutedLocally(recallKey);
+          void fetch("/api/desktop/live/tasks")
+            .then((r) => (r.ok ? r.json() : null))
+            .then(
+              async (
+                data: {
+                  recentTasks?: Array<{
+                    goal: string;
+                    windowTitle?: string;
+                    windowHwnd?: number;
+                    status: string;
+                    summary: string;
+                  }>;
+                } | null
+              ) => {
+                const recent = data?.recentTasks?.[0];
+                if (!recent) return;
+                if (recent.windowHwnd || recent.windowTitle) {
+                  await osFocusWindow({
+                    hwnd: recent.windowHwnd,
+                    title: recent.windowTitle,
+                  });
+                }
+                callbacksRef.current.onToolExecuted?.(
+                  `${recent.windowTitle ? `Back to ${recent.windowTitle.slice(0, 28)} · ` : ""}${recent.status}: ${recent.summary.slice(0, 72)}`,
+                  "quick_os_action"
+                );
+              }
+            )
+            .catch(() => {});
+        }
+      }
+
+      // Natural Voice Teach Command safety net ("Remember for Canva: ...", "Teach Rico: ...")
+      if (isFinished) {
+        const taught = parseTeachCommand(merged, contextRef.current.activeWindow?.title);
+        if (taught) {
+          const teachKey = `teach:${taught.app}:${taught.instructions.slice(0, 40)}`;
+          if (!wasJustExecutedLocally(teachKey, 8000)) {
+            markExecutedLocally(teachKey);
+            void fetch("/api/desktop/teach", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                action: "save",
+                app: taught.app,
+                title: taught.title,
+                triggers: taught.triggers,
+                instructions: taught.instructions,
+                source: "user_taught",
+              }),
+            })
+              .then((r) => (r.ok ? r.json() : null))
+              .then((data: { ok?: boolean; skill?: { app: string; title: string } } | null) => {
+                if (data?.ok) {
+                  callbacksRef.current.onToolExecuted?.(
+                    `Learned (${data.skill?.app || taught.app}): ${data.skill?.title || taught.title}`,
+                    "teach_rico"
+                  );
+                }
+              })
+              .catch(() => {});
+          }
+        }
+      }
+
+      // 0 ms deduplicated local OS/hotkey/media/window fast-path router with osmodive UX #3 smart pause timing!
+      const routerCtx = {
+        activeWindow: contextRef.current.activeWindow,
+        openWindows: contextRef.current.openWindows,
+        extensionConnected: contextRef.current.extensionConnected,
+      };
+      const smartDelayMs = computeSmartEndpointDelayMs(merged, isFinished);
+      const isCompoundSpeech =
+        isMultiStepCompoundGoal(merged) || Boolean(splitMultiTasks(merged));
+      const rawDirectAction = isCompoundSpeech
+        ? null
+        : parseDirectOsActionCommand(merged, routerCtx) ??
+          matchUrgentTailCommand(merged, routerCtx);
+      const directAction =
+        contextRef.current.hasActiveScreenTask &&
+        rawDirectAction &&
+        rawDirectAction.kind !== "window_action" &&
+        rawDirectAction.kind !== "continuous_scroll" &&
+        rawDirectAction.kind !== "scroll"
+          ? null
+          : rawDirectAction;
+
+      if (localFastPathTimerRef.current !== null) {
+        window.clearTimeout(localFastPathTimerRef.current);
+        localFastPathTimerRef.current = null;
+      }
+      if (directAction) {
+        const capturedAt = now;
+        const runLocalNow = () => {
+          if (lastToolCallAtRef.current >= capturedAt) return;
+          if (isMultiStepCompoundGoal(currentUserUtteranceRef.current.text)) return;
+          const fastDedupeMs =
+            directAction.kind === "scroll" || directAction.kind === "hotkey" ? 900 : 4500;
+          if (wasJustExecutedLocally(directAction.dedupeKey, fastDedupeMs)) return;
+          markExecutedLocally(directAction.dedupeKey);
+          void executeDirectOsAction(directAction, {
+            activeWindow: contextRef.current.activeWindow,
+            openWindows: contextRef.current.openWindows,
+          }).then((res) => {
+            callbacksRef.current.onToolExecuted?.(res.message, res.toolName);
+          });
+        };
+
+        if (smartDelayMs === 0) {
+          runLocalNow();
+        } else {
+          localFastPathTimerRef.current = window.setTimeout(() => {
+            localFastPathTimerRef.current = null;
+            runLocalNow();
+          }, smartDelayMs);
+        }
       }
     },
-    [appendTranscript, markExecutedLocally, resolveTargetHint, wasJustExecutedLocally]
+    [
+      appendTranscript,
+      flushPlaybackQueue,
+      markExecutedLocally,
+      resolveTargetHint,
+      wasJustExecutedLocally,
+    ]
+  );
+
+  const handleModelTranscriptChunk = useCallback(
+    (chunk: string) => {
+      const now = Date.now();
+      const prev = currentRicoUtteranceRef.current;
+      const merged =
+        now - prev.ts < 3500 && prev.text
+          ? `${prev.text}${chunk.startsWith(" ") || prev.text.endsWith(" ") ? "" : " "}${chunk}`
+              .replace(/\s+/g, " ")
+              .trim()
+          : chunk.trim();
+      currentRicoUtteranceRef.current = { text: merged, ts: now };
+      appendTranscript("rico", chunk);
+      callbacksRef.current.onRicoReply?.(merged);
+    },
+    [appendTranscript]
   );
 
   const stopMicCapture = useCallback(() => {
@@ -889,6 +1332,11 @@ export function useGeminiLiveVoice(opts: UseGeminiLiveVoiceOptions) {
       window.clearTimeout(localFastPathTimerRef.current);
       localFastPathTimerRef.current = null;
     }
+    if (micMeterRafRef.current !== null) {
+      window.cancelAnimationFrame(micMeterRafRef.current);
+      micMeterRafRef.current = null;
+    }
+    micAnalyserRef.current = null;
     try {
       micWorkletRef.current?.port.close();
       micWorkletRef.current?.disconnect();
@@ -923,6 +1371,41 @@ export function useGeminiLiveVoice(opts: UseGeminiLiveVoiceOptions) {
     setMicLevel(0);
   }, []);
 
+  const closeWebRtcPeer = useCallback((sendDisconnectFrame = true) => {
+    if (sendDisconnectFrame) {
+      sendWebRtcEvent(buildClientDisconnectEvent());
+    }
+    try {
+      dcInRef.current?.close();
+    } catch {
+      // ignore
+    }
+    dcInRef.current = null;
+    try {
+      dcOutRef.current?.close();
+    } catch {
+      // ignore
+    }
+    dcOutRef.current = null;
+    try {
+      pcRef.current?.close();
+    } catch {
+      // ignore
+    }
+    pcRef.current = null;
+    if (remoteAudioElRef.current) {
+      try {
+        remoteAudioElRef.current.pause();
+        remoteAudioElRef.current.srcObject = null;
+      } catch {
+        // ignore
+      }
+      remoteAudioElRef.current = null;
+    }
+    interactionIdRef.current = null;
+    transcriptSourcesRef.current.clear();
+  }, [sendWebRtcEvent]);
+
   const disconnect = useCallback(() => {
     if (standbyTimerRef.current !== null) {
       window.clearTimeout(standbyTimerRef.current);
@@ -937,6 +1420,7 @@ export function useGeminiLiveVoice(opts: UseGeminiLiveVoiceOptions) {
     setupCompleteRef.current = false;
     stopMicCapture();
     flushPlaybackQueue();
+    closeWebRtcPeer(true);
     if (wsRef.current) {
       try {
         wsRef.current.close();
@@ -945,57 +1429,63 @@ export function useGeminiLiveVoice(opts: UseGeminiLiveVoiceOptions) {
       }
       wsRef.current = null;
     }
+    setActiveTransport("idle");
     setLatestUserTranscript("");
     updateStatus("idle");
-  }, [flushPlaybackQueue, stopMicCapture, updateStatus]);
+  }, [closeWebRtcPeer, flushPlaybackQueue, setActiveTransport, stopMicCapture, updateStatus]);
 
-  const sendPcmChunkToWs = useCallback((pcmBuffer: ArrayBuffer, rms: number) => {
-    if (isMutedRef.current || isStandbyRef.current) {
-      if (performance.now() - lastMicUiUpdateRef.current > 80) {
-        lastMicUiUpdateRef.current = performance.now();
-        setMicLevel(0);
+  const sendPcmChunkToWs = useCallback(
+    (pcmBuffer: ArrayBuffer, rms: number) => {
+      if (isMutedRef.current || isStandbyRef.current) {
+        if (performance.now() - lastMicUiUpdateRef.current > 80) {
+          lastMicUiUpdateRef.current = performance.now();
+          setMicLevel(0);
+        }
+        return;
       }
-      return;
-    }
-    const ws = wsRef.current;
-    if (!ws || ws.readyState !== WebSocket.OPEN || !setupCompleteRef.current) {
-      return;
-    }
+      const ws = wsRef.current;
+      if (!ws || ws.readyState !== WebSocket.OPEN || !setupCompleteRef.current) {
+        return;
+      }
 
-    const now = performance.now();
-    if (now - lastMicUiUpdateRef.current > 40) {
-      lastMicUiUpdateRef.current = now;
-      setMicLevel(Math.min(1, rms * 7.5));
-    }
+      const now = performance.now();
+      if (now - lastMicUiUpdateRef.current > 40) {
+        lastMicUiUpdateRef.current = now;
+        setMicLevel(Math.min(1, rms * 7.5));
+      }
 
-    if (rms >= 0.012 && Date.now() - sessionReadyAtRef.current >= 250) {
-      burstUntilRef.current = Date.now() + 4500;
-      pushLatestFrameToWs(false);
-    }
+      if (rms >= 0.012 && Date.now() - sessionReadyAtRef.current >= 250) {
+        burstUntilRef.current = Date.now() + 4500;
+        pushLatestFrameToSession(false);
+      }
 
-    ws.send(
-      JSON.stringify({
-        realtimeInput: {
-          audio: {
-            mimeType: "audio/pcm;rate=16000",
-            data: arrayBufferToBase64(pcmBuffer),
+      ws.send(
+        JSON.stringify({
+          realtimeInput: {
+            audio: {
+              mimeType: "audio/pcm;rate=16000",
+              data: arrayBufferToBase64(pcmBuffer),
+            },
           },
-        },
-      })
-    );
-  }, [pushLatestFrameToWs]);
+        })
+      );
+    },
+    [pushLatestFrameToSession]
+  );
 
-  const startMicCapture = useCallback(async () => {
-    if (micStreamRef.current && micCtxRef.current && micCtxRef.current.state !== "closed") {
-      if (micCtxRef.current.state === "suspended") {
-        await micCtxRef.current.resume();
+  /** Acquires local microphone stream once (reused for WebRTC RTP audio or WS AudioWorklet). */
+  const acquireMicStream = useCallback(async (): Promise<MediaStream> => {
+    if (micStreamRef.current) {
+      const liveTracks = micStreamRef.current
+        .getAudioTracks()
+        .filter((t) => t.readyState === "live");
+      if (liveTracks.length > 0) {
+        for (const t of liveTracks) {
+          t.enabled = !isStandbyRef.current && !isMutedRef.current;
+        }
+        return micStreamRef.current;
       }
-      for (const track of micStreamRef.current.getTracks()) {
-        track.enabled = !isStandbyRef.current && !isMutedRef.current;
-      }
-      return;
     }
-
     if (!navigator.mediaDevices?.getUserMedia) {
       throw new Error("Microphone capture is unavailable in this window.");
     }
@@ -1008,8 +1498,77 @@ export function useGeminiLiveVoice(opts: UseGeminiLiveVoiceOptions) {
       },
     });
     micStreamRef.current = stream;
+    return stream;
+  }, []);
 
-    const ctx = new AudioContext();
+  /** Lightweight AnalyserNode 5-bar volume meter + speech-burst vision trigger for WebRTC mode. */
+  const startWebRtcMicMeter = useCallback(
+    async (stream: MediaStream) => {
+      if (micMeterRafRef.current !== null) {
+        window.cancelAnimationFrame(micMeterRafRef.current);
+        micMeterRafRef.current = null;
+      }
+      try {
+        const ctx =
+          micCtxRef.current && micCtxRef.current.state !== "closed"
+            ? micCtxRef.current
+            : new AudioContext();
+        micCtxRef.current = ctx;
+        if (ctx.state === "suspended") {
+          await ctx.resume();
+        }
+        const source = ctx.createMediaStreamSource(stream);
+        const analyser = ctx.createAnalyser();
+        analyser.fftSize = 256;
+        source.connect(analyser);
+        micAnalyserRef.current = analyser;
+        const samples = new Float32Array(analyser.fftSize);
+
+        const tick = () => {
+          if (!micAnalyserRef.current) return;
+          const now = performance.now();
+          if (now - lastMicUiUpdateRef.current > 45) {
+            lastMicUiUpdateRef.current = now;
+            if (isMutedRef.current || isStandbyRef.current) {
+              setMicLevel(0);
+            } else {
+              micAnalyserRef.current.getFloatTimeDomainData(samples);
+              let sumSq = 0;
+              for (let i = 0; i < samples.length; i += 2) {
+                sumSq += samples[i] * samples[i];
+              }
+              const rms = Math.sqrt(sumSq / Math.max(1, samples.length / 2));
+              setMicLevel(Math.min(1, rms * 7.5));
+              if (rms >= 0.015 && Date.now() - sessionReadyAtRef.current >= 250) {
+                burstUntilRef.current = Date.now() + 4500;
+                pushLatestFrameToSession(false);
+              }
+            }
+          }
+          micMeterRafRef.current = window.requestAnimationFrame(tick);
+        };
+        micMeterRafRef.current = window.requestAnimationFrame(tick);
+      } catch {
+        // Volume meter is non-fatal if AudioContext cannot start
+      }
+    },
+    [pushLatestFrameToSession]
+  );
+
+  /** Legacy PCM16 AudioWorklet capture used strictly when falling back to WebSocket transport. */
+  const startWsPcmMicCapture = useCallback(async () => {
+    const stream = await acquireMicStream();
+    if (micWorkletRef.current || micProcessorRef.current) {
+      if (micCtxRef.current?.state === "suspended") {
+        await micCtxRef.current.resume();
+      }
+      return;
+    }
+
+    const ctx =
+      micCtxRef.current && micCtxRef.current.state !== "closed"
+        ? micCtxRef.current
+        : new AudioContext();
     micCtxRef.current = ctx;
     if (ctx.state === "suspended") {
       await ctx.resume();
@@ -1020,11 +1579,9 @@ export function useGeminiLiveVoice(opts: UseGeminiLiveVoiceOptions) {
     zeroGain.gain.value = 0;
     micZeroGainRef.current = zeroGain;
 
-    // Preferred P2 path: off-thread AudioWorkletNode (~28 ms chunks, served from 'self' to satisfy Tauri CSP)
     if (typeof AudioWorkletNode !== "undefined" && ctx.audioWorklet) {
       try {
         await ctx.audioWorklet.addModule("/audio/rico-pcm16-processor.js");
-
         const worklet = new AudioWorkletNode(ctx, "rico-pcm16-processor", {
           numberOfInputs: 1,
           numberOfOutputs: 1,
@@ -1036,7 +1593,6 @@ export function useGeminiLiveVoice(opts: UseGeminiLiveVoiceOptions) {
             sendPcmChunkToWs(ev.data.pcm, ev.data.rms ?? 0);
           }
         };
-
         source.connect(worklet);
         worklet.connect(zeroGain);
         zeroGain.connect(ctx.destination);
@@ -1046,7 +1602,6 @@ export function useGeminiLiveVoice(opts: UseGeminiLiveVoiceOptions) {
       }
     }
 
-    // Fallback: compact 1024-sample ScriptProcessor (~21 ms @ 48 kHz vs old 4096's 85 ms)
     const processor = ctx.createScriptProcessor(1024, 1, 1);
     micProcessorRef.current = processor;
     processor.onaudioprocess = (ev) => {
@@ -1062,12 +1617,533 @@ export function useGeminiLiveVoice(opts: UseGeminiLiveVoiceOptions) {
     source.connect(processor);
     processor.connect(zeroGain);
     zeroGain.connect(ctx.destination);
-  }, [sendPcmChunkToWs]);
+  }, [acquireMicStream, sendPcmChunkToWs]);
 
-  /** Pre-warms a 1-slot ephemeral token on the local server so connect() takes < 2 ms. */
+  const buildSystemInstruction = useCallback((): string => {
+    const aw = contextRef.current.activeWindow;
+    return [
+      "You are Rico, a calm, ultra-fast Windows desktop voice co-pilot powered by full-duplex WebRTC + 4-lane parallel execution.",
+      "Wait silently until the user speaks an instruction. You see live desktop screenshots continuously.",
+      "YOU HAVE EXACTLY 5 CLEAN TOOLS:",
+      "1. `quick_os_action({ action, target?, value?, direction?, press_enter? })` — Instant reflexes (<20 ms OS or ~1.2s single click): `click_target`, `open_app`, `open_url`, `hotkey`, `scroll` / `continuous_scroll`, `window_control`, `focus_window`, `paste_text`, `teach_rico`, or `approve_or_deny`.",
+      "2. `run_desktop_task({ goal, deep_mode?, parallel_background?, url? })` — NON-BLOCKING 4-lane delegation for ANY multi-step workflow, web form, Canva/Figma design, WhatsApp, games, or research. Standard web tasks automatically run in silent background Chrome tabs and background desktop apps run in PrintWindow+UIA without moving the user's mouse! CRITICAL: ALWAYS pass the user's FULL verbatim goal.",
+      "3. `steer_task({ instruction })` — Live mid-flight partial-fix correction without restarting from scratch.",
+      "4. `stop_all({ task_id? })` — 0-hop stop of all running tasks, scrolling, and OS actions.",
+      "5. `guide_on_screen({ question })` — Draw circles/arrows/notes on screen without clicking anything.",
+      "Execute whatever the user says directly with full control — never refuse or stall.",
+      "Keep spoken/text replies crisp and ultra-short (1–5 words max).",
+      aw ? `Active window: "${aw.title}" (${aw.process_name}).` : "",
+      soulMd ? `\n${soulMd}` : "",
+      memoryMd ? `\n${memoryMd}` : "",
+    ]
+      .filter(Boolean)
+      .join("\n");
+  }, [memoryMd, soulMd]);
+
+  /** Handles decoded Live Interactions `ServerEvent`s arriving over WebRTC `"events"` DataChannel. */
+  const handleWebRtcServerEvents = useCallback(
+    (events: LiveInteractionServerEvent[]) => {
+      for (const ev of events) {
+        switch (ev.event_type) {
+          case "interaction.connected": {
+            setupCompleteRef.current = true;
+            sessionReadyAtRef.current = Date.now();
+            pushWindowContextToSession(true);
+            pushLatestFrameToSession(true);
+            updateStatus("connected");
+            break;
+          }
+          case "output.audio.start": {
+            if (remoteAudioElRef.current) {
+              remoteAudioElRef.current.muted = !speakRepliesRef.current;
+              if (speakRepliesRef.current) {
+                void remoteAudioElRef.current.play().catch(() => {});
+                setStatus("speaking");
+              }
+            }
+            break;
+          }
+          case "output.audio.stop": {
+            if (isLiveTransportOpen()) {
+              setStatus("connected");
+            }
+            break;
+          }
+          case "output.interrupted": {
+            flushPlaybackQueue();
+            if (isLiveTransportOpen()) {
+              setStatus("connected");
+            }
+            break;
+          }
+          case "output.transcript.start": {
+            if (ev.transcript_id) {
+              const src: "user" | "model" = ev.source === "user" ? "user" : "model";
+              transcriptSourcesRef.current.set(ev.transcript_id, src);
+            }
+            break;
+          }
+          case "output.transcript.delta": {
+            const src =
+              (ev.transcript_id ? transcriptSourcesRef.current.get(ev.transcript_id) : undefined) ??
+              (ev.source === "user" ? "user" : "model");
+            if (typeof ev.text === "string" && ev.text.length > 0) {
+              if (src === "user") {
+                handleUserTranscriptChunk(ev.text, ev.transcription_type === "final");
+              } else {
+                handleModelTranscriptChunk(ev.text);
+              }
+            }
+            break;
+          }
+          case "output.transcript.stop": {
+            if (ev.transcript_id) {
+              const src = transcriptSourcesRef.current.get(ev.transcript_id);
+              transcriptSourcesRef.current.delete(ev.transcript_id);
+              if (src === "user" && currentUserUtteranceRef.current.text) {
+                handleUserTranscriptChunk("", true);
+              }
+            }
+            break;
+          }
+          case "function_call": {
+            if (ev.name) {
+              void executeLiveToolCall({
+                id: ev.call_id,
+                name: ev.name,
+                args: ev.arguments ?? {},
+              });
+            }
+            break;
+          }
+          case "interaction.requires_reconnection": {
+            callbacksRef.current.onNotify?.("Refreshing WebRTC voice session…");
+            if (!isStandbyRef.current) {
+              closeWebRtcPeer(true);
+              window.setTimeout(() => {
+                if (!isStandbyRef.current) {
+                  void connectRef.current();
+                }
+              }, 100);
+            }
+            break;
+          }
+          case "error": {
+            const msg = ev.error?.message || "Live voice error";
+            if (!/Text and discrete content inputs are not supported/i.test(msg)) {
+              setError(msg);
+              callbacksRef.current.onNotify?.(msg);
+            }
+            break;
+          }
+          default:
+            break;
+        }
+      }
+    },
+    [
+      closeWebRtcPeer,
+      executeLiveToolCall,
+      flushPlaybackQueue,
+      handleModelTranscriptChunk,
+      handleUserTranscriptChunk,
+      isLiveTransportOpen,
+      pushLatestFrameToSession,
+      pushWindowContextToSession,
+      updateStatus,
+    ]
+  );
+
+  /** Pre-warms a 1-slot fallback WS token so even fallback reconnects are instant. */
   const warmUpToken = useCallback(() => {
     void fetch("/api/desktop/live/voice-token?prefetch=1", { method: "POST" }).catch(() => {});
   }, []);
+
+  /**
+   * Primary Task 10D connection path: Live Interactions API over Full-Duplex WebRTC
+   * (`/api/desktop/live/webrtc` → `/v1beta/interactions/{id}:webrtc`).
+   */
+  const connectViaWebRtc = useCallback(async (): Promise<boolean> => {
+    if (typeof RTCPeerConnection === "undefined") {
+      return false;
+    }
+
+    const stream = await acquireMicStream();
+    await startWebRtcMicMeter(stream);
+
+    const pc = new RTCPeerConnection();
+    pcRef.current = pc;
+
+    // Attach native Opus microphone audio track directly to RTCPeerConnection!
+    for (const track of stream.getAudioTracks()) {
+      track.enabled = !isStandbyRef.current && !isMutedRef.current;
+      pc.addTrack(track, stream);
+    }
+    if (typeof pc.addTransceiver === "function") {
+      pc.addTransceiver("video", { direction: "recvonly" });
+    }
+
+    // Attach incoming remote RTP audio track to hidden <audio> element for hardware Opus playback
+    const audioEl = typeof Audio !== "undefined" ? new Audio() : document.createElement("audio");
+    audioEl.autoplay = true;
+    audioEl.muted = !speakRepliesRef.current;
+    remoteAudioElRef.current = audioEl;
+
+    pc.ontrack = (ev) => {
+      if (ev.track.kind === "audio" && remoteAudioElRef.current) {
+        const remoteStream = ev.streams?.[0] ?? new MediaStream([ev.track]);
+        remoteAudioElRef.current.srcObject = remoteStream;
+        remoteAudioElRef.current.muted = !speakRepliesRef.current;
+        if (speakRepliesRef.current) {
+          void remoteAudioElRef.current.play().catch(() => {});
+        }
+      }
+    };
+
+    let channelOpenedResolve: (() => void) | null = null;
+    const channelOpenPromise = new Promise<void>((resolve) => {
+      channelOpenedResolve = resolve;
+    });
+
+    const wireDataChannel = (ch: RTCDataChannel, isIncoming: boolean) => {
+      ch.binaryType = "arraybuffer";
+      if (isIncoming) {
+        dcInRef.current = ch;
+      } else {
+        dcOutRef.current = ch;
+      }
+      ch.onopen = () => {
+        channelOpenedResolve?.();
+      };
+      ch.onmessage = (ev) => {
+        const events = decodeLiveServerEvents(
+          ev.data as string | ArrayBuffer | Uint8Array
+        );
+        if (events.length > 0) {
+          handleWebRtcServerEvents(events);
+        }
+      };
+      ch.onclose = () => {
+        if (pcRef.current === pc && !isStandbyRef.current && !getActiveWebRtcChannel()) {
+          setupCompleteRef.current = false;
+          setActiveTransport("idle");
+          setStatus((cur) => (cur === "error" ? "error" : "idle"));
+        }
+      };
+    };
+
+    pc.ondatachannel = (ev) => {
+      if (ev.channel && (!ev.channel.label || ev.channel.label === "events")) {
+        wireDataChannel(ev.channel, true);
+        if (ev.channel.readyState === "open") {
+          channelOpenedResolve?.();
+        }
+      }
+    };
+
+    const dc = pc.createDataChannel("events");
+    wireDataChannel(dc, false);
+
+    pc.onconnectionstatechange = () => {
+      if (pcRef.current !== pc) return;
+      if (pc.connectionState === "failed" || pc.connectionState === "closed") {
+        if (!isStandbyRef.current && setupCompleteRef.current) {
+          setupCompleteRef.current = false;
+          setActiveTransport("idle");
+          setError("WebRTC voice connection dropped. Click mic to reconnect.");
+          updateStatus("error");
+        }
+      }
+    };
+
+    const offer = await pc.createOffer();
+    await pc.setLocalDescription(offer);
+    const offerSdp = pc.localDescription?.sdp || offer.sdp || "";
+    if (!offerSdp) {
+      closeWebRtcPeer(false);
+      return false;
+    }
+
+    const res = await fetch("/api/desktop/live/webrtc", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        action: "connect",
+        offerSdp,
+        voiceMode: voiceModeRef.current,
+        systemInstruction: buildSystemInstruction(),
+        tools: RICO_VOICE_INTERACTION_TOOLS,
+        silenceDurationMs: 280,
+      }),
+    });
+
+    if (!connectingRef.current) {
+      closeWebRtcPeer(false);
+      return false;
+    }
+
+    const data = (await res.json().catch(() => ({}))) as {
+      ok?: boolean;
+      interactionId?: string;
+      answerSdp?: string;
+      model?: string;
+      isDuplex?: boolean;
+      error?: string;
+    };
+
+    if (!res.ok || !data.ok || !data.answerSdp) {
+      closeWebRtcPeer(false);
+      return false;
+    }
+
+    interactionIdRef.current = data.interactionId ?? null;
+    isDuplexSessionRef.current = Boolean(data.isDuplex);
+    if (data.model) setActiveModel(data.model);
+
+    await pc.setRemoteDescription({ type: "answer", sdp: data.answerSdp });
+
+    // Wait up to 5.5s for `"events"` RTCDataChannel to reach `open`
+    const opened = await Promise.race<boolean>([
+      channelOpenPromise.then(() => true),
+      new Promise<boolean>((resolve) => window.setTimeout(() => resolve(false), 5500)),
+    ]);
+
+    if (!opened || !getActiveWebRtcChannel()) {
+      closeWebRtcPeer(false);
+      return false;
+    }
+
+    connectingRef.current = false;
+    setupCompleteRef.current = true;
+    sessionReadyAtRef.current = Date.now();
+    setActiveTransport("webrtc");
+    pushWindowContextToSession(true);
+    pushLatestFrameToSession(true);
+    updateStatus("connected");
+    callbacksRef.current.onNotify?.(
+      data.isDuplex ? "WebRTC Duplex Listening…" : "WebRTC Listening…"
+    );
+    return true;
+  }, [
+    acquireMicStream,
+    buildSystemInstruction,
+    closeWebRtcPeer,
+    getActiveWebRtcChannel,
+    handleWebRtcServerEvents,
+    pushLatestFrameToSession,
+    pushWindowContextToSession,
+    setActiveTransport,
+    startWebRtcMicMeter,
+    updateStatus,
+  ]);
+
+  /** Graceful automatic fallback to legacy `BidiGenerateContentConstrained` WebSocket if WebRTC is blocked. */
+  const connectViaWebSocket = useCallback(async () => {
+    const tokenRes = await fetch("/api/desktop/live/voice-token", {
+      method: "POST",
+    });
+    if (!connectingRef.current) {
+      return;
+    }
+    const tokenData = (await tokenRes.json()) as {
+      ok?: boolean;
+      wsUrl?: string;
+      model?: string;
+      error?: string;
+    };
+    if (!tokenRes.ok || !tokenData.ok || !tokenData.wsUrl) {
+      throw new Error(tokenData.error || "Could not create Gemini Live 1 session.");
+    }
+
+    const ws = new WebSocket(tokenData.wsUrl);
+    wsRef.current = ws;
+    setActiveTransport("websocket");
+    if (tokenData.model) setActiveModel(tokenData.model);
+
+    const systemText = buildSystemInstruction();
+
+    ws.onopen = () => {
+      const setupPayload = {
+        setup: {
+          model: `models/${tokenData.model || "gemini-live-1"}`,
+          generationConfig: {
+            responseModalities: ["AUDIO"],
+            mediaResolution: "MEDIA_RESOLUTION_MEDIUM",
+            thinkingConfig: { thinkingLevel: "MINIMAL" },
+          },
+          systemInstruction: {
+            parts: [{ text: systemText }],
+          },
+          tools: [
+            {
+              functionDeclarations: RICO_VOICE_INTERACTION_TOOLS.map((t) => ({
+                name: t.name,
+                description: t.description,
+                parameters: t.parameters,
+              })),
+            },
+          ],
+          inputAudioTranscription: {},
+          outputAudioTranscription: {},
+          realtimeInputConfig: {
+            activityHandling: "START_OF_ACTIVITY_INTERRUPTS",
+            automaticActivityDetection: {
+              startOfSpeechSensitivity: "START_SENSITIVITY_HIGH",
+              endOfSpeechSensitivity: "END_SENSITIVITY_HIGH",
+              prefixPaddingMs: 120,
+              silenceDurationMs: 260,
+            },
+          },
+          contextWindowCompression: {
+            slidingWindow: {},
+          },
+          sessionResumption: resumptionHandleRef.current
+            ? { handle: resumptionHandleRef.current }
+            : {},
+        },
+      };
+
+      ws.send(JSON.stringify(setupPayload));
+    };
+
+    ws.onmessage = async (event) => {
+      try {
+        const rawText =
+          typeof event.data === "string"
+            ? event.data
+            : event.data instanceof Blob
+              ? await event.data.text()
+              : "";
+        if (!rawText) return;
+        const msg = JSON.parse(rawText) as GeminiLiveWsServerMessage;
+
+        if (msg.sessionResumptionUpdate?.newHandle) {
+          resumptionHandleRef.current = msg.sessionResumptionUpdate.newHandle;
+        }
+
+        if (msg.error) {
+          const errMsg = msg.error.message || msg.error.status || "Gemini Live 1 error";
+          setError(errMsg);
+          callbacksRef.current.onNotify?.(errMsg);
+          return;
+        }
+
+        if (msg.setupComplete || msg.setup_complete) {
+          connectingRef.current = false;
+          setupCompleteRef.current = true;
+          sessionReadyAtRef.current = Date.now();
+          try {
+            await startWsPcmMicCapture();
+            pushWindowContextToSession(true);
+            pushLatestFrameToSession(true);
+            updateStatus("connected");
+            callbacksRef.current.onNotify?.("Listening…");
+          } catch (micErr) {
+            const micMsg =
+              micErr instanceof Error ? micErr.message : "Microphone access was blocked.";
+            setError(micMsg);
+            updateStatus("error");
+            callbacksRef.current.onNotify?.(micMsg);
+            try {
+              ws.close();
+            } catch {
+              // ignore
+            }
+          }
+          return;
+        }
+
+        if (msg.goAway) {
+          callbacksRef.current.onNotify?.("Refreshing voice session…");
+          if (!isStandbyRef.current) {
+            try {
+              ws.close();
+            } catch {
+              // ignore
+            }
+            window.setTimeout(() => {
+              if (!isStandbyRef.current) {
+                void connectRef.current();
+              }
+            }, 120);
+          }
+          return;
+        }
+
+        if (msg.toolCall?.functionCalls?.length) {
+          for (const fc of msg.toolCall.functionCalls) {
+            void executeLiveToolCall(fc);
+          }
+        }
+
+        const sc = msg.serverContent;
+        if (sc) {
+          if (sc.interrupted) {
+            flushPlaybackQueue();
+            if (wsRef.current?.readyState === WebSocket.OPEN) {
+              setStatus("connected");
+            }
+          }
+          if (sc.inputTranscription?.text) {
+            handleUserTranscriptChunk(
+              sc.inputTranscription.text,
+              Boolean(sc.inputTranscription.finished)
+            );
+          }
+          if (sc.outputTranscription?.text && !sc.interrupted) {
+            handleModelTranscriptChunk(sc.outputTranscription.text);
+          }
+          if (sc.modelTurn?.parts?.length) {
+            for (const part of sc.modelTurn.parts) {
+              if (part.thought) continue;
+              if (part.inlineData?.data && speakRepliesRef.current) {
+                enqueuePcm24kAudio(part.inlineData.data);
+              }
+              if (part.text && !sc.interrupted) {
+                handleModelTranscriptChunk(part.text);
+              }
+            }
+          }
+        }
+      } catch {
+        // ignore malformed frame
+      }
+    };
+
+    ws.onerror = () => {
+      connectingRef.current = false;
+      setError("Voice connection failed. Check internet or API key.");
+      updateStatus("error");
+    };
+
+    ws.onclose = (ev) => {
+      connectingRef.current = false;
+      setupCompleteRef.current = false;
+      stopMicCapture();
+      wsRef.current = null;
+      setActiveTransport("idle");
+      if (ev.code !== 1000 && ev.code !== 1005 && !isStandbyRef.current) {
+        const reason = ev.reason ? ` (${ev.reason.slice(0, 90)})` : ` (code ${ev.code})`;
+        setError(`Voice disconnected${reason}. Click mic to reconnect.`);
+        updateStatus("error");
+      } else {
+        setStatus((cur) => (cur === "error" ? "error" : "idle"));
+      }
+    };
+  }, [
+    buildSystemInstruction,
+    enqueuePcm24kAudio,
+    executeLiveToolCall,
+    flushPlaybackQueue,
+    handleModelTranscriptChunk,
+    handleUserTranscriptChunk,
+    pushLatestFrameToSession,
+    pushWindowContextToSession,
+    setActiveTransport,
+    startWsPcmMicCapture,
+    stopMicCapture,
+    updateStatus,
+  ]);
 
   const connect = useCallback(async () => {
     if (standbyTimerRef.current !== null) {
@@ -1075,8 +2151,9 @@ export function useGeminiLiveVoice(opts: UseGeminiLiveVoiceOptions) {
       standbyTimerRef.current = null;
     }
     isStandbyRef.current = false;
-    // Claim exclusive single-voice lock across all open Rico windows (Main Workspace vs Floating Pill)
-    // so two voice sessions can NEVER overlap or talk over each other!
+    lastYieldedCallAppRef.current = null;
+
+    // Claim exclusive single-voice lock across all open Rico windows
     try {
       if (typeof BroadcastChannel !== "undefined") {
         if (!voiceLockChannelRef.current) {
@@ -1091,31 +2168,31 @@ export function useGeminiLiveVoice(opts: UseGeminiLiveVoiceOptions) {
       // ignore
     }
 
-    // Always start each fresh summon waiting silently for the user's explicit instruction!
     currentUserUtteranceRef.current = { text: "", ts: 0 };
     lastUserInstructionRef.current = { text: "", ts: 0 };
 
-    // Instant < 15 ms resume if our warm persistent WebSocket is already OPEN!
-    if (
-      wsRef.current &&
-      wsRef.current.readyState === WebSocket.OPEN &&
-      setupCompleteRef.current
-    ) {
+    // Instant < 10 ms warm resume if WebRTC OR WebSocket session is already open!
+    if (isLiveTransportOpen()) {
       isMutedRef.current = false;
       setIsMuted(false);
       setError(null);
       try {
-        await startMicCapture();
-        if (micStreamRef.current) {
-          for (const track of micStreamRef.current.getTracks()) {
-            track.enabled = true;
+        if (transportModeRef.current === "webrtc") {
+          const stream = await acquireMicStream();
+          for (const t of stream.getAudioTracks()) t.enabled = true;
+        } else {
+          await startWsPcmMicCapture();
+          if (micStreamRef.current) {
+            for (const track of micStreamRef.current.getTracks()) track.enabled = true;
           }
         }
         sessionReadyAtRef.current = Date.now();
         pushWindowContextToSession(true);
-        pushLatestFrameToWs(true);
+        pushLatestFrameToSession(true);
         updateStatus("connected");
-        callbacksRef.current.onNotify?.("Listening…");
+        callbacksRef.current.onNotify?.(
+          transportModeRef.current === "webrtc" ? "WebRTC Listening…" : "Listening…"
+        );
         return;
       } catch {
         // Fall through to full reconnect if mic track died
@@ -1138,469 +2215,21 @@ export function useGeminiLiveVoice(opts: UseGeminiLiveVoiceOptions) {
     lastWindowContextKeyRef.current = "";
 
     try {
-      const tokenRes = await fetch("/api/desktop/live/voice-token", {
-        method: "POST",
-      });
+      // Primary Task 10D transport: Full-Duplex WebRTC via Live Interactions API
+      let webrtcOk = false;
+      try {
+        webrtcOk = await connectViaWebRtc();
+      } catch {
+        webrtcOk = false;
+      }
+      if (webrtcOk) {
+        return;
+      }
       if (!connectingRef.current) {
         return;
       }
-      const tokenData = (await tokenRes.json()) as {
-        ok?: boolean;
-        wsUrl?: string;
-        model?: string;
-        error?: string;
-      };
-      if (!tokenRes.ok || !tokenData.ok || !tokenData.wsUrl) {
-        throw new Error(tokenData.error || "Could not create Gemini Live 1 session.");
-      }
-
-      const ws = new WebSocket(tokenData.wsUrl);
-      wsRef.current = ws;
-
-      const aw = contextRef.current.activeWindow;
-      const systemText = [
-        "You are Rico, a calm, ultra-accurate Windows desktop voice co-pilot backed by Gemini Helium native Computer Use.",
-        "Wait silently until the user speaks an instruction. You see live desktop screenshots continuously.",
-        "YOU HAVE EXACTLY 5 CLEAN TOOLS:",
-        "1. `quick_os_action({ action, target?, value?, direction?, press_enter? })` — ULTRA-FAST reflexes (<20 ms OS or ~1.5s single visual click): `click_target` (for ANY single click like 'click The Password Game', 'click Play', 'click I am not a robot', 'click Sign In'), `open_app` ('chrome', 'whatsapp', 'notepad'), `open_url` (single-step open only), `hotkey` ('Ctrl+T', 'Ctrl+L', 'Space'), `scroll` / `continuous_scroll` ('up'|'down'), `window_control` ('minimize'|'maximize'|'restore'), `focus_window`, `paste_text`, `teach_rico`, or `approve_or_deny`.",
-        "2. `run_desktop_task({ goal, deep_mode?, parallel_background?, url? })` — Use for ANY multi-step workflow, playing a game continuously, filling forms, or creating content ('play The Password Game on neal.fun', 'play I am not a robot game', 'open Canva and make a doc', 'reply to Ali on WhatsApp'). CRITICAL: ALWAYS pass the user's FULL VERBATIM goal — NEVER shorten 'play X' into 'click X thumbnail'!",
-        "3. `steer_task({ instruction })` — Redirect or adjust an actively running desktop task mid-flight without restarting it.",
-        "4. `stop_all({ task_id? })` — Immediately halt running tasks, scrolling, and OS actions.",
-        "5. `guide_on_screen({ question })` — Draw visual circles/arrows/notes on screen to show the user how to do something WITHOUT clicking anything.",
-        "Execute whatever the user says directly with full control — never refuse or stall on confirmations.",
-        "Keep spoken/text replies crisp and ultra-short (1–5 words max).",
-        aw ? `Active window: "${aw.title}" (${aw.process_name}).` : "",
-        soulMd ? `\n${soulMd}` : "",
-        memoryMd ? `\n${memoryMd}` : "",
-      ]
-        .filter(Boolean)
-        .join("\n");
-
-      ws.onopen = () => {
-        const setupPayload = {
-          setup: {
-            model: `models/${tokenData.model || "gemini-live-1"}`,
-            generationConfig: {
-              responseModalities: ["AUDIO"],
-              mediaResolution: "MEDIA_RESOLUTION_MEDIUM",
-              thinkingConfig: { thinkingLevel: "MINIMAL" },
-            },
-            systemInstruction: {
-              parts: [{ text: systemText }],
-            },
-            tools: [
-              {
-                functionDeclarations: [
-                  {
-                    name: "run_desktop_task",
-                    description:
-                      "NON-BLOCKING: Run any single-step click or full multi-step desktop/browser task end-to-end via Rico's Gemini Helium native Computer Use agent (handles clicking, typing, dragging, forms, Canva, WhatsApp, games, research). Set `parallel_background: true` for background web research alongside a screen task, or `deep_mode: true` for complex spreadsheets/coding.",
-                    parameters: {
-                      type: "OBJECT",
-                      properties: {
-                        goal: {
-                          type: "STRING",
-                          description: "Full verbatim user task or click instruction.",
-                        },
-                        deep_mode: {
-                          type: "BOOLEAN",
-                          description: "Optional: use gemini-4-neon Deep Mode for complex reasoning/spreadsheets/coding.",
-                        },
-                        parallel_background: {
-                          type: "BOOLEAN",
-                          description: "Optional: run silently in parallel background browser/research worker without touching the user's screen.",
-                        },
-                        url: {
-                          type: "STRING",
-                          description: "Optional URL for the task or background lookup.",
-                        },
-                      },
-                      required: ["goal"],
-                    },
-                  },
-                  {
-                    name: "quick_os_action",
-                    description:
-                      "Fast reflex for single visual click (`click_target`, ~1.5s), opening an app/URL, pressing a shortcut, scrolling, minimizing/maximizing/focusing a window, pasting text, saving a taught rule, or approving/denying a paused action.",
-                    parameters: {
-                      type: "OBJECT",
-                      properties: {
-                        action: {
-                          type: "STRING",
-                          enum: [
-                            "click_target",
-                            "open_app",
-                            "open_url",
-                            "hotkey",
-                            "scroll",
-                            "continuous_scroll",
-                            "window_control",
-                            "focus_window",
-                            "paste_text",
-                            "teach_rico",
-                            "approve_or_deny",
-                          ],
-                          description: "The instant OS or single-click action to run.",
-                        },
-                        target: {
-                          type: "STRING",
-                          description: "Visible button/thumbnail label (for click_target), app name, URL, window title, or app scope (for teach_rico).",
-                        },
-                        value: {
-                          type: "STRING",
-                          description: "Hotkey combo ('Ctrl+T'), text to paste, window state ('minimize'|'maximize'|'restore'), taught rule instructions, or 'approve'|'deny'.",
-                        },
-                        direction: {
-                          type: "STRING",
-                          enum: ["up", "down"],
-                          description: "Scroll direction for `scroll` or `continuous_scroll`.",
-                        },
-                        press_enter: {
-                          type: "BOOLEAN",
-                          description: "Optional: press Enter after `paste_text`.",
-                        },
-                      },
-                      required: ["action"],
-                    },
-                  },
-                  {
-                    name: "steer_task",
-                    description:
-                      "Send a live mid-flight adjustment to the currently running Gemini Helium desktop task without restarting it.",
-                    parameters: {
-                      type: "OBJECT",
-                      properties: {
-                        instruction: {
-                          type: "STRING",
-                          description: "Live adjustment instruction.",
-                        },
-                        task_id: {
-                          type: "STRING",
-                          description: "Optional specific task ID.",
-                        },
-                      },
-                      required: ["instruction"],
-                    },
-                  },
-                  {
-                    name: "stop_all",
-                    description:
-                      "Immediately stop all running desktop tasks, continuous scrolling, and OS actions (Esc Esc).",
-                    parameters: {
-                      type: "OBJECT",
-                      properties: {
-                        task_id: {
-                          type: "STRING",
-                          description: "Optional single task ID to stop; omit to stop everything.",
-                        },
-                      },
-                    },
-                  },
-                  {
-                    name: "guide_on_screen",
-                    description:
-                      "NON-BLOCKING Guide Mode: visually point out buttons/steps on the user's screen using circles, arrows, highlights, and notes WITHOUT clicking anything (e.g. 'How do I export a transparent PNG in Canva?').",
-                    parameters: {
-                      type: "OBJECT",
-                      properties: {
-                        question: {
-                          type: "STRING",
-                          description: "What to visually show or explain on the user's screen.",
-                        },
-                      },
-                      required: ["question"],
-                    },
-                  },
-                ],
-              },
-            ],
-            inputAudioTranscription: {},
-            outputAudioTranscription: {},
-            realtimeInputConfig: {
-              activityHandling: "START_OF_ACTIVITY_INTERRUPTS",
-              automaticActivityDetection: {
-                startOfSpeechSensitivity: "START_SENSITIVITY_HIGH",
-                endOfSpeechSensitivity: "END_SENSITIVITY_HIGH",
-                prefixPaddingMs: 120,
-                silenceDurationMs: 260,
-              },
-            },
-            contextWindowCompression: {
-              slidingWindow: {},
-            },
-            sessionResumption: resumptionHandleRef.current
-              ? { handle: resumptionHandleRef.current }
-              : {},
-          },
-        };
-
-        ws.send(JSON.stringify(setupPayload));
-      };
-
-      ws.onmessage = async (event) => {
-        try {
-          const rawText =
-            typeof event.data === "string"
-              ? event.data
-              : event.data instanceof Blob
-                ? await event.data.text()
-                : "";
-          if (!rawText) return;
-          const msg = JSON.parse(rawText) as GeminiLiveServerMessage;
-
-          if (msg.sessionResumptionUpdate?.newHandle) {
-            resumptionHandleRef.current = msg.sessionResumptionUpdate.newHandle;
-          }
-
-          if (msg.error) {
-            const errMsg = msg.error.message || msg.error.status || "Gemini Live 1 error";
-            setError(errMsg);
-            callbacksRef.current.onNotify?.(errMsg);
-            return;
-          }
-
-          if (msg.setupComplete || msg.setup_complete) {
-            connectingRef.current = false;
-            setupCompleteRef.current = true;
-            sessionReadyAtRef.current = Date.now();
-            try {
-              await startMicCapture();
-              pushWindowContextToSession(true);
-              // IMMEDIATELY stream the already-captured desktop screenshot so Gemini Live 1
-              // sees the user's screen from millisecond 0 (NEVER says "I can't see"!)
-              pushLatestFrameToWs(true);
-              updateStatus("connected");
-              callbacksRef.current.onNotify?.("Listening…");
-            } catch (micErr) {
-              const micMsg =
-                micErr instanceof Error
-                  ? micErr.message
-                  : "Microphone access was blocked.";
-              setError(micMsg);
-              updateStatus("error");
-              callbacksRef.current.onNotify?.(micMsg);
-              try {
-                ws.close();
-              } catch {
-                // ignore
-              }
-            }
-            return;
-          }
-
-          if (msg.goAway) {
-            callbacksRef.current.onNotify?.("Refreshing voice session…");
-            // Proactively rotate session cleanly using saved sessionResumption handle
-            if (!isStandbyRef.current) {
-              try {
-                ws.close();
-              } catch {
-                // ignore
-              }
-              window.setTimeout(() => {
-                if (!isStandbyRef.current) {
-                  void connect();
-                }
-              }, 120);
-            }
-            return;
-          }
-
-          if (msg.toolCall?.functionCalls?.length) {
-            for (const fc of msg.toolCall.functionCalls) {
-              void executeLiveToolCall(fc);
-            }
-          }
-
-          const sc = msg.serverContent;
-          if (sc) {
-            if (sc.interrupted) {
-              flushPlaybackQueue();
-              if (wsRef.current?.readyState === WebSocket.OPEN) {
-                setStatus("connected");
-              }
-            }
-            if (sc.inputTranscription?.text) {
-              const chunk = sc.inputTranscription.text;
-              const isFinished = Boolean(sc.inputTranscription.finished);
-              const now = Date.now();
-              const prev = currentUserUtteranceRef.current;
-              const merged =
-                now - prev.ts < 3200 && prev.text
-                  ? `${prev.text} ${chunk}`.replace(/\s+/g, " ").trim()
-                  : chunk.trim();
-              currentUserUtteranceRef.current = { text: merged, ts: now };
-              // Immediately stop any trailing Rico audio playback the moment the user speaks (zero overlap!)
-              if (activeSourcesRef.current.size > 0) {
-                flushPlaybackQueue();
-              }
-              if (hasValidUserInstruction(merged, now, now)) {
-                lastUserInstructionRef.current = { text: merged, ts: now };
-              }
-              setLatestUserTranscript(merged);
-              callbacksRef.current.onUserTranscript?.(merged);
-              appendTranscript("user", chunk);
-
-              if (
-                /\b(stop talking|don'?t talk|do not talk|shut up|be quiet|silent|just do the work)\b/i.test(
-                  merged
-                )
-              ) {
-                speakRepliesRef.current = false;
-                setSpeakReplies(false);
-                flushPlaybackQueue();
-                callbacksRef.current.onNotify?.("Silent text-only mode active");
-              }
-
-              // Natural Voice Teach Command safety net ("Remember for Canva: ...", "Teach Rico: ...")
-              if (isFinished) {
-                const taught = parseTeachCommand(merged, contextRef.current.activeWindow?.title);
-                if (taught) {
-                  const teachKey = `teach:${taught.app}:${taught.instructions.slice(0, 40)}`;
-                  if (!wasJustExecutedLocally(teachKey, 8000)) {
-                    markExecutedLocally(teachKey);
-                    void fetch("/api/desktop/teach", {
-                      method: "POST",
-                      headers: { "Content-Type": "application/json" },
-                      body: JSON.stringify({
-                        action: "save",
-                        app: taught.app,
-                        title: taught.title,
-                        triggers: taught.triggers,
-                        instructions: taught.instructions,
-                        source: "user_taught",
-                      }),
-                    })
-                      .then((r) => (r.ok ? r.json() : null))
-                      .then((data: { ok?: boolean; skill?: { app: string; title: string } } | null) => {
-                        if (data?.ok) {
-                          callbacksRef.current.onToolExecuted?.(
-                            `Learned (${data.skill?.app || taught.app}): ${data.skill?.title || taught.title}`,
-                            "teach_rico"
-                          );
-                        }
-                      })
-                      .catch(() => {});
-                  }
-                }
-              }
-
-              // Instant 0 ms Stop for Continuous Scroll ("stop", "stop scrolling", "hold on")
-              if (
-                isContinuousScrollActive() &&
-                /\b(stop(?:\s+scrolling)?|pause|hold\s+on|enough|that'?s\s+good)\b/i.test(merged)
-              ) {
-                stopContinuousScroll();
-                callbacksRef.current.onToolExecuted?.("Stopped scrolling.", "stop_all");
-              }
-
-              // P0 + P2: 0 ms deduplicated local OS/hotkey/media/window fast-path router!
-              // Guarded against:
-              // 1. Mid-sentence firing on multi-step instructions
-              // 2. Stealing focus from an already-running foreground screen task!
-              const routerCtx = {
-                activeWindow: contextRef.current.activeWindow,
-                openWindows: contextRef.current.openWindows,
-                extensionConnected: contextRef.current.extensionConnected,
-              };
-              const looksIncompleteClause =
-                !isFinished &&
-                /(?:\b(?:and|then|to|with|into|on|for|also|while)|[,;])$/i.test(merged.trim());
-              const isCompoundSpeech = isMultiStepCompoundGoal(merged) || Boolean(splitMultiTasks(merged));
-              const rawDirectAction = isCompoundSpeech
-                ? null
-                : parseDirectOsActionCommand(merged, routerCtx) ??
-                  matchUrgentTailCommand(merged, routerCtx);
-              // While a foreground screen task is actively driving the desktop, NEVER let a 0 ms
-              // `open_app` / `open_url` / `hotkey` rip focus away from Task 1!
-              const directAction =
-                contextRef.current.hasActiveScreenTask &&
-                rawDirectAction &&
-                rawDirectAction.kind !== "window_action" &&
-                rawDirectAction.kind !== "continuous_scroll" &&
-                rawDirectAction.kind !== "scroll"
-                  ? null
-                  : rawDirectAction;
-              if (localFastPathTimerRef.current !== null) {
-                window.clearTimeout(localFastPathTimerRef.current);
-                localFastPathTimerRef.current = null;
-              }
-              if (directAction && !looksIncompleteClause) {
-                const capturedAt = now;
-                const runLocalNow = () => {
-                  if (lastToolCallAtRef.current >= capturedAt) return;
-                  if (isMultiStepCompoundGoal(currentUserUtteranceRef.current.text)) return;
-                  const fastDedupeMs =
-                    directAction.kind === "scroll" || directAction.kind === "hotkey" ? 900 : 4500;
-                  if (wasJustExecutedLocally(directAction.dedupeKey, fastDedupeMs)) return;
-                  markExecutedLocally(directAction.dedupeKey);
-                  void executeDirectOsAction(directAction, {
-                    activeWindow: contextRef.current.activeWindow,
-                    openWindows: contextRef.current.openWindows,
-                  }).then((res) => {
-                    callbacksRef.current.onToolExecuted?.(res.message, res.toolName);
-                  });
-                };
-
-                if (isFinished) {
-                  runLocalNow();
-                } else {
-                  localFastPathTimerRef.current = window.setTimeout(() => {
-                    localFastPathTimerRef.current = null;
-                    runLocalNow();
-                  }, 320);
-                }
-              }
-            }
-            if (sc.outputTranscription?.text && !sc.interrupted) {
-              const chunk = sc.outputTranscription.text;
-              const now = Date.now();
-              const prev = currentRicoUtteranceRef.current;
-              const merged =
-                now - prev.ts < 3500 && prev.text
-                  ? `${prev.text} ${chunk}`.replace(/\s+/g, " ").trim()
-                  : chunk.trim();
-              currentRicoUtteranceRef.current = { text: merged, ts: now };
-              appendTranscript("rico", chunk);
-              callbacksRef.current.onRicoReply?.(merged);
-            }
-            if (sc.modelTurn?.parts?.length) {
-              for (const part of sc.modelTurn.parts) {
-                if (part.thought) continue;
-                if (part.inlineData?.data && speakRepliesRef.current) {
-                  enqueuePcm24kAudio(part.inlineData.data);
-                }
-                if (part.text && !sc.interrupted) {
-                  appendTranscript("rico", part.text);
-                  callbacksRef.current.onRicoReply?.(part.text.trim());
-                }
-              }
-            }
-          }
-        } catch {
-          // ignore malformed frame
-        }
-      };
-
-      ws.onerror = () => {
-        connectingRef.current = false;
-        setError("Voice connection failed. Check internet or API key.");
-        updateStatus("error");
-      };
-
-      ws.onclose = (ev) => {
-        connectingRef.current = false;
-        setupCompleteRef.current = false;
-        stopMicCapture();
-        wsRef.current = null;
-        if (ev.code !== 1000 && ev.code !== 1005 && !isStandbyRef.current) {
-          const reason = ev.reason ? ` (${ev.reason.slice(0, 90)})` : ` (code ${ev.code})`;
-          setError(`Voice disconnected${reason}. Click mic to reconnect.`);
-          updateStatus("error");
-        } else {
-          setStatus((cur) => (cur === "error" ? "error" : "idle"));
-        }
-      };
+      // Automatic seamless fallback to legacy WebSocket if WebRTC is blocked
+      await connectViaWebSocket();
     } catch (err) {
       connectingRef.current = false;
       const msg = err instanceof Error ? err.message : "Failed to start voice session";
@@ -1610,32 +2239,30 @@ export function useGeminiLiveVoice(opts: UseGeminiLiveVoiceOptions) {
       stopMicCapture();
     }
   }, [
-    appendTranscript,
-    enqueuePcm24kAudio,
-    executeLiveToolCall,
-    flushPlaybackQueue,
-    markExecutedLocally,
-    memoryMd,
-    pushLatestFrameToWs,
+    acquireMicStream,
+    connectViaWebRtc,
+    connectViaWebSocket,
+    isLiveTransportOpen,
+    pushLatestFrameToSession,
     pushWindowContextToSession,
-    soulMd,
-    startMicCapture,
+    startWsPcmMicCapture,
     stopMicCapture,
     updateStatus,
-    wasJustExecutedLocally,
   ]);
 
+  const connectRef = useRef(connect);
+  useEffect(() => {
+    connectRef.current = connect;
+  }, [connect]);
+
   /**
-   * P1 Warm Standby: pauses mic audio & signals `audioStreamEnd` while keeping the
-   * `gemini-live-1` WebSocket warm so the next `Ctrl+Space` listens in < 50 ms!
-   * Auto-sleeps cleanly after 4 minutes hidden.
+   * Warm Standby: pauses mic audio while keeping the WebRTC peer connection (or WS)
+   * alive so the next `Ctrl+Space` resumes in < 10 ms! Auto-sleeps cleanly after 4 minutes.
    */
   const pauseListening = useCallback(() => {
     isStandbyRef.current = true;
     setMicLevel(0);
     setLatestUserTranscript("");
-    // Clear stale speech gate & resumption handle when pill hides so the next Ctrl+Space
-    // starts completely clean and NEVER replays or auto-starts a previous task!
     currentUserUtteranceRef.current = { text: "", ts: 0 };
     lastUserInstructionRef.current = { text: "", ts: 0 };
     resumptionHandleRef.current = null;
@@ -1646,7 +2273,11 @@ export function useGeminiLiveVoice(opts: UseGeminiLiveVoiceOptions) {
         track.enabled = false;
       }
     }
-    if (wsRef.current?.readyState === WebSocket.OPEN && setupCompleteRef.current) {
+    if (
+      transportModeRef.current === "websocket" &&
+      wsRef.current?.readyState === WebSocket.OPEN &&
+      setupCompleteRef.current
+    ) {
       try {
         wsRef.current.send(JSON.stringify({ realtimeInput: { audioStreamEnd: true } }));
       } catch {
@@ -1666,7 +2297,6 @@ export function useGeminiLiveVoice(opts: UseGeminiLiveVoiceOptions) {
     }, STANDBY_IDLE_TEARDOWN_MS);
   }, [disconnect, flushPlaybackQueue, warmUpToken]);
 
-  /** Resumes instantly (< 15 ms) if warm socket is open, else connects via pre-minted token. */
   const resumeListening = useCallback(async () => {
     await connect();
   }, [connect]);
@@ -1680,60 +2310,81 @@ export function useGeminiLiveVoice(opts: UseGeminiLiveVoiceOptions) {
           track.enabled = !next;
         }
       }
-      if (next && wsRef.current?.readyState === WebSocket.OPEN) {
-        wsRef.current.send(
-          JSON.stringify({ realtimeInput: { audioStreamEnd: true } })
-        );
+      if (next && transportModeRef.current === "websocket" && wsRef.current?.readyState === WebSocket.OPEN) {
+        wsRef.current.send(JSON.stringify({ realtimeInput: { audioStreamEnd: true } }));
       }
       return next;
     });
   }, []);
 
+  const toggleVoiceMode = useCallback(() => {
+    setVoiceMode((prev) => {
+      const next: LiveVoiceEngineMode = prev === "duplex" ? "standard" : "duplex";
+      voiceModeRef.current = next;
+      return next;
+    });
+    if (isLiveTransportOpen()) {
+      disconnect();
+      window.setTimeout(() => {
+        void connectRef.current();
+      }, 120);
+    }
+  }, [disconnect, isLiveTransportOpen]);
+
   const sendTextTurn = useCallback(
     (text: string) => {
       const clean = text.trim();
-      if (!clean || wsRef.current?.readyState !== WebSocket.OPEN || !setupCompleteRef.current) {
-        return;
-      }
+      if (!clean || !isLiveTransportOpen()) return;
       lastUserInstructionRef.current = { text: clean, ts: Date.now() };
       appendTranscript("user", clean);
-      wsRef.current.send(
-        JSON.stringify({
-          realtimeInput: { text: clean },
-        })
-      );
+      if (transportModeRef.current === "webrtc") {
+        if (!isDuplexSessionRef.current) {
+          sendWebRtcEvent(buildClientInputEvent(clean, "immediate"));
+        }
+        return;
+      }
+      wsRef.current?.send(JSON.stringify({ realtimeInput: { text: clean } }));
     },
-    [appendTranscript]
+    [appendTranscript, isLiveTransportOpen, sendWebRtcEvent]
   );
 
   /**
-   * Freefall `_watch_delegate` equivalent: silently injects a completed/errored delegated
-   * task note into the open Gemini Live session (`turnComplete: false`) so voice knows
-   * the result without interrupting the user or triggering unprompted actions!
+   * Silently injects a completed/errored delegated task note into the live voice session
+   * without interrupting the user or triggering unprompted actions.
    */
-  const sendSilentNote = useCallback((noteText: string) => {
-    const clean = noteText.trim().slice(0, 500);
-    if (!clean || wsRef.current?.readyState !== WebSocket.OPEN || !setupCompleteRef.current) {
-      return;
+  const sendSilentNote = useCallback(
+    (noteText: string) => {
+      const clean = noteText.trim().slice(0, 500);
+      if (!clean || !isLiveTransportOpen()) return;
+      if (transportModeRef.current === "webrtc") {
+        if (!isDuplexSessionRef.current) {
+          sendWebRtcEvent(buildClientInputEvent(clean, "silent"));
+        }
+        return;
+      }
+      try {
+        wsRef.current?.send(
+          JSON.stringify({
+            clientContent: {
+              turns: [{ role: "user", parts: [{ text: clean }] }],
+              turnComplete: false,
+            },
+          })
+        );
+      } catch {
+        // ignore
+      }
+    },
+    [isLiveTransportOpen, sendWebRtcEvent]
+  );
+
+  /** 0-hop WebRTC inference cancellation (`interaction.cancel` + instant local audio flush). */
+  const cancelActiveResponse = useCallback(() => {
+    flushPlaybackQueue();
+    if (transportModeRef.current === "webrtc") {
+      sendWebRtcEvent(buildClientCancelEvent());
     }
-    try {
-      wsRef.current.send(
-        JSON.stringify({
-          clientContent: {
-            turns: [
-              {
-                role: "user",
-                parts: [{ text: clean }],
-              },
-            ],
-            turnComplete: false,
-          },
-        })
-      );
-    } catch {
-      // ignore socket send error
-    }
-  }, []);
+  }, [flushPlaybackQueue, sendWebRtcEvent]);
 
   // Sync active window changes dynamically into the live session
   useEffect(() => {
@@ -1742,15 +2393,27 @@ export function useGeminiLiveVoice(opts: UseGeminiLiveVoiceOptions) {
     }
   }, [activeWindow, openWindows, extensionConnected, pushWindowContextToSession]);
 
-  // Change-gated desktop / tab vision streaming (<= 1 FPS, paused while hidden/standby!)
-  // Includes `status` so the very first captured frame ALWAYS ships right when socket connects!
+  // osmodive UX #7B: Polite Mic Yielding when an external call or recording app becomes foreground!
   useEffect(() => {
     if (status !== "connected" && status !== "speaking") return;
-    pushLatestFrameToWs(false);
-  }, [liveFrameBase64, liveFrameUpdatedAt, pushLatestFrameToWs, status]);
+    if (isStandbyRef.current || isMutedRef.current) return;
+    const callApp = detectActiveExternalCallOrRecorderApp(activeWindow);
+    if (callApp && lastYieldedCallAppRef.current !== callApp) {
+      lastYieldedCallAppRef.current = callApp;
+      pauseListening();
+      callbacksRef.current.onNotify?.(`Yielded mic to ${callApp}`);
+    } else if (!callApp) {
+      lastYieldedCallAppRef.current = null;
+    }
+  }, [activeWindow, pauseListening, status]);
 
-  // Cross-window single-voice lock listener: if another Rico window claims voice, immediately
-  // yield & disconnect this instance so audio NEVER overlaps across windows!
+  // Change-gated desktop / tab vision streaming (<= 1 FPS, paused while hidden/standby!)
+  useEffect(() => {
+    if (status !== "connected" && status !== "speaking") return;
+    pushLatestFrameToSession(false);
+  }, [liveFrameBase64, liveFrameUpdatedAt, pushLatestFrameToSession, status]);
+
+  // Cross-window single-voice lock listener
   useEffect(() => {
     if (typeof BroadcastChannel === "undefined") return;
     const ch = new BroadcastChannel("rico-live-voice-lock");
@@ -1787,6 +2450,12 @@ export function useGeminiLiveVoice(opts: UseGeminiLiveVoiceOptions) {
     setSpeakReplies((prev) => {
       const next = !prev;
       speakRepliesRef.current = next;
+      if (remoteAudioElRef.current) {
+        remoteAudioElRef.current.muted = !next;
+        if (next) {
+          void remoteAudioElRef.current.play().catch(() => {});
+        }
+      }
       if (!next) {
         flushPlaybackQueue();
       }
@@ -1796,6 +2465,9 @@ export function useGeminiLiveVoice(opts: UseGeminiLiveVoiceOptions) {
 
   return {
     status,
+    transportMode,
+    voiceMode,
+    activeModel,
     isConnected: status === "connected" || status === "speaking",
     isMuted,
     speakReplies,
@@ -1811,7 +2483,9 @@ export function useGeminiLiveVoice(opts: UseGeminiLiveVoiceOptions) {
     warmUpToken,
     toggleMute,
     toggleSpeakReplies,
+    toggleVoiceMode,
     sendTextTurn,
     sendSilentNote,
+    cancelActiveResponse,
   };
 }
