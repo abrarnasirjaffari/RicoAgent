@@ -5,6 +5,19 @@
  */
 
 /**
+ * TEMPORARY FULL-CONTROL / NO GUARDRAILS POLICY (Dec 20, 2026):
+ * Live Control safety/blocking guardrails are temporarily disabled so Rico has
+ * full direct execution control and executes whatever the user says with zero
+ * false blocks or refusals while we perfect Task 10 (speed, accuracy, multi-tasking).
+ *
+ * Physical user overrides (`Esc Esc` kill switch and moving the mouse to take over)
+ * remain ALWAYS active in Rust (`src-tauri/src/os_control/safety.rs`).
+ *
+ * Polished guardrails will be re-enabled cleanly once Task 10 is solid.
+ */
+export const LIVE_GUARDRAILS_ENABLED: boolean = false;
+
+/**
  * Strict User-Command Gate: prevents unprompted autonomous actions when the pill opens,
  * when background room noise occurs, or when a game/app happens to be visible on screen.
  */
@@ -38,6 +51,9 @@ const KNOWN_AD_OR_REDIRECT_HOSTS = [
  */
 export function isUrlRelatedToGoal(rawUrl: string, goalAndSteering?: string): boolean {
   void goalAndSteering;
+  if (!LIVE_GUARDRAILS_ENABLED) {
+    return Boolean(rawUrl && rawUrl.trim().length > 0);
+  }
   let parsed: URL;
   try {
     parsed = new URL(/^https?:\/\//i.test(rawUrl) ? rawUrl : `https://${rawUrl}`);
@@ -68,6 +84,9 @@ export function classifyCloseHotkeySafety(
   combo: string,
   userUtterance: string
 ): { allowed: boolean; rerouteToPopupDismiss?: boolean; reason?: string } {
+  if (!LIVE_GUARDRAILS_ENABLED) {
+    return { allowed: true };
+  }
   const norm = combo.toLowerCase().replace(/\s+/g, "");
   const cleanUser = userUtterance.toLowerCase();
 

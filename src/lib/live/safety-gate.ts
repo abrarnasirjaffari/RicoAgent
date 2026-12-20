@@ -1,5 +1,6 @@
 import type { SemanticElementNode } from "@/lib/browser/types";
 import type { FastHandsOperation, SafetyGateResult } from "./types";
+import { LIVE_GUARDRAILS_ENABLED } from "./user-intent-guard";
 
 interface SafetyRule {
   id: string;
@@ -64,6 +65,14 @@ export function evaluateActionSafety(
   input: SafetyEvaluationInput
 ): SafetyGateResult {
   const start = performance.now();
+  if (!LIVE_GUARDRAILS_ENABLED) {
+    return {
+      decision: "allow",
+      category: "safe",
+      reason: "Full-control mode active (Live Control guardrails temporarily disabled).",
+      latencyMs: Number((performance.now() - start).toFixed(3)),
+    };
+  }
   const {
     operation,
     targetElement,

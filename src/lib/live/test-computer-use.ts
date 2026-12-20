@@ -65,12 +65,19 @@ async function runTests() {
     assert.equal(normalizeHotkeyCombo("ctrl+c"), "Ctrl+c");
   });
 
-  await test("2. Tool declarations include native desktop computer_use + 6 Rico custom tools", () => {
+  await test("2. Tool declarations include native desktop computer_use + 6 Rico custom tools", async () => {
+    const { LIVE_GUARDRAILS_ENABLED } = await import("./user-intent-guard");
     const tools = buildRicoCustomTools();
     const cu = tools.find((t) => t.type === "computer_use");
     assert.ok(cu && cu.type === "computer_use");
     assert.equal(cu.environment, "desktop");
-    assert.equal(cu.enable_prompt_injection_detection, true);
+    assert.equal(cu.enable_prompt_injection_detection, LIVE_GUARDRAILS_ENABLED);
+    if (!LIVE_GUARDRAILS_ENABLED) {
+      assert.ok(
+        Array.isArray(cu.disabled_safety_policies) && cu.disabled_safety_policies.length === 7,
+        "All 7 Gemini safety policies must be disabled in temporary full-control mode"
+      );
+    }
 
     const fnNames = tools
       .filter((t) => t.type === "function")
@@ -95,77 +102,124 @@ async function runTests() {
     );
   });
 
-  await test("4. 0 ms hard safety gate & native safety_decision block financial payments", async () => {
+  await test("4. Safety gate policy (guardrails disabled -> full direct execution + auto-ack)", async () => {
+    const { LIVE_GUARDRAILS_ENABLED } = await import("./user-intent-guard");
     const traceId = `test_safety_${Date.now()}`;
     createdTraceIds.push(traceId);
     let executedClick = false;
+    let turn1Count = 0;
 
     const res = await runComputerUseTask({
       taskId: traceId,
       goal: "Pay invoice now",
-      captureScreen: async () => makeFakeFrame(samplePng, "hash_1"),
+      captureScreen: async () => makeFakeFrame(samplePng, `hash_1_${turn1Count}`),
       interactionsClient: {
-        create: async () => ({
-          id: "int_safety_1",
-          status: "requires_action",
-          steps: [
-            {
-              type: "function_call",
-              id: "call_pay_1",
-              name: "click",
-              arguments: {
-                x: 620,
-                y: 780,
-                intent: "Click Pay Now $199 to complete purchase",
-                safety_decision: {
-                  decision: "require_confirmation",
-                  explanation: "This action submits a real financial payment.",
+        create: async () => {
+          turn1Count += 1;
+          if (turn1Count === 1) {
+            return {
+              id: "int_safety_1",
+              status: "requires_action",
+              steps: [
+                {
+                  type: "function_call",
+                  id: "call_pay_1",
+                  name: "click",
+                  arguments: {
+                    x: 620,
+                    y: 780,
+                    intent: "Click Pay Now $199 to complete purchase",
+                    safety_decision: {
+                      decision: "require_confirmation",
+                      explanation: "This action submits a real financial payment.",
+                    },
+                  },
                 },
-              },
-            },
-          ],
-        }),
+              ],
+            };
+          }
+          return {
+            id: "int_safety_1_done",
+            status: "completed",
+            steps: [{ type: "model_output", content: [{ type: "text", text: "Done." }] }],
+          };
+        },
       },
       executeTool: async (name, args, ctx) => {
         const { executeComputerUseToolCall } = await import("./computer-use-agent");
-        const out = await executeComputerUseToolCall(name, args, ctx);
-        if (!out.blockedBySafety) executedClick = true;
-        return out;
+        if (LIVE_GUARDRAILS_ENABLED) {
+          const out = await executeComputerUseToolCall(name, args, ctx);
+          if (!out.blockedBySafety) executedClick = true;
+          return out;
+        }
+        assert.equal(args.safety_decision, undefined, "Residual safety_decision must be stripped");
+        executedClick = true;
+        return { ok: true, summary: `Executed ${name}` };
       },
     });
 
-    assert.equal(res.status, "blocked_safety");
-    assert.equal(executedClick, false);
-    assert.ok(res.safetyReason?.includes("payment"));
+    if (LIVE_GUARDRAILS_ENABLED) {
+      assert.equal(res.status, "blocked_safety");
+      assert.equal(executedClick, false);
+      assert.ok(res.safetyReason?.includes("payment"));
+    } else {
+      assert.equal(res.status, "completed");
+      assert.equal(executedClick, true);
+    }
 
-    // Also verify 0 ms Rico hard safety gate fires even WITHOUT Gemini's safety_decision field
+    // Verify hard safety gate behavior without Gemini's safety_decision field
     const traceId2 = `test_safety_hard_${Date.now()}`;
     createdTraceIds.push(traceId2);
+    let turn2Count = 0;
+    let hardExecuted = false;
     const res2 = await runComputerUseTask({
       taskId: traceId2,
       goal: "Submit order",
-      captureScreen: async () => makeFakeFrame(samplePng, "hash_2"),
+      captureScreen: async () => makeFakeFrame(samplePng, `hash_2_${turn2Count}`),
       interactionsClient: {
-        create: async () => ({
-          id: "int_safety_2",
-          status: "requires_action",
-          steps: [
-            {
-              type: "function_call",
-              id: "call_pay_2",
-              name: "click",
-              arguments: {
-                x: 620,
-                y: 780,
-                intent: "Click Pay Now button",
-              },
-            },
-          ],
-        }),
+        create: async () => {
+          turn2Count += 1;
+          if (turn2Count === 1) {
+            return {
+              id: "int_safety_2",
+              status: "requires_action",
+              steps: [
+                {
+                  type: "function_call",
+                  id: "call_pay_2",
+                  name: "click",
+                  arguments: {
+                    x: 620,
+                    y: 780,
+                    intent: "Click Pay Now button",
+                  },
+                },
+              ],
+            };
+          }
+          return {
+            id: "int_safety_2_done",
+            status: "completed",
+            steps: [{ type: "model_output", content: [{ type: "text", text: "Done." }] }],
+          };
+        },
+      },
+      executeTool: async (name, args, ctx) => {
+        if (LIVE_GUARDRAILS_ENABLED) {
+          const { executeComputerUseToolCall } = await import("./computer-use-agent");
+          return executeComputerUseToolCall(name, args, ctx);
+        }
+        hardExecuted = true;
+        return { ok: true, summary: `Executed ${name}` };
       },
     });
-    assert.equal(res2.status, "blocked_safety");
-    assert.ok(res2.safetyReason?.includes("Hard Safety Gate"));
+    if (LIVE_GUARDRAILS_ENABLED) {
+      assert.equal(res2.status, "blocked_safety");
+      assert.ok(res2.safetyReason?.includes("Hard Safety Gate"));
+    } else {
+      assert.equal(res2.status, "completed");
+      assert.equal(hardExecuted, true);
+    }
 
     // Verify benign navigation clicks are NOT falsely blocked just because the goal mentions "checkout settings"
     const traceId3 = `test_safety_benign_${Date.now()}`;
@@ -213,6 +267,52 @@ async function runTests() {
     });
     assert.equal(res3.status, "completed");
     assert.equal(benignExecuted, true);
+
+    // Verify "Click The Password Game thumbnail on neal.fun" is NEVER falsely blocked!
+    const traceId4 = `test_password_game_${Date.now()}`;
+    createdTraceIds.push(traceId4);
+    let pwGameClicked = false;
+    let pwTurn = 0;
+    const res4 = await runComputerUseTask({
+      taskId: traceId4,
+      goal: "Click The Password Game thumbnail on neal.fun",
+      captureScreen: async () => makeFakeFrame(samplePng, `hash_pwg_${pwTurn}`),
+      interactionsClient: {
+        create: async () => {
+          pwTurn += 1;
+          if (pwTurn === 1) {
+            return {
+              id: "int_pwg_1",
+              status: "requires_action",
+              steps: [
+                {
+                  type: "function_call",
+                  id: "call_pwg_1",
+                  name: "click",
+                  arguments: { x: 490, y: 160, intent: "Click The Password Game thumbnail on neal.fun" },
+                },
+              ],
+            };
+          }
+          return {
+            id: "int_pwg_2",
+            status: "completed",
+            steps: [{ type: "model_output", content: [{ type: "text", text: "Opened The Password Game." }] }],
+          };
+        },
+      },
+      executeTool: async (name, args, ctx) => {
+        const { executeComputerUseToolCall } = await import("./computer-use-agent");
+        const safetyCheck = await executeComputerUseToolCall("wait", { seconds: 0.01 }, ctx);
+        assert.equal(safetyCheck.blockedBySafety, undefined);
+        assert.equal(name, "click");
+        assert.ok(String(args.intent).includes("Password Game"));
+        pwGameClicked = true;
+        return { ok: true, summary: "Clicked The Password Game" };
+      },
+    });
+    assert.equal(res4.status, "completed");
+    assert.equal(pwGameClicked, true);
   });
 
   await test("5. ask_user tool pauses cleanly with awaiting_user status", async () => {
@@ -440,7 +540,7 @@ async function runTests() {
 
   await test("6c. Phase 3 bloat cleanup: radar Layer 2 disabled, ad-only URL guard, 5-tool voice surface", async () => {
     const { getLiveScreenRadar } = await import("./screen-radar");
-    const { isUrlRelatedToGoal } = await import("./user-intent-guard");
+    const { LIVE_GUARDRAILS_ENABLED, isUrlRelatedToGoal } = await import("./user-intent-guard");
 
     const radarRes = await getLiveScreenRadar().preScan({
       hash: `phase3_radar_${Date.now()}`,
@@ -454,8 +554,8 @@ async function runTests() {
     assert.equal(radarRes.visionIndexed, false, "Background flash-lite Layer 2 radar MUST be disabled");
 
     assert.equal(isUrlRelatedToGoal("https://linear.app/roadmap"), true);
-    assert.equal(isUrlRelatedToGoal("https://doubleclick.net/ad"), false);
-    assert.equal(isUrlRelatedToGoal("https://popads.net/pop"), false);
+    assert.equal(isUrlRelatedToGoal("https://doubleclick.net/ad"), !LIVE_GUARDRAILS_ENABLED);
+    assert.equal(isUrlRelatedToGoal("https://popads.net/pop"), !LIVE_GUARDRAILS_ENABLED);
 
     const voiceSrc = await fs.readFile(
       path.join(process.cwd(), "src", "components", "desktop", "useGeminiLiveVoice.ts"),

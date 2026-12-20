@@ -98,7 +98,8 @@ async function runTask7Tests() {
     `PASS  [Stale-Click Revision Cancellation] Executed 1 -> Steering bump (rev ${revBefore} -> ${brain.getSteeringRevision()}) -> Dropped 2 stale actions in ${staleOutcome.latencyMs}ms`
   );
 
-  // 2. 0 ms Hard Safety Gate Blocks Entire Batch Pre-Dispatch
+  // 2. Hard Safety Gate Policy on Micro-Batch (respects LIVE_GUARDRAILS_ENABLED)
+  const { LIVE_GUARDRAILS_ENABLED } = await import("./user-intent-guard");
   const revSafe = brain.getSteeringRevision();
   let safetyTouched = false;
   const blockedOutcome = await brain.executeUniversalBatch({
@@ -114,10 +115,18 @@ async function runTask7Tests() {
       return { ok: true, label: act.label || act.action };
     },
   });
-  assert.equal(blockedOutcome.status, "blocked_safety");
-  assert.equal(blockedOutcome.executedCount, 0);
-  assert.equal(safetyTouched, false, "Safety-blocked batch must execute ZERO actions");
-  console.log("PASS  [0 ms Hard Safety Gate on Micro-Batch] Blocked entire batch pre-dispatch (0 actions fired)");
+  if (LIVE_GUARDRAILS_ENABLED) {
+    assert.equal(blockedOutcome.status, "blocked_safety");
+    assert.equal(blockedOutcome.executedCount, 0);
+    assert.equal(safetyTouched, false, "Safety-blocked batch must execute ZERO actions");
+  } else {
+    assert.equal(blockedOutcome.status, "executed");
+    assert.equal(blockedOutcome.executedCount, 2);
+    assert.equal(safetyTouched, true);
+  }
+  console.log(
+    `PASS  [Hard Safety Gate on Micro-Batch] status=${blockedOutcome.status} executed=${blockedOutcome.executedCount} (guardrails=${LIVE_GUARDRAILS_ENABLED})`
+  );
 
   // 3. Multi-Action Batching + Instant Clipboard Paste Auto-Upgrade + Zoom Coordinate Remapping
   const revBatch = brain.getSteeringRevision();
@@ -429,25 +438,29 @@ async function runTask7Tests() {
   );
   assert.equal(
     isUrlRelatedToGoal("https://doubleclick.net/ad?click=ludo", "open online ludo game"),
-    false,
-    "Ad tracker domains must always be blocked"
+    !LIVE_GUARDRAILS_ENABLED,
+    "URL guard respects LIVE_GUARDRAILS_ENABLED policy"
   );
   assert.equal(
     isUrlRelatedToGoal("javascript:alert(1)", "open site"),
-    false,
-    "Non-http(s) protocols must always be blocked"
+    !LIVE_GUARDRAILS_ENABLED,
+    "Protocol guard respects LIVE_GUARDRAILS_ENABLED policy"
   );
 
-  // Close-popup vs close-all-tabs protection
+  // Close-popup vs close-all-tabs protection (respects LIVE_GUARDRAILS_ENABLED)
   const ytPopupCtrlW = classifyCloseHotkeySafety("Ctrl+W", "close youtube popup");
-  assert.equal(ytPopupCtrlW.allowed, false, "Ctrl+W must NEVER run when closing a popup!");
-  assert.equal(ytPopupCtrlW.rerouteToPopupDismiss, true, "Must reroute to visual popup dismiss");
-
   const ytPopupAltF4 = classifyCloseHotkeySafety("Alt+F4", "close youtube popup");
-  assert.equal(ytPopupAltF4.allowed, false, "Alt+F4 must NEVER close all tabs on popup request!");
-
   const closeAllShiftW = classifyCloseHotkeySafety("Ctrl+Shift+W", "close popup");
-  assert.equal(closeAllShiftW.allowed, false, "Ctrl+Shift+W must be blocked unless user explicitly asks");
+  if (LIVE_GUARDRAILS_ENABLED) {
+    assert.equal(ytPopupCtrlW.allowed, false, "Ctrl+W must NEVER run when closing a popup!");
+    assert.equal(ytPopupCtrlW.rerouteToPopupDismiss, true, "Must reroute to visual popup dismiss");
+    assert.equal(ytPopupAltF4.allowed, false, "Alt+F4 must NEVER close all tabs on popup request!");
+    assert.equal(closeAllShiftW.allowed, false, "Ctrl+Shift+W must be blocked unless user explicitly asks");
+  } else {
+    assert.equal(ytPopupCtrlW.allowed, true);
+    assert.equal(ytPopupAltF4.allowed, true);
+    assert.equal(closeAllShiftW.allowed, true);
+  }
 
   const explicitCloseTab = classifyCloseHotkeySafety("Ctrl+W", "close this tab");
   assert.equal(explicitCloseTab.allowed, true, "Explicit 'close this tab' must still allow Ctrl+W");

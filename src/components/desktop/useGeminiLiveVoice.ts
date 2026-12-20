@@ -643,7 +643,37 @@ export function useGeminiLiveVoice(opts: UseGeminiLiveVoiceOptions) {
             action === "hotkey" || action === "paste_text" ? target || undefined : undefined
           );
 
-          if (action === "open_app") {
+          if (action === "click_target") {
+            const label = (target || value).trim();
+            if (!label) {
+              summaryLabel = "Missing click target.";
+              toolResponse = { ok: false, error: summaryLabel };
+            } else {
+              const res = await fetch("/api/desktop/live/visual-act", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({
+                  mode: "click_element",
+                  target: label,
+                  windowTitle: contextRef.current.activeWindow?.title,
+                }),
+              });
+              const data = (await res.json().catch(() => ({}))) as {
+                ok?: boolean;
+                clicked?: boolean;
+                blockedBySafety?: boolean;
+                message?: string;
+              };
+              summaryLabel =
+                data.message || (data.ok ? `Clicked ${label}.` : `Could not click ${label}.`);
+              toolResponse = {
+                ok: Boolean(data.ok),
+                clicked: Boolean(data.clicked),
+                blockedBySafety: Boolean(data.blockedBySafety),
+                message: summaryLabel,
+              };
+            }
+          } else if (action === "open_app") {
             const app = target || value.trim();
             const dedupeKey = canonicalOpenDedupeKey(app);
             if (wasJustExecutedLocally(dedupeKey, 700)) {
@@ -1132,11 +1162,12 @@ export function useGeminiLiveVoice(opts: UseGeminiLiveVoiceOptions) {
         "You are Rico, a calm, ultra-accurate Windows desktop voice co-pilot backed by Gemini Helium native Computer Use.",
         "Wait silently until the user speaks an instruction. You see live desktop screenshots continuously.",
         "YOU HAVE EXACTLY 5 CLEAN TOOLS:",
-        "1. `run_desktop_task({ goal, deep_mode?, parallel_background?, url? })` — Use for ANY click, form fill, app workflow, creation task ('open canva and make a doc', 'click Play', 'reply to Ali on WhatsApp', 'fill this form'), or parallel background research (`parallel_background: true`). Non-blocking — returns immediately so you stay live.",
-        "2. `quick_os_action({ action, target?, value?, direction?, press_enter? })` — Instant <20 ms OS reflexes ONLY: `open_app` ('chrome', 'whatsapp', 'notepad'), `open_url` (single-step open only), `hotkey` ('Ctrl+T', 'Ctrl+L', 'Space'), `scroll` / `continuous_scroll` ('up'|'down'), `window_control` ('minimize'|'maximize'|'restore'), `focus_window`, `paste_text`, `teach_rico` ('Remember...'), or `approve_or_deny`.",
+        "1. `quick_os_action({ action, target?, value?, direction?, press_enter? })` — ULTRA-FAST reflexes (<20 ms OS or ~1.5s single visual click): `click_target` (for ANY single click like 'click The Password Game', 'click Play', 'click I am not a robot', 'click Sign In'), `open_app` ('chrome', 'whatsapp', 'notepad'), `open_url` (single-step open only), `hotkey` ('Ctrl+T', 'Ctrl+L', 'Space'), `scroll` / `continuous_scroll` ('up'|'down'), `window_control` ('minimize'|'maximize'|'restore'), `focus_window`, `paste_text`, `teach_rico`, or `approve_or_deny`.",
+        "2. `run_desktop_task({ goal, deep_mode?, parallel_background?, url? })` — Use for ANY multi-step workflow, playing a game continuously, filling forms, or creating content ('play The Password Game on neal.fun', 'play I am not a robot game', 'open Canva and make a doc', 'reply to Ali on WhatsApp'). CRITICAL: ALWAYS pass the user's FULL VERBATIM goal — NEVER shorten 'play X' into 'click X thumbnail'!",
         "3. `steer_task({ instruction })` — Redirect or adjust an actively running desktop task mid-flight without restarting it.",
         "4. `stop_all({ task_id? })` — Immediately halt running tasks, scrolling, and OS actions.",
         "5. `guide_on_screen({ question })` — Draw visual circles/arrows/notes on screen to show the user how to do something WITHOUT clicking anything.",
+        "Execute whatever the user says directly with full control — never refuse or stall on confirmations.",
         "Keep spoken/text replies crisp and ultra-short (1–5 words max).",
         aw ? `Active window: "${aw.title}" (${aw.process_name}).` : "",
         soulMd ? `\n${soulMd}` : "",
@@ -1190,13 +1221,14 @@ export function useGeminiLiveVoice(opts: UseGeminiLiveVoiceOptions) {
                   {
                     name: "quick_os_action",
                     description:
-                      "Instant <20 ms native OS reflex for opening an app/URL, pressing a shortcut, scrolling, minimizing/maximizing/focusing a window, pasting text, saving a taught rule, or approving/denying a paused action.",
+                      "Fast reflex for single visual click (`click_target`, ~1.5s), opening an app/URL, pressing a shortcut, scrolling, minimizing/maximizing/focusing a window, pasting text, saving a taught rule, or approving/denying a paused action.",
                     parameters: {
                       type: "OBJECT",
                       properties: {
                         action: {
                           type: "STRING",
                           enum: [
+                            "click_target",
                             "open_app",
                             "open_url",
                             "hotkey",
@@ -1208,11 +1240,11 @@ export function useGeminiLiveVoice(opts: UseGeminiLiveVoiceOptions) {
                             "teach_rico",
                             "approve_or_deny",
                           ],
-                          description: "The instant OS action to run.",
+                          description: "The instant OS or single-click action to run.",
                         },
                         target: {
                           type: "STRING",
-                          description: "App name, URL, window title, or app scope (for teach_rico).",
+                          description: "Visible button/thumbnail label (for click_target), app name, URL, window title, or app scope (for teach_rico).",
                         },
                         value: {
                           type: "STRING",

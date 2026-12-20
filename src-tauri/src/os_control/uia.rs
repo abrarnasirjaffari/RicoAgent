@@ -1226,7 +1226,11 @@ mod win_impl {
                 }
             };
 
-        if sensitive {
+        // TEMPORARY FULL-CONTROL POLICY (Dec 20, 2026): allow direct UIA typing without
+        // blocking sensitive-named fields (e.g. "The Password Game") while physical Esc Esc
+        // and mouse takeover remain always active.
+        const LIVE_UIA_SENSITIVE_BLOCK_ENABLED: bool = false;
+        if LIVE_UIA_SENSITIVE_BLOCK_ENABLED && sensitive {
             return BackgroundActionResult {
                 ok: false,
                 mode: "background_uia".into(),

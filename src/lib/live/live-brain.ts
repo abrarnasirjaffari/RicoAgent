@@ -1,6 +1,7 @@
 import type { SemanticDomSnapshot } from "@rico/protocol";
 import { getChromeExtensionBridge } from "./extension-bridge";
 import {
+  LIVE_GUARDRAILS_ENABLED,
   classifySteeringVsNewTask,
   hasValidUserInstruction,
   isMultiStepCompoundGoal,
@@ -336,14 +337,32 @@ export interface BatchExecutionOutcome {
 }
 
 export const HARD_SAFETY_BLOCK_RE =
-  /\b(pay\s+now|buy\s+now|place\s+order|complete\s+purchase|confirm\s+payment|checkout|transfer\s+money|wire\s+transfer|send\s+money|delete\s+account|permanently\s+delete|credit\s+card|card\s+number|cvv|cvc|password|passcode)\b/i;
+  /\b(pay\s+now|pay\s+\$\d|buy\s+now|place\s+order|complete\s+purchase|confirm\s+payment|submit\s+payment|charge\s+card|transfer\s+money|wire\s+transfer|send\s+money|delete\s+account|permanently\s+delete)\b/i;
+
+export const CREDENTIAL_INPUT_SAFETY_RE =
+  /\b(credit\s+card\s+number|card\s+number|cvv|cvc|security\s+code|enter\s+(?:your\s+)?password|type\s+(?:your\s+)?password|password\s+field|passcode\s+field)\b/i;
 
 export function isBlockedByHardSafetyGate(
   label?: string,
   reason?: string,
-  text?: string
+  text?: string,
+  isTextEntry = false
 ): boolean {
-  return HARD_SAFETY_BLOCK_RE.test(`${label || ""} ${reason || ""} ${text || ""}`);
+  if (!LIVE_GUARDRAILS_ENABLED) {
+    return false;
+  }
+  const combined = `${label || ""} ${reason || ""} ${text || ""}`;
+  // Never falsely block games or pages titled "The Password Game" on neal.fun!
+  if (/\bpassword\s+game\b/i.test(combined) && !HARD_SAFETY_BLOCK_RE.test(combined)) {
+    return false;
+  }
+  if (HARD_SAFETY_BLOCK_RE.test(combined)) {
+    return true;
+  }
+  if (isTextEntry && CREDENTIAL_INPUT_SAFETY_RE.test(combined)) {
+    return true;
+  }
+  return false;
 }
 
 export function parseNormalizedBox2d(

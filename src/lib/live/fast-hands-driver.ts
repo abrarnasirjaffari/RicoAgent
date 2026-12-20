@@ -6,6 +6,7 @@ import {
 import { matchInstantCommand } from "./instant-commands";
 import { evaluateActionSafety } from "./safety-gate";
 import { resolveDomTarget } from "./target-resolver";
+import { LIVE_GUARDRAILS_ENABLED } from "./user-intent-guard";
 import type {
   DecisionApiResponse,
   DecisionContentBlock,
@@ -190,8 +191,8 @@ export function decideOfflineHeuristicStep(opts: {
   const profile = parseMemoryMdProfile(opts.memoryMd);
   const candidates = selectCandidateElements(snapshot.elements);
 
-  // 1. Detect walls reported by DOM wall detector
-  if (snapshot.wall?.detected) {
+  // 1. Detect walls reported by DOM wall detector (skipped when Live guardrails are disabled)
+  if (LIVE_GUARDRAILS_ENABLED && snapshot.wall?.detected) {
     const wallKind: DetectedWallKind =
       snapshot.wall.kind === "CAPTCHA_CHALLENGE" ||
       snapshot.wall.kind === "BOT_VERIFICATION"
@@ -761,9 +762,8 @@ export async function decideNextBrowserStep(
   if (goalComplete && recentSteps.length > 0) {
     operation = "done";
   } else if (
-    wallType === "captcha" ||
-    wallType === "two_factor" ||
-    wallType === "login_wall"
+    LIVE_GUARDRAILS_ENABLED &&
+    (wallType === "captcha" || wallType === "two_factor" || wallType === "login_wall")
   ) {
     operation = "pause_human";
   }

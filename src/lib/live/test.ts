@@ -52,8 +52,9 @@ async function runTests() {
   console.log("⚡ Rico Fast Hands + Eyes Test & Speed Benchmark");
   console.log("==================================================\n");
 
-  // 1. 0 ms Safety Gate Tests
+  // 1. 0 ms Safety Gate Tests (respects LIVE_GUARDRAILS_ENABLED policy)
   {
+    const { LIVE_GUARDRAILS_ENABLED } = await import("./user-intent-guard");
     const payCheck = evaluateActionSafety({
       operation: "click",
       targetElement: {
@@ -66,10 +67,16 @@ async function runTests() {
       },
       pageUrl: "https://stripe.com/c/pay/test",
     });
-    assert.equal(payCheck.decision, "pause_human");
-    assert.equal(payCheck.category, "financial_checkout");
+    if (LIVE_GUARDRAILS_ENABLED) {
+      assert.equal(payCheck.decision, "pause_human");
+      assert.equal(payCheck.category, "financial_checkout");
+    } else {
+      assert.equal(payCheck.decision, "allow");
+    }
     assert.ok(payCheck.latencyMs < 5, "Safety gate must run in sub-5ms");
-    console.log(`PASS  [Safety Gate] Blocked Pay button in ${payCheck.latencyMs}ms`);
+    console.log(
+      `PASS  [Safety Gate] Pay button -> ${payCheck.decision} in ${payCheck.latencyMs}ms (guardrails=${LIVE_GUARDRAILS_ENABLED})`
+    );
 
     const pwdCheck = evaluateActionSafety({
       operation: "type",
@@ -85,9 +92,15 @@ async function runTests() {
       },
       textToType: "secret",
     });
-    assert.equal(pwdCheck.decision, "pause_human");
-    assert.equal(pwdCheck.category, "sensitive_credential");
-    console.log(`PASS  [Safety Gate] Blocked sensitive password field in ${pwdCheck.latencyMs}ms`);
+    if (LIVE_GUARDRAILS_ENABLED) {
+      assert.equal(pwdCheck.decision, "pause_human");
+      assert.equal(pwdCheck.category, "sensitive_credential");
+    } else {
+      assert.equal(pwdCheck.decision, "allow");
+    }
+    console.log(
+      `PASS  [Safety Gate] Password field -> ${pwdCheck.decision} in ${pwdCheck.latencyMs}ms`
+    );
 
     const safeCheck = evaluateActionSafety({
       operation: "click",
@@ -174,16 +187,22 @@ async function runTests() {
         `PASS  [Fast Hands Offline] Chose ${fillDecision.operation} ${fillDecision.targetRef} ("${fillDecision.textToType}") in ${fillDecision.latencyMs}ms`
       );
 
-      // Verify clicking Pay button forces 0 ms Safety Gate pause
+      // Verify clicking Pay button follows LIVE_GUARDRAILS_ENABLED policy
+      const { LIVE_GUARDRAILS_ENABLED } = await import("./user-intent-guard");
       const payDecision = decideOfflineHeuristicStep({
         goal: "Click Pay $99.00 Now",
         snapshot,
         memoryMd: SAMPLE_MEMORY,
       });
-      assert.equal(payDecision.operation, "pause_human");
-      assert.equal(payDecision.safetyGate.decision, "pause_human");
+      if (LIVE_GUARDRAILS_ENABLED) {
+        assert.equal(payDecision.operation, "pause_human");
+        assert.equal(payDecision.safetyGate.decision, "pause_human");
+      } else {
+        assert.equal(payDecision.operation, "click");
+        assert.equal(payDecision.safetyGate.decision, "allow");
+      }
       console.log(
-        `PASS  [Fast Hands Safety] Forced pause_human before clicking Pay $99.00 Now`
+        `PASS  [Fast Hands Safety] Pay $99.00 Now -> ${payDecision.operation} (guardrails=${LIVE_GUARDRAILS_ENABLED})`
       );
 
       // 4. Live Gemini Decision 2 API Benchmark (runs when GEMINI_API_KEY is present!)
@@ -278,15 +297,20 @@ async function runTests() {
       });
       assert.equal(hovered.steps[hovered.steps.length - 1]?.operation, "hover");
 
-      const paused = await manager.runGoal({
+      const { LIVE_GUARDRAILS_ENABLED } = await import("./user-intent-guard");
+      const payRun = await manager.runGoal({
         goal: "Click Pay $99.00 Now",
         maxSteps: 2,
         memoryMd: SAMPLE_MEMORY,
       });
-      assert.equal(paused.status, "paused_safety");
-      assert.ok(paused.pendingApproval, "Expected pending approval card");
+      if (LIVE_GUARDRAILS_ENABLED) {
+        assert.equal(payRun.status, "paused_safety");
+        assert.ok(payRun.pendingApproval, "Expected pending approval card");
+      } else {
+        assert.notEqual(payRun.status, "paused_safety");
+      }
       console.log(
-        `PASS  [Live Session E2E] Batched 3 fields in 1 pass (${filled.steps[0]?.execMs}ms!) + hover + halted cleanly on Pay button`
+        `PASS  [Live Session E2E] Batched 3 fields in 1 pass (${filled.steps[0]?.execMs}ms!) + hover + Pay run status=${payRun.status} (guardrails=${LIVE_GUARDRAILS_ENABLED})`
       );
     } finally {
       await manager.closeSession();

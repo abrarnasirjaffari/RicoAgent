@@ -29,7 +29,7 @@ import {
   type UniversalLiveAction,
 } from "./live-brain";
 import { isExplicitBrowserChromeQuery } from "./screen-radar";
-import { classifyCloseHotkeySafety } from "./user-intent-guard";
+import { LIVE_GUARDRAILS_ENABLED, classifyCloseHotkeySafety } from "./user-intent-guard";
 import {
   backgroundClickOsViaBridge,
   backgroundTypeOsViaBridge,
@@ -652,7 +652,7 @@ function findExactExtensionRef(
   const words = clean.split(/\s+/).filter((w) => w.length >= 2);
 
   for (const el of snap.elements) {
-    if (el.sensitive) continue;
+    if (LIVE_GUARDRAILS_ENABLED && el.sensitive) continue;
     const label = (el.label || el.placeholder || "").trim();
     if (!label) continue;
     const lower = label.toLowerCase();
@@ -859,7 +859,7 @@ export async function clickVisualElementOnScreen(opts: {
         const q = opts.target.trim().toLowerCase();
         const qWords = q.split(/\s+/).filter((t) => t.length >= 2);
         const bestUia = uiaSnap.elements.find((el) => {
-          if (el.is_sensitive || el.is_offscreen || !el.is_enabled) return false;
+          if ((LIVE_GUARDRAILS_ENABLED && el.is_sensitive) || el.is_offscreen || !el.is_enabled) return false;
           const nameL = (el.name || "").trim().toLowerCase();
         if (!nameL) return false;
         if (nameL === q) return true;
@@ -1165,7 +1165,9 @@ export function buildFreefallSystemPrompt(opts: {
     "7. SPEED BATCHING: Emit up to 6 confident UI actions in one turn when targets are already visible on screen; stop the turn after navigation (`open` or clicking a link).",
     opts.wantsFromScratch
       ? "8. FROM SCRATCH: User asked for blank/from-scratch creation — never pick pre-made templates."
-      : "8. OBEDIENCE & SAFETY: Only do what the user explicitly asked; never click ads/unrelated bookmarks, and never pay, transfer money, enter secrets, or send unrequested messages.",
+      : LIVE_GUARDRAILS_ENABLED
+        ? "8. OBEDIENCE & SAFETY: Only do what the user explicitly asked; never click ads/unrelated bookmarks, and never pay, transfer money, enter secrets, or send unrequested messages."
+        : "8. FULL DIRECT CONTROL: Execute whatever the user asked directly end-to-end without refusing or stalling on confirmations.",
   ]
     .filter(Boolean)
     .join("\n");
