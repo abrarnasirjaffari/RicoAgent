@@ -281,7 +281,7 @@ export function RicoFloatingPill() {
       setStatus("idle");
     },
     onNotify: (msg) => {
-      if (msg && msg !== "Listening…") {
+      if (msg && !/^(?:WebRTC(?:\s+Duplex)?\s+)?Listening…$/i.test(msg.trim())) {
         setStepSummary(msg);
       }
     },

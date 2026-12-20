@@ -271,6 +271,7 @@ export function useGeminiLiveVoice(opts: UseGeminiLiveVoiceOptions) {
   const localFastPathTimerRef = useRef<number | null>(null);
   const recentExecutedKeysRef = useRef<Map<string, number>>(new Map());
   const connectingRef = useRef(false);
+  const connectGenerationRef = useRef(0);
   const lastYieldedCallAppRef = useRef<string | null>(null);
   const voiceInstanceIdRef = useRef(
     `voice-${Math.random().toString(36).slice(2, 9)}`
@@ -1045,12 +1046,14 @@ export function useGeminiLiveVoice(opts: UseGeminiLiveVoiceOptions) {
    * implementing zero-lag barge-in, 0-hop cancel, and all 7 `osmodive` human-UX polish upgrades.
    */
   const handleUserTranscriptChunk = useCallback(
-    (chunk: string, isFinished: boolean) => {
+    (chunk: string, isFinished: boolean, isRawDelta = false) => {
       const now = Date.now();
       const prev = currentUserUtteranceRef.current;
       const merged =
         now - prev.ts < 3200 && prev.text
-          ? `${prev.text} ${chunk}`.replace(/\s+/g, " ").trim()
+          ? (isRawDelta ? `${prev.text}${chunk}` : `${prev.text} ${chunk}`)
+              .replace(/\s+/g, " ")
+              .trim()
           : chunk.trim();
       currentUserUtteranceRef.current = { text: merged, ts: now };
 
@@ -1076,12 +1079,15 @@ export function useGeminiLiveVoice(opts: UseGeminiLiveVoiceOptions) {
         callbacksRef.current.onNotify?.("Silent text-only mode active");
       }
 
-      // 0-hop instant cancel on "stop everything" / "cancel everything" (no model round-trip!)
-      if (
-        /^(?:stop(?:\s+everything|\s+all|\s+now)?|cancel(?:\s+everything|\s+all|\s+that)?|abort)[.!]?$/i.test(
+      // 0-hop instant cancel on "stop everything" / "cancel everything" across ALL 4 lanes (no model round-trip!)
+      const isExplicitStopAll =
+        /^(?:stop\s+(?:everything|all|now)|cancel\s+(?:everything|all)|abort)[.!]?$/i.test(
           merged.trim()
-        ) &&
-        (contextRef.current.hasActiveScreenTask || isContinuousScrollActive())
+        );
+      const isShortStop = /^(?:stop|cancel(?:\s+that)?)[.!]?$/i.test(merged.trim());
+      if (
+        isExplicitStopAll ||
+        (isShortStop && (contextRef.current.hasActiveScreenTask || isContinuousScrollActive()))
       ) {
         const stopKey = "instant:stop_all";
         if (!wasJustExecutedLocally(stopKey, 900)) {
@@ -1311,12 +1317,15 @@ export function useGeminiLiveVoice(opts: UseGeminiLiveVoiceOptions) {
   );
 
   const handleModelTranscriptChunk = useCallback(
-    (chunk: string) => {
+    (chunk: string, isRawDelta = false) => {
       const now = Date.now();
       const prev = currentRicoUtteranceRef.current;
       const merged =
         now - prev.ts < 3500 && prev.text
-          ? `${prev.text}${chunk.startsWith(" ") || prev.text.endsWith(" ") ? "" : " "}${chunk}`
+          ? (isRawDelta
+              ? `${prev.text}${chunk}`
+              : `${prev.text}${chunk.startsWith(" ") || prev.text.endsWith(" ") ? "" : " "}${chunk}`
+            )
               .replace(/\s+/g, " ")
               .trim()
           : chunk.trim();
@@ -1417,6 +1426,7 @@ export function useGeminiLiveVoice(opts: UseGeminiLiveVoiceOptions) {
     }
     isStandbyRef.current = false;
     connectingRef.current = false;
+    connectGenerationRef.current += 1;
     setupCompleteRef.current = false;
     stopMicCapture();
     flushPlaybackQueue();
@@ -1689,9 +1699,9 @@ export function useGeminiLiveVoice(opts: UseGeminiLiveVoiceOptions) {
               (ev.source === "user" ? "user" : "model");
             if (typeof ev.text === "string" && ev.text.length > 0) {
               if (src === "user") {
-                handleUserTranscriptChunk(ev.text, ev.transcription_type === "final");
+                handleUserTranscriptChunk(ev.text, ev.transcription_type === "final", true);
               } else {
-                handleModelTranscriptChunk(ev.text);
+                handleModelTranscriptChunk(ev.text, true);
               }
             }
             break;
@@ -1763,16 +1773,29 @@ export function useGeminiLiveVoice(opts: UseGeminiLiveVoiceOptions) {
    * Primary Task 10D connection path: Live Interactions API over Full-Duplex WebRTC
    * (`/api/desktop/live/webrtc` → `/v1beta/interactions/{id}:webrtc`).
    */
-  const connectViaWebRtc = useCallback(async (): Promise<boolean> => {
+  const connectViaWebRtc = useCallback(async (myGen: number): Promise<boolean> => {
     if (typeof RTCPeerConnection === "undefined") {
       return false;
     }
 
     const stream = await acquireMicStream();
+    if (connectGenerationRef.current !== myGen) return false;
     await startWebRtcMicMeter(stream);
+    if (connectGenerationRef.current !== myGen) return false;
 
     const pc = new RTCPeerConnection();
     pcRef.current = pc;
+
+    const abortLocalPc = () => {
+      try {
+        pc.close();
+      } catch {
+        // ignore
+      }
+      if (pcRef.current === pc) {
+        closeWebRtcPeer(false);
+      }
+    };
 
     // Attach native Opus microphone audio track directly to RTCPeerConnection!
     for (const track of stream.getAudioTracks()) {
@@ -1877,8 +1900,8 @@ export function useGeminiLiveVoice(opts: UseGeminiLiveVoiceOptions) {
       }),
     });
 
-    if (!connectingRef.current) {
-      closeWebRtcPeer(false);
+    if (!connectingRef.current || connectGenerationRef.current !== myGen) {
+      abortLocalPc();
       return false;
     }
 
@@ -1891,8 +1914,8 @@ export function useGeminiLiveVoice(opts: UseGeminiLiveVoiceOptions) {
       error?: string;
     };
 
-    if (!res.ok || !data.ok || !data.answerSdp) {
-      closeWebRtcPeer(false);
+    if (!res.ok || !data.ok || !data.answerSdp || connectGenerationRef.current !== myGen) {
+      abortLocalPc();
       return false;
     }
 
@@ -1901,6 +1924,10 @@ export function useGeminiLiveVoice(opts: UseGeminiLiveVoiceOptions) {
     if (data.model) setActiveModel(data.model);
 
     await pc.setRemoteDescription({ type: "answer", sdp: data.answerSdp });
+    if (connectGenerationRef.current !== myGen) {
+      abortLocalPc();
+      return false;
+    }
 
     // Wait up to 5.5s for `"events"` RTCDataChannel to reach `open`
     const opened = await Promise.race<boolean>([
@@ -1908,8 +1935,8 @@ export function useGeminiLiveVoice(opts: UseGeminiLiveVoiceOptions) {
       new Promise<boolean>((resolve) => window.setTimeout(() => resolve(false), 5500)),
     ]);
 
-    if (!opened || !getActiveWebRtcChannel()) {
-      closeWebRtcPeer(false);
+    if (connectGenerationRef.current !== myGen || !opened || !getActiveWebRtcChannel()) {
+      abortLocalPc();
       return false;
     }
 
@@ -2207,6 +2234,7 @@ export function useGeminiLiveVoice(opts: UseGeminiLiveVoiceOptions) {
     }
 
     connectingRef.current = true;
+    const myGen = ++connectGenerationRef.current;
     isMutedRef.current = false;
     setIsMuted(false);
     setError(null);
@@ -2218,14 +2246,14 @@ export function useGeminiLiveVoice(opts: UseGeminiLiveVoiceOptions) {
       // Primary Task 10D transport: Full-Duplex WebRTC via Live Interactions API
       let webrtcOk = false;
       try {
-        webrtcOk = await connectViaWebRtc();
+        webrtcOk = await connectViaWebRtc(myGen);
       } catch {
         webrtcOk = false;
       }
       if (webrtcOk) {
         return;
       }
-      if (!connectingRef.current) {
+      if (!connectingRef.current || connectGenerationRef.current !== myGen) {
         return;
       }
       // Automatic seamless fallback to legacy WebSocket if WebRTC is blocked
