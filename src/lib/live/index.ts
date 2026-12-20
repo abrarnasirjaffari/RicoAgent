@@ -23,3 +23,4 @@ export * from "./computer-use-agent";
 export * from "./visual-desktop-agent";
 export * from "./task-hub";
 export * from "./streaming-planner";
+export * from "./video-intelligence";

@@ -216,6 +216,7 @@ export async function POST(req: NextRequest) {
       }
       if (attempt.error) {
         lastError = attempt.error;
+        console.warn(`[rico/webrtc] ${candidateModel} signaling failed:`, attempt.error);
       }
     }
 

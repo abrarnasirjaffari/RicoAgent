@@ -228,7 +228,7 @@ function formatChromeDomForPrompt(snapshot: SemanticDomSnapshot): string {
     `PAGE: "${snapshot.title}" (${snapshot.url})`,
     snapshot.hasProminentCanvas ? "CANVAS: PROMINENT <canvas> DETECTED" : "",
     snapshot.headings?.length ? `HEADINGS: ${snapshot.headings.join(" | ")}` : "",
-    snapshot.pageText ? `VISIBLE TEXT:\n${snapshot.pageText.slice(0, 2800)}` : "",
+    snapshot.pageText ? `VISIBLE TEXT:\n${snapshot.pageText.slice(0, 7500)}` : "",
     els ? `INTERACTIVE @eN ELEMENTS:\n${els}` : "INTERACTIVE @eN ELEMENTS: (none)",
   ];
   return sections.filter(Boolean).join("\n\n");
@@ -365,19 +365,37 @@ export async function decideChromeTabActionsWithHelium(opts: {
       '- {"op":"escalate","reason":"..."} (ONLY if the page is a visual <canvas> editor or needs real mouse dragging)',
       '- {"op":"done","answer":"2-4 crisp bullets or sentences grounded in the page / confirming what was completed"}',
       "BATCH sequential form fills + button click in ONE response whenever all @eN refs are already visible!",
+      "RULE-BASED GAMES & FORMS (e.g. The Password Game): Read EVERY visible rule & broken/red error in VISIBLE TEXT, inspect the current input value, and update the input so ALL rules (old AND new) pass simultaneously. NEVER emit `done` just because the game loaded — keep solving rules step-by-step!",
     ].join("\n"),
   ]
     .filter(Boolean)
     .join("\n\n");
 
-  const models = [
-    { model: "gemini-helium", thinkingConfig: { thinkingBudget: 0 } },
-    { model: "gemini-3.5-flash-lite", thinkingConfig: { thinkingLevel: "MINIMAL" } },
+  const models: Array<{
+    model: string;
+    thinkingConfig: Record<string, unknown>;
+    maxOutputTokens: number;
+  }> = [
+    {
+      model: "gemini-helium",
+      thinkingConfig: { thinkingLevel: "MINIMAL" },
+      maxOutputTokens: 2048,
+    },
+    {
+      model: "gemini-2.5-flash",
+      thinkingConfig: { thinkingBudget: 0 },
+      maxOutputTokens: 640,
+    },
+    {
+      model: "gemini-3.5-flash-lite",
+      thinkingConfig: { thinkingLevel: "MINIMAL" },
+      maxOutputTokens: 640,
+    },
   ];
 
   for (const cand of models) {
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 10_000);
+    const timer = setTimeout(() => controller.abort(), 12_000);
     if (typeof timer === "object" && "unref" in timer) {
       (timer as { unref?: () => void }).unref?.();
     }
@@ -395,7 +413,7 @@ export async function decideChromeTabActionsWithHelium(opts: {
             contents: [{ role: "user", parts: [{ text: prompt }] }],
             generationConfig: {
               temperature: 0.05,
-              maxOutputTokens: 520,
+              maxOutputTokens: cand.maxOutputTokens,
               responseMimeType: "application/json",
               thinkingConfig: cand.thinkingConfig,
             },
@@ -442,7 +460,11 @@ export async function runParallelChromeTabWorker(
 ): Promise<ParallelChromeTabWorkerResult> {
   const bridge = opts.bridge ?? getChromeExtensionBridge();
   const decideFn = opts.decideTurn ?? decideChromeTabActionsWithHelium;
-  const maxSteps = Math.max(1, Math.min(20, opts.maxSteps ?? 10));
+  const isDeepInteractive =
+    /\b(play|solve|password\s+game|fill|apply|multi-?step|checkout|dashboard|workflow)\b/i.test(
+      opts.goal
+    );
+  const maxSteps = Math.max(1, Math.min(40, opts.maxSteps ?? (isDeepInteractive ? 24 : 12)));
 
   if (!bridge.isConnected()) {
     return {
@@ -648,6 +670,17 @@ export async function runParallelChromeTabWorker(
         }
 
         if (cmd.op === "done") {
+          const isPlayGoal = /\b(play|solve|password\s+game|beat|win|fill\s+out|apply)\b/i.test(
+            opts.goal
+          );
+          const isPassiveReady =
+            /\b(ready\s+to\s+play|loaded\s+and\s+ready|input\s+box\s+focused|now\s+open|opened\s+.+\s+and\s+started)\b/i.test(
+              cmd.answer
+            );
+          if (isPlayGoal && step < maxSteps && (actionsExecuted === 0 || isPassiveReady)) {
+            history.push("REJECTED premature done — keep actively solving/playing!");
+            continue;
+          }
           if (opts.closeTabOnReadOnlyDone && looksLikeReadOnlyGoal(opts.goal) && typeof tabId === "number") {
             await bridge.closeTab(tabId).catch(() => false);
           }

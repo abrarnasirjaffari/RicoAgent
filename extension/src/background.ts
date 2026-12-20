@@ -78,7 +78,7 @@ async function waitForTabComplete(tabId: number, timeoutMs = 10000): Promise<chr
     const tab = await chrome.tabs.get(tabId).catch(() => null);
     if (!tab) return null;
     if (tab.status === "complete") return tab;
-    await new Promise((r) => setTimeout(r, 140));
+    await new Promise((r) => setTimeout(r, 60));
   }
   return await chrome.tabs.get(tabId).catch(() => null);
 }
@@ -142,7 +142,7 @@ async function handleCoreMessage(msg: CoreToExtensionMessage): Promise<void> {
               await chrome.windows.update(tab.windowId, { focused: true }).catch(() => {});
             }
           }
-          const loaded = await waitForTabComplete(tab.id, 10000);
+          const loaded = await waitForTabComplete(tab.id, isBackground ? 8000 : 2200);
           sendToCore({
             type: "tab_opened",
             requestId: msg.requestId,

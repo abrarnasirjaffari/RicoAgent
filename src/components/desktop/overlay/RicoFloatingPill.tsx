@@ -180,7 +180,7 @@ export function RicoFloatingPill() {
       const [wins, aw, shot] = await Promise.all([
         osListWindows().catch(() => [] as DesktopWindowInfo[]),
         opts?.knownActive ? Promise.resolve(opts.knownActive) : osGetActiveWindow().catch(() => null),
-        osCaptureScreen({ maxWidth: 960, force: Boolean(opts?.forceFrame) }).catch(() => null),
+        osCaptureScreen({ maxWidth: 1280, force: Boolean(opts?.forceFrame) }).catch(() => null),
       ]);
       const resolvedActive =
         aw ?? (wins.length > 0 ? wins.find((w) => w.is_foreground) ?? wins[0] : null);
@@ -412,14 +412,16 @@ export function RicoFloatingPill() {
     const schedule = () => {
       if (cancelled) return;
       const inBurst =
-        Date.now() - lastToolResultAtRef.current < 4500 ||
+        Date.now() - lastToolResultAtRef.current < 5000 ||
         burstSignalRef.current.micLevel > 0.015 ||
         burstSignalRef.current.activeTasks > 0;
-      const delayMs = inBurst ? 240 : 420;
+      const delayMs = inBurst ? 220 : 380;
       timer = window.setTimeout(async () => {
         if (cancelled) return;
         const now = Date.now();
-        const shouldForceRefresh = now - lastForcedAt >= 2500;
+        // Force fresh frame every ~1s (or immediately while speaking) so Rico ALWAYS sees live screen changes clearly!
+        const shouldForceRefresh =
+          now - lastForcedAt >= (burstSignalRef.current.micLevel > 0.015 ? 450 : 1000);
         if (shouldForceRefresh) lastForcedAt = now;
         await refreshDesktopContext({ forceFrame: shouldForceRefresh });
         schedule();

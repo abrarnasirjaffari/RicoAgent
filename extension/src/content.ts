@@ -117,7 +117,7 @@ function buildSemanticSnapshot(tabId: number): SemanticDomSnapshot {
   const pageText = (document.body?.innerText || "")
     .replace(/\s+/g, " ")
     .trim()
-    .slice(0, 4200);
+    .slice(0, 9000);
 
   return {
     tabId,
@@ -132,7 +132,13 @@ function buildSemanticSnapshot(tabId: number): SemanticDomSnapshot {
   };
 }
 
-function renderHighlight(ref?: string, caption?: string, clear?: boolean): void {
+let highlightClearTimer: ReturnType<typeof setTimeout> | null = null;
+
+function renderHighlight(ref?: string, _caption?: string, clear?: boolean): void {
+  if (highlightClearTimer) {
+    clearTimeout(highlightClearTimer);
+    highlightClearTimer = null;
+  }
   if (clear || !ref) {
     highlightEl?.remove();
     highlightEl = null;
@@ -151,8 +157,8 @@ function renderHighlight(ref?: string, caption?: string, clear?: boolean): void 
       zIndex: "2147483647",
       border: "2px solid #0285FF",
       borderRadius: "8px",
-      background: "rgba(2, 133, 255, 0.08)",
-      transition: "all 120ms ease-out",
+      background: "rgba(2, 133, 255, 0.06)",
+      transition: "all 90ms ease-out",
     });
     document.documentElement.appendChild(highlightEl);
   }
@@ -163,7 +169,13 @@ function renderHighlight(ref?: string, caption?: string, clear?: boolean): void 
     width: `${rect.width + 4}px`,
     height: `${rect.height + 4}px`,
   });
-  highlightEl.textContent = caption ? caption : "";
+  // Never paint text over button labels (keeps vision & screenshots 100% unobstructed)
+  highlightEl.textContent = "";
+  highlightClearTimer = setTimeout(() => {
+    highlightEl?.remove();
+    highlightEl = null;
+    highlightClearTimer = null;
+  }, 220);
 }
 
 function triggerInstantTakeover(trigger: "pointermove" | "mousedown" | "keydown"): void {
@@ -279,8 +291,26 @@ chrome.runtime.onMessage.addListener((message: CoreToExtensionMessage, _sender, 
       if (el.isContentEditable) {
         el.focus({ preventScroll: isBg });
         lastInteractedElement = el;
-        el.textContent = text;
-        el.dispatchEvent(new Event("input", { bubbles: true }));
+        try {
+          const sel = window.getSelection();
+          if (sel) {
+            const range = document.createRange();
+            range.selectNodeContents(el);
+            sel.removeAllRanges();
+            sel.addRange(range);
+          }
+          const inserted =
+            typeof document.execCommand === "function" &&
+            document.execCommand("insertText", false, text);
+          if (!inserted || (el.innerText || "").replace(/\s+$/, "") !== text.replace(/\s+$/, "")) {
+            el.textContent = text;
+          }
+        } catch {
+          el.textContent = text;
+        }
+        el.dispatchEvent(
+          new InputEvent("input", { bubbles: true, data: text, inputType: "insertText" })
+        );
         el.dispatchEvent(new Event("change", { bubbles: true }));
         return true;
       }

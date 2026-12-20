@@ -249,16 +249,19 @@ fn mouse_button_flags(button: &str) -> (
 }
 
 #[cfg(target_os = "windows")]
-fn send_mouse_button(button: &str) {
+fn send_mouse_button(button: &str, is_turbo: bool) {
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEINPUT,
     };
 
     let (down_flag, up_flag, repeat) = mouse_button_flags(button);
 
-    // Brief 16 ms hover settle before pressing down so 60Hz games, HTML5 canvases,
+    // Brief hover settle before pressing down so 60Hz games, HTML5 canvases,
     // Electron apps, and React menus register hover/hit-test before pointerdown!
-    std::thread::sleep(Duration::from_millis(16));
+    let hover_ms = if is_turbo { 4 } else { 14 };
+    let hold_ms = if is_turbo { 8 } else { 22 };
+    let repeat_gap_ms = if is_turbo { 24 } else { 42 };
+    std::thread::sleep(Duration::from_millis(hover_ms));
 
     for i in 0..repeat {
         let down = INPUT {
@@ -288,16 +291,16 @@ fn send_mouse_button(button: &str) {
             },
         };
         unsafe {
-            // Separate down -> 26 ms human tap hold -> up so WebGL/Canvas games (Level Devil,
-            // Poki, Unity, Canva) NEVER drop a 0-microsecond batched click!
+            // Separate down -> brief tap hold -> up so WebGL/Canvas games & React UIs
+            // NEVER drop a 0-microsecond batched click!
             SendInput(&[down], std::mem::size_of::<INPUT>() as i32);
         }
-        std::thread::sleep(Duration::from_millis(26));
+        std::thread::sleep(Duration::from_millis(hold_ms));
         unsafe {
             SendInput(&[up], std::mem::size_of::<INPUT>() as i32);
         }
         if i + 1 < repeat {
-            std::thread::sleep(Duration::from_millis(45));
+            std::thread::sleep(Duration::from_millis(repeat_gap_ms));
         }
     }
 }
@@ -399,9 +402,14 @@ pub fn drive_move_and_click<R: Runtime>(
         );
 
         let speed = safety::get_cursor_speed();
+        let is_turbo = matches!(speed, safety::CursorSpeed::Turbo);
         let steps = speed.move_steps().max(1);
         let total_ms = speed.move_duration_ms();
-        let step_ms = (total_ms / steps as u64).max(6);
+        let step_ms = if total_ms == 0 {
+            0
+        } else {
+            (total_ms / steps as u64).max(6)
+        };
         let overlay_scale = app
             .primary_monitor()
             .ok()
@@ -495,7 +503,9 @@ pub fn drive_move_and_click<R: Runtime>(
                 }),
             );
 
-            std::thread::sleep(Duration::from_millis(step_ms));
+            if step_ms > 0 {
+                std::thread::sleep(Duration::from_millis(step_ms));
+            }
         }
 
         if click {
@@ -518,7 +528,7 @@ pub fn drive_move_and_click<R: Runtime>(
                     "color": "blue"
                 }),
             );
-            send_mouse_button(button);
+            send_mouse_button(button, is_turbo);
         }
 
         let _ = app.emit(

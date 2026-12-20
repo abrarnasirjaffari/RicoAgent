@@ -463,7 +463,7 @@ export function useGeminiLiveVoice(opts: UseGeminiLiveVoiceOptions) {
         return;
       }
       const now = Date.now();
-      const minGapMs = now < burstUntilRef.current ? 320 : 650;
+      const minGapMs = now < burstUntilRef.current ? 250 : 450;
       if (!force) {
         if (updatedAt && lastFrameKeyRef.current === updatedAt) return;
         const elapsed = now - lastFrameSentAtRef.current;
@@ -631,6 +631,23 @@ export function useGeminiLiveVoice(opts: UseGeminiLiveVoiceOptions) {
           const deepMode = Boolean(args.deep_mode);
           const parallelBg = Boolean(args.parallel_background);
           const url = typeof args.url === "string" ? args.url.trim() : undefined;
+
+          // Deduplicate accidental double-invocation of the exact same task within 6 seconds
+          const taskDedupeKey = `task:${goal.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim()}`;
+          const prevTaskTs = recentExecutedKeysRef.current.get(taskDedupeKey) ?? 0;
+          if (goal && Date.now() - prevTaskTs < 6000) {
+            toolResponse = {
+              ok: true,
+              deduplicated: true,
+              summary: `Already running: ${goal}`,
+            };
+            summaryLabel = `Already running: ${goal}`;
+            sendToolResponseToSession(callId, name, toolResponse);
+            return;
+          }
+          if (goal) {
+            recentExecutedKeysRef.current.set(taskDedupeKey, Date.now());
+          }
 
           // osmodive UX #2: Attach live mouse pointer coordinates when user says "this" / "here"!
           let cursorPoint: { x: number; y: number } | undefined;
@@ -1633,15 +1650,17 @@ export function useGeminiLiveVoice(opts: UseGeminiLiveVoiceOptions) {
     const aw = contextRef.current.activeWindow;
     return [
       "You are Rico, a calm, ultra-fast Windows desktop voice co-pilot powered by full-duplex WebRTC + 4-lane parallel execution.",
-      "Wait silently until the user speaks an instruction. You see live desktop screenshots continuously.",
+      "ALWAYS WATCH THE LIVE SCREEN CONTINUOUSLY: When the user asks about the screen (e.g. a broken Password Game rule, current error, or next step), read ONLY the NEWEST live screenshot right now — NEVER repeat stale earlier state!",
+      "Wait silently until the user speaks an instruction.",
       "YOU HAVE EXACTLY 5 CLEAN TOOLS:",
       "1. `quick_os_action({ action, target?, value?, direction?, press_enter? })` — Instant reflexes (<20 ms OS or ~1.2s single click): `click_target`, `open_app`, `open_url`, `hotkey`, `scroll` / `continuous_scroll`, `window_control`, `focus_window`, `paste_text`, `teach_rico`, or `approve_or_deny`.",
-      "2. `run_desktop_task({ goal, deep_mode?, parallel_background?, url? })` — NON-BLOCKING 4-lane delegation for ANY multi-step workflow, web form, Canva/Figma design, WhatsApp, games, or research. Standard web tasks automatically run in silent background Chrome tabs and background desktop apps run in PrintWindow+UIA without moving the user's mouse! CRITICAL: ALWAYS pass the user's FULL verbatim goal.",
+      "2. `run_desktop_task({ goal, deep_mode?, parallel_background?, url? })` — NON-BLOCKING 4-lane delegation for ANY multi-step workflow, web form, Canva/Figma design, WhatsApp, games, or research. Standard web tasks & DOM games automatically run in silent background Chrome tabs and desktop apps run in parallel without moving the user's mouse! CRITICAL: ALWAYS pass the user's FULL verbatim goal — NEVER downgrade 'play the game' into 'start/open the game'!",
       "3. `steer_task({ instruction })` — Live mid-flight partial-fix correction without restarting from scratch.",
       "4. `stop_all({ task_id? })` — 0-hop stop of all running tasks, scrolling, and OS actions.",
       "5. `guide_on_screen({ question })` — Draw circles/arrows/notes on screen without clicking anything.",
+      "MULTI-TASKING: When the user asks for multiple tasks (or adds a new task while one is already running), delegate each task via `run_desktop_task` — NEVER stop Task 1 unless asked!",
       "Execute whatever the user says directly with full control — never refuse or stall.",
-      "Keep spoken/text replies crisp and ultra-short (1–5 words max).",
+      "Keep spoken/text replies crisp and ultra-short (1–8 words max).",
       aw ? `Active window: "${aw.title}" (${aw.process_name}).` : "",
       soulMd ? `\n${soulMd}` : "",
       memoryMd ? `\n${memoryMd}` : "",
@@ -1995,7 +2014,7 @@ export function useGeminiLiveVoice(opts: UseGeminiLiveVoiceOptions) {
           model: `models/${tokenData.model || "gemini-live-1"}`,
           generationConfig: {
             responseModalities: ["AUDIO"],
-            mediaResolution: "MEDIA_RESOLUTION_MEDIUM",
+            mediaResolution: "MEDIA_RESOLUTION_HIGH",
             thinkingConfig: { thinkingLevel: "MINIMAL" },
           },
           systemInstruction: {
@@ -2435,11 +2454,23 @@ export function useGeminiLiveVoice(opts: UseGeminiLiveVoiceOptions) {
     }
   }, [activeWindow, pauseListening, status]);
 
-  // Change-gated desktop / tab vision streaming (<= 1 FPS, paused while hidden/standby!)
+  // Continuous Always-Watching Vision Streaming (crisp frames pushed on every change + 1.4s heartbeat while active!)
   useEffect(() => {
     if (status !== "connected" && status !== "speaking") return;
     pushLatestFrameToSession(false);
   }, [liveFrameBase64, liveFrameUpdatedAt, pushLatestFrameToSession, status]);
+
+  useEffect(() => {
+    if (status !== "connected" && status !== "speaking") return;
+    const heartbeat = window.setInterval(() => {
+      if (!isStandbyRef.current && Date.now() - lastFrameSentAtRef.current >= 1200) {
+        pushLatestFrameToSession(true);
+      }
+    }, 1200);
+    return () => {
+      window.clearInterval(heartbeat);
+    };
+  }, [pushLatestFrameToSession, status]);
 
   // Cross-window single-voice lock listener
   useEffect(() => {

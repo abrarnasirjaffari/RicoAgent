@@ -56,8 +56,8 @@ impl CursorSpeed {
         match self {
             Self::Deliberate => 520,
             Self::Balanced => 240,
-            Self::Fast => 110,
-            Self::Turbo => 24,
+            Self::Fast => 90,
+            Self::Turbo => 0,
         }
     }
 
@@ -66,8 +66,8 @@ impl CursorSpeed {
         match self {
             Self::Deliberate => 28,
             Self::Balanced => 16,
-            Self::Fast => 9,
-            Self::Turbo => 2,
+            Self::Fast => 7,
+            Self::Turbo => 1,
         }
     }
 }

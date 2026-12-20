@@ -161,9 +161,29 @@ export function resolveWebUrlFromGoal(
   if (urlMatch) return urlMatch[0].replace(/[.,;!?)]+$/, "");
 
   const domainMatch = goal.match(
-    /\b([a-z0-9-]+(?:\.[a-z0-9-]+)*\.(?:com|io|ai|dev|org|net|app|co|tech|gov|edu)(?:\/[^\s"'<>]*)?)\b/i
+    /\b([a-z0-9-]+(?:\.[a-z0-9-]+)*\.(?:com|io|ai|dev|org|net|app|co|tech|gov|edu|fun)(?:\/[^\s"'<>]*)?)\b/i
   );
-  if (domainMatch) return `https://${domainMatch[1].replace(/[.,;!?)]+$/, "")}`;
+  if (domainMatch) {
+    const rawDomain = domainMatch[1].replace(/[.,;!?)]+$/, "");
+    // Fix common voice transcription slip ("needle.fun" -> "neal.fun")
+    const fixedDomain = /^needle\.fun\b/i.test(rawDomain)
+      ? rawDomain.replace(/^needle\.fun/i, "neal.fun")
+      : rawDomain;
+    if (/^neal\.fun\/?$/i.test(fixedDomain)) {
+      if (/\bpassword\s+game\b/i.test(goal)) return "https://neal.fun/password-game/";
+      if (/\b(?:captcha|recaptcha|not\s+a\s+robot)\b/i.test(goal)) {
+        return "https://neal.fun/not-a-robot/";
+      }
+    }
+    return `https://${fixedDomain}`;
+  }
+
+  if (/\bpassword\s+game\b/i.test(goal)) {
+    return "https://neal.fun/password-game/";
+  }
+  if (/\b(?:not\s+a\s+robot|captcha\s+game|recaptcha\s+game)\b/i.test(goal)) {
+    return "https://neal.fun/not-a-robot/";
+  }
 
   if (allowKnownAppNames && !PURE_BRAND_RESEARCH_QUESTION_RE.test(goal.trim())) {
     for (const dest of DOM_FRIENDLY_WEB_DESTINATIONS) {
@@ -303,7 +323,23 @@ export function decideTaskLane(opts: {
     };
   }
 
-  // 5. Reserve Main Screen strictly for `<canvas>`, games, video playback, & visual drags
+  // 5. Reserve Main Screen strictly for `<canvas>`, visual games, video playback, & visual drags.
+  //    Smart multi-tasking exception: `The Password Game` (neal.fun/password-game/) is 100% pure
+  //    HTML DOM (`contenteditable` + text rules) — when the Main Screen is already busy AND Chrome
+  //    Extension is connected, run it IN PARALLEL on a background Chrome tab (`chrome_tab` lane)!
+  const isDomPlayablePasswordGame =
+    /\bpassword\s+game\b|neal\.fun\/password-game/i.test(`${goal} ${opts.explicitUrl || ""}`);
+  if (isDomPlayablePasswordGame && opts.extensionConnected) {
+    return {
+      lane: "chrome_tab",
+      kind: "chrome_tab",
+      reason:
+        "Auto-routed pure-DOM Password Game to parallel background Chrome tab (keeps Main Screen & mouse 100% free)!",
+      resolvedUrl: "https://neal.fun/password-game/",
+      keepsMouseFree: true,
+    };
+  }
+
   if (isCanvasOrVisualScreenGoal(goal, opts.explicitUrl)) {
     return {
       lane: "screen",
@@ -351,9 +387,14 @@ export function decideTaskLane(opts: {
     };
   }
 
-  // 8. If Screen is busy and this is a parallelizable web lookup / research / draft,
+  // 8. If Screen is busy and this is a parallelizable web lookup / research / draft
+  //    (and NOT an explicit native desktop app like Calculator/Notepad/Excel!),
   //    run immediately in parallel on the silent `background` lane!
-  if (opts.screenBusy && classifySteeringVsNewTask(goal, true) === "parallel_bg") {
+  if (
+    opts.screenBusy &&
+    !appHint &&
+    classifySteeringVsNewTask(goal, true) === "parallel_bg"
+  ) {
     const isWeb = looksLikeWebLookupGoal(goal, opts.explicitUrl);
     return {
       lane: "background",

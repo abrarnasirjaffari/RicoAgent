@@ -348,9 +348,13 @@ export function parseStreamCommandLine(rawLine: string): ParsedCommandLine | nul
   if (verb === "open" || verb === "launch") {
     const target = extractQuotedString(rest);
     if (!target) return null;
+    const isExecutableOrLocalFile = /\.(?:exe|lnk|bat|cmd|msi|app|sh|ps1|txt|pdf|docx?|xlsx?)$/i.test(
+      target
+    );
     const isUrl =
-      /^https?:\/\//i.test(target) ||
-      /^[a-z0-9-]+(?:\.[a-z0-9-]+)+(?:\/\S*)?$/i.test(target);
+      !isExecutableOrLocalFile &&
+      (/^https?:\/\//i.test(target) ||
+        /^[a-z0-9-]+(?:\.[a-z0-9-]+)+(?:\/\S*)?$/i.test(target));
     if (isUrl) {
       const url = /^https?:\/\//i.test(target) ? target : `https://${target}`;
       return {

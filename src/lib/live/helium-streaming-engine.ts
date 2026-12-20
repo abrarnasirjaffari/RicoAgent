@@ -88,7 +88,8 @@ import type { VisualLoopStep, VisualTaskResult } from "./visual-desktop-agent";
  */
 
 export const HELIUM_STREAMING_MODEL = "gemini-helium";
-export const HELIUM_FALLBACK_MODEL = "gemini-4-hydrogen";
+export const HELIUM_FALLBACK_MODEL = "gemini-2.5-flash";
+export const HELIUM_FALLBACK_LITE_MODEL = "gemini-3.5-flash-lite";
 
 export interface HeliumScreenFrame {
   ok: boolean;
@@ -347,7 +348,7 @@ function buildHeliumStreamingSystemPrompt(opts: {
     "Respond ONLY with plain-text action commands, ONE command per line (no markdown, no JSON, no prose, no code fences).",
     "Coordinates use a 0..1000 normalized scale over the FULL screenshot (X=left→right, Y=top→bottom).",
     "",
-    "COMMAND GRAMMAR (emit 1 to 6 sequential lines per turn whenever safe!):",
+    "COMMAND GRAMMAR (emit 1 to 10 sequential lines per turn whenever safe!):",
     '  clickbox YMIN XMIN YMAX XMAX ["label"]   (preferred visual click — dead-center of tight bounding box!)',
     '  doublebox YMIN XMIN YMAX XMAX ["label"]  (double-click)',
     '  triplebox YMIN XMIN YMAX XMAX ["label"]  (triple-click to select whole text/cell)',
@@ -368,14 +369,15 @@ function buildHeliumStreamingSystemPrompt(opts: {
     '  done "crisp 1-sentence result"           (ONLY emit when the ENTIRE user goal is visibly 100% finished!)',
     "",
     "SPEED & ACCURACY RULES:",
-    "1. BATCH OBVIOUS SEQUENCES IN ONE TURN (up to 6 lines): e.g. click an input box + press Ctrl+A + paste \"text\" + press Enter in ONE turn! Stop batching before a navigation or modal that changes the layout.",
-    "2. PREFER EXACT REFS: When CHROME DOM (`@eN`) or WINDOWS UIA (`#N`) lists the exact target control, use `@eN` or `#N` directly — zero pixel guessing!",
-    "3. COMPLETE THE ENTIRE GOAL: Never stop after just opening an app, clicking a thumbnail, or finishing 1 of 5 sub-steps. Keep working turn-by-turn until EVERY requested edit, message, calculation, or save is visibly verified on screen!",
-    "4. PARTIAL-FIX STEERING: If USER MID-TASK STEERING arrives, keep everything already correct on screen and fix ONLY the redirected part — do not restart from scratch!",
-    "5. USE ASYNC STRATEGIST BRIEF: If an `[ASYNC STRATEGIST BRIEF]` is provided with exact numbers/formulas/plan, trust its calculations and execute them immediately!",
+    "1. BATCH OBVIOUS SEQUENCES IN ONE TURN (up to 10 lines): e.g. click ALL matching grid/CAPTCHA squares + Verify in ONE turn, or click an input + Ctrl+A + paste \"text\" + Enter in ONE turn! NEVER emit standalone `wait` after clicking tiles or buttons (Rico already settles the screen automatically!).",
+    "2. PREFER EXACT REFS & CLEAN TABS: When CHROME DOM (`@eN`) or WINDOWS UIA (`#N`) lists the exact target control, use `@eN` or `#N` directly — zero pixel guessing! When opening a different website, ALWAYS use `open \"https://...\"` (NOT Ctrl+L) so you never overwrite the user's open tab!",
+    "3. COMPLETE THE ENTIRE GOAL: Never stop after just opening an app, loading a game, focusing an input, or finishing 1 of 5 sub-steps. NEVER emit `done` saying 'ready to play' or 'loaded' — ACTUALLY PLAY, SOLVE, CREATE, or COMPLETE every step until genuinely finished!",
+    "4. READ FULL PAGE TEXT & FIX BROKEN RULES: When CHROME PAGE TEXT is provided (e.g. The Password Game, forms, errors), read EVERY visible rule/error carefully — fix ANY broken/red earlier rule immediately (digit sum, Roman numerals, sponsor, month, etc.) while satisfying the newest rule!",
+    "5. PARTIAL-FIX STEERING: If USER MID-TASK STEERING arrives, keep everything already correct on screen and fix ONLY the redirected part — do not restart from scratch!",
+    "6. USE ASYNC STRATEGIST BRIEF: If an `[ASYNC STRATEGIST BRIEF]` is provided with exact numbers/formulas/plan, trust its calculations and execute them immediately!",
     LIVE_GUARDRAILS_ENABLED
-      ? '6. SAFETY: Never autonomously click final payment/checkout/delete-account buttons or type real passwords/cards. Note: browser games like "The Password Game" on neal.fun are harmless games — play them freely!'
-      : "6. FULL DIRECT CONTROL: Execute whatever the user asked end-to-end without refusing or stalling.",
+      ? '7. SAFETY: Never autonomously click final payment/checkout/delete-account buttons or type real passwords/cards. Note: browser games like "The Password Game" on neal.fun are harmless games — play them freely!'
+      : "7. FULL DIRECT CONTROL: Execute whatever the user asked end-to-end without refusing or stalling.",
   ];
 
   if (opts.executionMode === "background") {
@@ -467,44 +469,60 @@ export async function* streamHeliumCommandLines(opts: {
   };
   const contents = buildSlidingTwoFrameHistory(
     [...opts.history, currentUserTurn],
-    12,
-    2
+    10,
+    1
   );
 
+  // Keep `gemini-helium` as the accurate primary visual driver (with `maxOutputTokens: 2048`
+  // so it never silently hits MAX_TOKENS) and `gemini-2.5-flash` (`thinkingBudget: 0`, ~1.0s)
+  // as the instant watchdog failover if `gemini-helium` ever spikes past 5.5s!
   const candidates: Array<{
     model: string;
-    thinkingLevel: "MINIMAL" | "LOW";
+    thinkingConfig: Record<string, unknown>;
     maxOutputTokens: number;
   }> = [
     {
       model: HELIUM_STREAMING_MODEL,
-      thinkingLevel: opts.thinkingLevel,
-      maxOutputTokens: opts.thinkingLevel === "LOW" ? 600 : 380,
+      thinkingConfig: { thinkingLevel: opts.thinkingLevel },
+      maxOutputTokens: 2048,
     },
     {
       model: HELIUM_FALLBACK_MODEL,
-      thinkingLevel: "LOW",
-      maxOutputTokens: 600,
+      thinkingConfig: { thinkingBudget: 0 },
+      maxOutputTokens: 512,
+    },
+    {
+      model: HELIUM_FALLBACK_LITE_MODEL,
+      thinkingConfig: { thinkingLevel: "MINIMAL" },
+      maxOutputTokens: 512,
     },
   ];
 
   for (const candidate of candidates) {
     const t0 = Date.now();
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 16000);
+    // 5.2s TTFT watchdog on fast MINIMAL turns (9.5s on LOW deep-inspection turns) so a rare spike never freezes for 14s!
+    const ttftWatchdogMs =
+      candidate.model === HELIUM_STREAMING_MODEL
+        ? opts.thinkingLevel === "LOW"
+          ? 9500
+          : 5200
+        : 10000;
+    const timer = setTimeout(() => controller.abort(), 14000);
+    const ttftTimer = setTimeout(() => {
+      if (yielded === 0) controller.abort();
+    }, ttftWatchdogMs);
     if (typeof timer === "object" && "unref" in timer) {
       (timer as { unref?: () => void }).unref?.();
+    }
+    if (typeof ttftTimer === "object" && "unref" in ttftTimer) {
+      (ttftTimer as { unref?: () => void }).unref?.();
     }
     let yielded = 0;
     let ttftMs = 0;
     const rawLines: string[] = [];
 
     try {
-      const thinkingConfig =
-        candidate.model === HELIUM_STREAMING_MODEL && candidate.thinkingLevel === "MINIMAL"
-          ? { thinkingBudget: 0 }
-          : { thinkingLevel: candidate.thinkingLevel };
-
       const res = await fetch(
         `https://generativelanguage.googleapis.com/v1beta/models/${candidate.model}:streamGenerateContent?alt=sse`,
         {
@@ -523,7 +541,7 @@ export async function* streamHeliumCommandLines(opts: {
               temperature: 0.05,
               maxOutputTokens: candidate.maxOutputTokens,
               mediaResolution: opts.mediaResolution,
-              thinkingConfig,
+              thinkingConfig: candidate.thinkingConfig,
             },
           }),
         }
@@ -623,6 +641,7 @@ export async function* streamHeliumCommandLines(opts: {
       continue;
     } finally {
       clearTimeout(timer);
+      clearTimeout(ttftTimer);
     }
   }
 
@@ -1200,6 +1219,8 @@ export async function executeHeliumStreamAction(
     if (ext.isConnected()) {
       try {
         const tab = await ext.openTab(action.url, true);
+        // Immediately bring Chrome to foreground (2 ms) so Turn 2 never wastes a turn focusing Chrome!
+        await focusOsWindowViaBridge({ title: "Google Chrome" }).catch(() => false);
         return {
           ok: true,
           summary: `Opened ${tab.url} in real Chrome`,
@@ -1500,6 +1521,8 @@ export async function runHeliumStreamingTask(
   let zoomRecoveries = 0;
   let roiAborts = 0;
   let consecutiveNoChange = 0;
+  let lastVerifyPageSig = "";
+  let consecutiveFailedSubmits = 0;
   let pendingZoomFrame: {
     base64: string;
     box: { ymin: number; xmin: number; ymax: number; xmax: number };
@@ -1570,11 +1593,13 @@ export async function runHeliumStreamingTask(
     }
 
     // Gather pre-attached hybrid controls (Chrome `@eN` DOM, Windows UIA `#N`, Window Geometry) in parallel!
+    const needsWindowList =
+      turn === 1 || /\b(window|left|right|behind|switch|close\s+the\s+app|minimize|maximize)\b/i.test(opts.goal);
     const targetUiaHwnd = boundHwnd ?? currentFrame.activeHwnd;
     const [openWindows, chromeDom, windowsUia] = await Promise.all([
       opts.getOpenWindows
         ? opts.getOpenWindows().catch(() => [])
-        : !opts.executeAction && !isBgWindow
+        : !opts.executeAction && !isBgWindow && needsWindowList
           ? listOsWindowsViaBridge().catch(() => [])
           : Promise.resolve([]),
       isBgWindow
@@ -1667,8 +1692,18 @@ export async function runHeliumStreamingTask(
       contextSections.push(formatWindowGeometryForPrompt(openWindows));
     }
 
-    if (chromeDom && chromeDom.elements?.length) {
-      contextSections.push(formatHybridDomForPrompt(chromeDom, 48));
+    if (chromeDom) {
+      if (chromeDom.pageText?.trim()) {
+        const headingLine = chromeDom.headings?.length
+          ? `HEADINGS: ${chromeDom.headings.slice(0, 8).join(" | ")}\n`
+          : "";
+        contextSections.push(
+          `CHROME PAGE TEXT (${chromeDom.url || "active tab"}):\n${headingLine}${chromeDom.pageText.slice(0, 4500)}`
+        );
+      }
+      if (chromeDom.elements?.length) {
+        contextSections.push(formatHybridDomForPrompt(chromeDom, 48));
+      }
     }
 
     if (windowsUia && windowsUia.ok && windowsUia.elements?.length) {
@@ -1722,8 +1757,16 @@ export async function runHeliumStreamingTask(
 
     const userContext = contextSections.filter(Boolean).join("\n\n");
     const turnThinking: "MINIMAL" | "LOW" =
-      activeZoom || consecutiveNoChange >= 1 || opts.thinkingLevel === "low" ? "LOW" : "MINIMAL";
-    const turnMediaRes = activeZoom ? "MEDIA_RESOLUTION_HIGH" : "MEDIA_RESOLUTION_MEDIUM";
+      activeZoom ||
+      consecutiveNoChange >= 1 ||
+      consecutiveFailedSubmits >= 1 ||
+      opts.thinkingLevel === "low"
+        ? "LOW"
+        : "MINIMAL";
+    const turnMediaRes =
+      activeZoom || consecutiveFailedSubmits >= 1
+        ? "MEDIA_RESOLUTION_HIGH"
+        : "MEDIA_RESOLUTION_MEDIUM";
 
     // Stream `gemini-helium` commands line-by-line & execute Action 1 the exact ms `\n` arrives!
     const modelStart = Date.now();
@@ -1743,7 +1786,7 @@ export async function runHeliumStreamingTask(
     let firstLineArrivalMs = 0;
     let actionMsTotal = 0;
     let batchCount = 0;
-    const MAX_ACTIONS_PER_TURN = 6;
+    const MAX_ACTIONS_PER_TURN = 12;
 
     const gen = streamFn({
       systemPrompt,
@@ -1952,28 +1995,30 @@ export async function runHeliumStreamingTask(
       ],
     });
 
-    // Save Flight Recorder turn
-    await recorder.recordTurn(
-      {
-        turn,
-        timestamp: new Date().toISOString(),
-        interactionId: null,
-        model: modelUsed,
-        thinkingLevel: turnThinking.toLowerCase(),
-        escalatedToDeep: Boolean(strategistBriefInjected) || undefined,
-        captureMs: currentFrame.captureMs,
-        modelMs,
-        actionMs: actionMsTotal,
-        totalTurnMs: Date.now() - turnStart,
-        screenWidth: currentFrame.screenWidth,
-        screenHeight: currentFrame.screenHeight,
-        activeWindow: currentFrame.activeWindow,
-        steeringNotes: newSteering.length ? newSteering : undefined,
-        actions: recordedActions,
-        modelText: streamDoneSummary || executedCmdRawLines.join(" ; "),
-      },
-      { base64: currentFrame.base64, mimeType: currentFrame.mimeType }
-    );
+    // Save Flight Recorder turn asynchronously so disk I/O never stalls the next turn
+    void recorder
+      .recordTurn(
+        {
+          turn,
+          timestamp: new Date().toISOString(),
+          interactionId: null,
+          model: modelUsed,
+          thinkingLevel: turnThinking.toLowerCase(),
+          escalatedToDeep: Boolean(strategistBriefInjected) || undefined,
+          captureMs: currentFrame.captureMs,
+          modelMs,
+          actionMs: actionMsTotal,
+          totalTurnMs: Date.now() - turnStart,
+          screenWidth: currentFrame.screenWidth,
+          screenHeight: currentFrame.screenHeight,
+          activeWindow: currentFrame.activeWindow,
+          steeringNotes: newSteering.length ? newSteering : undefined,
+          actions: recordedActions,
+          modelText: streamDoneSummary || executedCmdRawLines.join(" ; "),
+        },
+        { base64: currentFrame.base64, mimeType: currentFrame.mimeType }
+      )
+      .catch(() => {});
 
     if (blockedSafetyReason) {
       return finishAndRemember("blocked_safety", blockedSafetyReason, {
@@ -1987,7 +2032,34 @@ export async function runHeliumStreamingTask(
       return finishAndRemember("stopped", stoppedReason);
     }
 
-    // Handle model's explicit `done` (after executing any batched actions emitted before `done`!)
+    // Handle model's explicit `done` (with hard anti-premature-done guard so games/multi-step
+    // workflows NEVER quit right after opening a page or saying "ready to play"!)
+    if (streamDoneSummary !== null) {
+      const isPlayOrBuildGoal =
+        /\b(play|solve|beat|win|password\s+game|captcha|recaptcha|not\s+a\s+robot|2048|wordle|chess|ludo|create|design|build|make\s+a|write|compose|fill\s+out|apply)\b/i.test(
+          opts.goal
+        );
+      const isPassiveOpenOnlySummary =
+        /\b(ready\s+to\s+play|loaded\s+and\s+ready|input\s+box\s+focused|is\s+now\s+open|opened\s+.+\s+and\s+(?:started|loaded|ready)|now\s+loaded|waiting\s+for\s+you)\b/i.test(
+          streamDoneSummary
+        );
+      const hasInteractiveActions = steps.some(
+        (s) => s.action !== "open_url" && s.action !== "launch" && s.action !== "wait"
+      ) || recordedActions.some(
+        (a) => a.name !== "open_url" && a.name !== "launch" && a.name !== "wait"
+      );
+
+      if (
+        isPlayOrBuildGoal &&
+        turn < maxSteps &&
+        (totalActionsExecuted === 0 || !hasInteractiveActions || isPassiveOpenOnlySummary)
+      ) {
+        pendingSidekickAlert =
+          `DO NOT STOP YET: You emitted done ("${streamDoneSummary.slice(0, 80)}") before completing the goal! You only opened/focused the page. Now ACTUALLY EXECUTE / PLAY / SOLVE the next steps right on screen!`;
+        streamDoneSummary = null;
+      }
+    }
+
     if (streamDoneSummary !== null) {
       const loopStep: VisualLoopStep = {
         step: turn,
@@ -2017,9 +2089,9 @@ export async function runHeliumStreamingTask(
         );
         await waitForOsSettleViaBridge({
           prevHash: currentFrame.hash,
-          minWaitMs: hadNav ? 30 : 15,
-          maxWaitMs: hadNav ? 550 : 140,
-          settleMs: 35,
+          minWaitMs: hadNav ? 25 : 10,
+          maxWaitMs: hadNav ? 450 : 85,
+          settleMs: 20,
         }).catch(() => null);
       }
     }
@@ -2124,6 +2196,52 @@ export async function runHeliumStreamingTask(
           }
         });
       }
+    }
+
+    // Detect whether a Verify / Submit / Check click actually advanced the level/page!
+    const currentPageSig = chromeDom
+      ? `${chromeDom.url}|${(chromeDom.headings || []).join(",")}|${(chromeDom.pageText || "").slice(0, 140)}`
+      : `${currentFrame.activeWindow || ""}|${currentFrame.hash}`;
+    const didClickSubmitOrVerify = recordedActions.some((a) =>
+      /\b(verify|submit|check|continue|next|confirm|skip)\b/i.test(
+        `${a.intent || ""} ${String(a.args?.raw || "")}`
+      )
+    );
+    const didOnlyWait =
+      recordedActions.length > 0 && recordedActions.every((a) => a.name === "wait");
+
+    if (didClickSubmitOrVerify) {
+      // Check post-click Chrome DOM quickly (~8 ms) to see if the level/page ACTUALLY changed!
+      const extNow = getChromeExtensionBridge();
+      const postDom =
+        !isBgWindow && extNow.isConnected()
+          ? await extNow.snapshotDom().catch(() => null)
+          : null;
+      const postPageSig = postDom
+        ? `${postDom.url}|${(postDom.headings || []).join(",")}|${(postDom.pageText || "").slice(0, 140)}`
+        : `${nextFrame.activeWindow || ""}|${nextFrame.hash}`;
+
+      if (postPageSig === currentPageSig || postPageSig === lastVerifyPageSig) {
+        consecutiveFailedSubmits += 1;
+        lastVerifyPageSig = postPageSig;
+        pendingSidekickAlert =
+          `[VERIFY FAILED (attempt #${consecutiveFailedSubmits}) — STILL ON THE EXACT SAME LEVEL/PUZZLE!]: Clicking Verify/Submit did NOT advance the page — your current puzzle answer is STILL WRONG! DO NOT click Verify again yet! Inspect EVERY tile, rotated corner, missed square, or broken rule carefully at HIGH resolution and FIX the wrong ones FIRST!`;
+      } else {
+        // Level/page advanced! Reset straight back to 1.0s Turbo speed!
+        consecutiveFailedSubmits = 0;
+        lastVerifyPageSig = "";
+      }
+    } else if (didOnlyWait) {
+      consecutiveFailedSubmits = Math.max(1, consecutiveFailedSubmits);
+      pendingSidekickAlert =
+        "[DO NOT EMIT STANDALONE wait]: Rico already settles animations automatically! Take concrete click/type actions right now.";
+    } else if (recordedActions.length > 0 && !didClickSubmitOrVerify) {
+      // We just applied a high-res fix turn -> drop back to 1.2s Turbo speed for the next turn!
+      consecutiveFailedSubmits = 0;
+    } else if (lastVerifyPageSig && currentPageSig !== lastVerifyPageSig) {
+      // Page/level moved on -> reset completely!
+      consecutiveFailedSubmits = 0;
+      lastVerifyPageSig = "";
     }
 
     // 1-Miss Auto-Zoom Escalation: on the VERY FIRST missed click or ROI abort, immediately

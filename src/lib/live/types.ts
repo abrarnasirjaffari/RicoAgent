@@ -12,6 +12,27 @@ export type BrowserTargetMode = "auto" | "your-chrome" | "rico-window";
 
 export type ImageResolution = "low" | "medium" | "high" | "ultra_high";
 
+export type VideoMimeType =
+  | "video/mp4"
+  | "video/mpeg"
+  | "video/mpg"
+  | "video/mov"
+  | "video/avi"
+  | "video/x-flv"
+  | "video/webm"
+  | "video/wmv"
+  | "video/3gpp";
+
+export type VideoProcessingMode =
+  | "agentic"
+  | "auto"
+  | "static"
+  | {
+      type: "static";
+      fps?: number;
+      content_layers?: Array<"frames" | "audio" | "transcript">;
+    };
+
 export type DecisionContentBlock =
   | { type: "text"; text: string }
   | {
@@ -20,6 +41,14 @@ export type DecisionContentBlock =
       uri?: string;
       mime_type: "image/jpeg" | "image/png" | "image/webp";
       resolution?: ImageResolution;
+    }
+  | {
+      type: "video";
+      data?: string;
+      uri?: string;
+      mime_type?: VideoMimeType;
+      resolution?: ImageResolution;
+      processing?: VideoProcessingMode;
     }
   | {
       type: "document";

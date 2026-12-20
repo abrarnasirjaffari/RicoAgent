@@ -13,6 +13,8 @@ import { getConfiguredGeminiApiKey } from "./gemini-decision-client";
 import {
   decideTaskLane,
   extractTargetDesktopAppFromGoal,
+  findMatchingOpenWindow,
+  isBackgroundCapableDesktopApp,
   looksLikeWebLookupGoal,
   resolveWebUrlFromGoal,
 } from "./lane-router";
@@ -23,6 +25,7 @@ import {
 } from "./live-brain";
 import { launchLiveChromium } from "./live-session-manager";
 import {
+  launchOsAppViaBridge,
   listOsWindowsViaBridge,
   stopOsEngineViaBridge,
   type OsBridgeWindowInfo,
@@ -45,6 +48,16 @@ import {
   abortRunningVisualTask,
   runVisualDesktopTask,
 } from "./visual-desktop-agent";
+import {
+  analyzeVideoWithHelium,
+  classifyVideoIntelligenceIntent,
+  executeVideoToAction,
+  type AnalyzeVideoOptions,
+  type AnalyzeVideoResult,
+  type VideoIntelligenceIntent,
+  type VideoToActionOptions,
+  type VideoToActionResult,
+} from "./video-intelligence";
 
 export { extractTargetDesktopAppFromGoal };
 
@@ -123,6 +136,8 @@ export interface TaskHubRuntimeDeps {
     shouldAbort: () => boolean;
     onProgress: (msg: string) => void;
   }) => Promise<{ ok: boolean; summary: string; title: string }>;
+  analyzeVideo?: (opts: AnalyzeVideoOptions) => Promise<AnalyzeVideoResult>;
+  runVideoToAction?: (opts: VideoToActionOptions) => Promise<VideoToActionResult>;
 }
 
 interface InternalTask extends ManagedTaskSnapshot {
@@ -130,10 +145,12 @@ interface InternalTask extends ManagedTaskSnapshot {
   windowTitle?: string;
   boundHwnd?: number;
   boundTabId?: number;
+  pendingFocusTabId?: number;
   preferBackgroundWindow?: boolean;
   deepMode?: boolean;
   guideMode?: boolean;
   cursorPoint?: { x: number; y: number };
+  videoIntent?: VideoIntelligenceIntent;
 }
 
 function makeShortTitle(goal: string): string {
@@ -856,6 +873,18 @@ export class RicoMultiTaskHub {
       ext.setControlState("idle");
     }
 
+    // Deduplicate identical active/queued task goals launched within 6s (prevents voice double-spawns)
+    const normGoal = opts.goal.trim().toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
+    const duplicate = this.tasks.find(
+      (t) =>
+        (t.status === "running" || t.status === "queued") &&
+        Date.now() - t.startedAt < 6000 &&
+        t.goal.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim() === normGoal
+    );
+    if (duplicate) {
+      return this.getSnapshot().tasks.find((t) => t.id === duplicate.id)!;
+    }
+
     const hasActiveScreen =
       this.screenQueueRunning ||
       this.tasks.some(
@@ -867,9 +896,15 @@ export class RicoMultiTaskHub {
       resolvedKind = "visual";
     }
 
-    if (
+    const videoIntent = classifyVideoIntelligenceIntent(opts.goal, opts.url);
+    const isVideoIntelTask = videoIntent.mode !== "none" && videoIntent.source !== null;
+
+    if (isVideoIntelTask) {
+      resolvedKind = "background";
+    } else if (
       resolvedKind === "visual" &&
       hasActiveScreen &&
+      !extractTargetDesktopAppFromGoal(opts.goal) &&
       classifySteeringVsNewTask(opts.goal, true) === "parallel_bg" &&
       !this.isExtConnected()
     ) {
@@ -897,9 +932,17 @@ export class RicoMultiTaskHub {
       goal: opts.goal.trim(),
       url: opts.url?.trim() || undefined,
       keepsMouseFree: initialLane !== "screen",
+      routeReason: isVideoIntelTask
+        ? videoIntent.mode === "video_to_action"
+          ? "Video-to-Action: compiling tutorial playbook with gemini-helium agentic zoom"
+          : "Video Intelligence: analyzing video with gemini-helium agentic zoom"
+        : undefined,
       status: initialLane === "background" ? "running" : "queued",
-      stepSummary:
-        initialLane === "background"
+      stepSummary: isVideoIntelTask
+        ? videoIntent.mode === "video_to_action"
+          ? "Watching video & compiling playbook…"
+          : "Analyzing video with agentic zoom…"
+        : initialLane === "background"
           ? "Running in parallel…"
           : "Routing to fastest lane…",
       stepsDone: 0,
@@ -918,6 +961,7 @@ export class RicoMultiTaskHub {
       deepMode: opts.deepMode,
       guideMode: opts.guideMode,
       cursorPoint: opts.cursorPoint,
+      videoIntent: isVideoIntelTask ? videoIntent : undefined,
     };
 
     if (this.tasks.length > 24) {
@@ -932,7 +976,9 @@ export class RicoMultiTaskHub {
     this.persistTask(task);
     this.emit();
 
-    if (initialLane === "background") {
+    if (isVideoIntelTask) {
+      void this.executeVideoIntelligenceTask(task);
+    } else if (initialLane === "background") {
       void this.executeBackgroundTask(task);
     } else {
       void this.dispatchSmartFourLane(task);
@@ -972,6 +1018,23 @@ export class RicoMultiTaskHub {
           t.lane === "screen" &&
           (t.status === "running" || t.status === "queued")
       );
+
+    // True parallel native app multi-tasking: if the Screen lane is busy and the user asks
+    // for a background-capable native app (e.g. Notepad, Calculator, Excel) that isn't open yet,
+    // launch it cleanly & refresh open windows so it binds to `bg_window` in parallel!
+    if (
+      !this.deps.listOpenWindows &&
+      screenBusy &&
+      appHint &&
+      isBackgroundCapableDesktopApp(appHint) &&
+      !findMatchingOpenWindow(openWindows, appHint)
+    ) {
+      const launched = await launchOsAppViaBridge(appHint).catch(() => null);
+      if (launched?.ok) {
+        await new Promise((r) => setTimeout(r, 380));
+        openWindows = await this.listOpenWindows().catch(() => openWindows);
+      }
+    }
 
     const route = decideTaskLane({
       goal: task.goal,
@@ -1215,10 +1278,11 @@ export class RicoMultiTaskHub {
       (res.status === "needs_screen_escalation" || task.retryCount < 1) &&
       task.retryCount < 1
     ) {
-      // Self-healing escalation: bring the already-loaded background tab to front in Chrome
-      // so the Main Screen lane continues from the exact same page with zero lost progress!
-      if (typeof finalTabId === "number" && getChromeExtensionBridge().isConnected()) {
-        await getChromeExtensionBridge().focusTab(finalTabId).catch(() => false);
+      // Self-healing escalation: remember the already-loaded background tab so `drainScreenQueue`
+      // focuses it ONLY when it is actually this task's turn on the Main Screen (NEVER hijacking
+      // Chrome away from another foreground screen task that is still running!).
+      if (typeof finalTabId === "number") {
+        task.pendingFocusTabId = finalTabId;
       }
       task.retryCount += 1;
       task.kind = "visual";
@@ -1236,6 +1300,104 @@ export class RicoMultiTaskHub {
       task.stepSummary = res.summary;
       task.resultSummary = res.summary;
     }
+    task.updatedAt = Date.now();
+    this.persistTask(task);
+    this.emit();
+  }
+
+  private async executeVideoIntelligenceTask(task: InternalTask): Promise<void> {
+    const brain = getUnifiedLiveBrain();
+    const intent = task.videoIntent;
+    if (!intent?.source) {
+      task.status = "error";
+      task.stepSummary = "No video source detected.";
+      task.resultSummary = task.stepSummary;
+      task.updatedAt = Date.now();
+      this.persistTask(task);
+      this.emit();
+      return;
+    }
+
+    try {
+      if (intent.mode === "video_to_action") {
+        const runner = this.deps.runVideoToAction ?? executeVideoToAction;
+        const res = await runner({
+          source: intent.source,
+          userGoal: task.goal,
+          saveAsTaughtSkill: true,
+          executeNow: true,
+          dispatchTask: ({ goal: compiledGoal, url: startUrl }) => {
+            if (task.aborted) {
+              return { taskId: "", lane: "stopped" };
+            }
+            const child = this.startTask({
+              kind: "visual",
+              goal: compiledGoal,
+              url: startUrl,
+            });
+            return { taskId: child.id, lane: child.lane };
+          },
+        });
+
+        task.modelUsed = res.modelUsed;
+        if (task.aborted) {
+          task.status = "stopped";
+          task.stepSummary = "Stopped.";
+          task.resultSummary = "Stopped.";
+        } else if (res.ok && res.playbook) {
+          task.status = "completed";
+          task.stepsDone = res.playbook.steps.length;
+          task.stepSummary = res.dispatchedTaskId
+            ? `Playbook ready (${res.playbook.steps.length} steps) · Executing now`
+            : `Playbook compiled (${res.playbook.steps.length} steps)`;
+          task.resultSummary = `${res.playbook.title}: ${res.playbook.summary}`;
+          brain.recordBackgroundArtifact(
+            `Video Playbook: ${res.playbook.title}`,
+            res.playbook.taughtSkillInstructions
+          );
+        } else {
+          task.status = "error";
+          task.stepSummary = res.error || "Video-to-Action failed.";
+          task.resultSummary = task.stepSummary;
+        }
+      } else {
+        const analyzer = this.deps.analyzeVideo ?? analyzeVideoWithHelium;
+        const res = await analyzer({
+          source: intent.source,
+          prompt: task.goal,
+        });
+
+        task.modelUsed = res.modelUsed;
+        if (task.aborted) {
+          task.status = "stopped";
+          task.stepSummary = "Stopped.";
+          task.resultSummary = "Stopped.";
+        } else if (res.ok) {
+          task.status = "completed";
+          task.stepsDone = Math.max(1, res.moments.length);
+          task.stepSummary = `Analyzed (${res.moments.length} moments · ${res.agenticZoomCalls} zoom passes)`;
+          task.resultSummary = res.answer || res.summary;
+          brain.recordBackgroundArtifact(
+            `Video Analysis: ${res.sourceLabel}`,
+            [
+              res.answer || res.summary,
+              ...res.moments.slice(0, 6).map((m) => `[${m.timestamp}] ${m.title}: ${m.detail}`),
+            ]
+              .filter(Boolean)
+              .join("\n")
+          );
+        } else {
+          task.status = "error";
+          task.stepSummary = res.error || "Video analysis failed.";
+          task.resultSummary = task.stepSummary;
+        }
+      }
+    } catch (err) {
+      task.status = "error";
+      task.stepSummary = err instanceof Error ? err.message : "Video intelligence failed.";
+      task.resultSummary = task.stepSummary;
+    }
+
     task.updatedAt = Date.now();
     this.persistTask(task);
     this.emit();
@@ -1314,6 +1476,14 @@ export class RicoMultiTaskHub {
         next.updatedAt = Date.now();
         this.persistTask(next);
         this.emit();
+
+        if (typeof next.pendingFocusTabId === "number") {
+          const tabToFocus = next.pendingFocusTabId;
+          next.pendingFocusTabId = undefined;
+          if (getChromeExtensionBridge().isConnected()) {
+            await getChromeExtensionBridge().focusTab(tabToFocus).catch(() => false);
+          }
+        }
 
         if (next.kind === "plan") {
           await this.runPlanTask(next);
@@ -1586,7 +1756,7 @@ export class RicoMultiTaskHub {
   }
 }
 
-const TASK_HUB_SINGLETON_VERSION = 103;
+const TASK_HUB_SINGLETON_VERSION = 110;
 
 const globalForTaskHub = globalThis as unknown as {
   __ricoMultiTaskHub?: RicoMultiTaskHub;
