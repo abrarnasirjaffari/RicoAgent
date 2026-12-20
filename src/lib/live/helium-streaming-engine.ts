@@ -1435,14 +1435,12 @@ export async function runHeliumStreamingTask(
       (!isBgWindow && globalHeliumState.__ricoHeliumStreamingAbort) || opts.shouldAbort?.()
     );
 
-  // Warm persistent Rust WS + ensure Chrome Extension WS bridge is listening (live desktop mode only)
+  // Warm persistent Rust WS + clear any stale emergency-stop flag on brand-new user task start!
   if (!opts.executeAction) {
     await ensureOsBridgeWsConnected(180).catch(() => false);
-    if (!isBgWindow) {
-      await resumeOsEngineViaBridge().catch(() => {});
-      if (process.env.RICO_DISABLE_EXT_BRIDGE_AUTOSTART !== "1") {
-        void getChromeExtensionBridge().ensureStarted().catch(() => false);
-      }
+    await resumeOsEngineViaBridge().catch(() => {});
+    if (!isBgWindow && process.env.RICO_DISABLE_EXT_BRIDGE_AUTOSTART !== "1") {
+      void getChromeExtensionBridge().ensureStarted().catch(() => false);
     }
   }
 

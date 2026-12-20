@@ -60,7 +60,7 @@ const PURE_BRAND_RESEARCH_QUESTION_RE =
  * the Main Screen lane (never forced into a headless/DOM-only background tab).
  */
 const CANVAS_OR_GAME_HOSTS_RE =
-  /\b(canva(?:\.com)?|figma(?:\.com)?|excalidraw(?:\.com)?|miro(?:\.com)?|photopea(?:\.com)?|poki(?:\.com)?|neal\.fun|ludoking(?:\.com)?|chess\.com|lichess\.org|nytimes\.com\/games\/wordle|2048|playhop|crazygames|docs\.google\.com|sheets\.google\.com|slides\.google\.com|google\s+(?:docs|sheets|slides))\b/i;
+  /\b(canva(?:\.com)?|figma(?:\.com)?|excalidraw(?:\.com)?|miro(?:\.com)?|photopea(?:\.com)?|poki(?:\.com)?|neal\.fun|ludoking(?:\.com)?|chess\.com|lichess\.org|nytimes\.com\/games\/wordle|2048|playhop|crazygames|docs\.google\.com|sheets\.google\.com|slides\.google\.com|docs\.new|sheets\.new|slides\.new|google\s+(?:docs|sheets|slides))\b/i;
 
 const CANVAS_OR_VISUAL_SCREEN_INTENT_RE =
   /\b(play\s+(?:ludo|chess|2048|wordle|sudoku|tetris|snake|game|the\s+password\s+game)|password\s+game|i'?m\s+not\s+a\s+robot|draw\s+(?:a|an|the|on)|sketch\s+|drag\s+(?:and\s+drop|this|that|the)|create\s+(?:a\s+)?(?:slide|slides|presentation|pitch\s+deck|deck|poster|logo|banner|thumbnail|design)|make\s+(?:a\s+)?(?:slide|slides|presentation|pitch\s+deck|deck|poster|logo|banner|thumbnail|design)|guide\s+me|show\s+me\s+where|circle\s+the|highlight\s+the|on\s+(?:my\s+|the\s+)?screen|click\s+this|type\s+here|minimize\s+(?:the\s+|this\s+)?window|maximize\s+(?:the\s+|this\s+)?window|close\s+the\s+app\s+on\s+the)\b/i;

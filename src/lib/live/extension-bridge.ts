@@ -487,7 +487,7 @@ class ChromeExtensionBridge {
         newTab: background ? true : newTab,
         background,
       },
-      12000
+      18000
     );
     if (!res.ok || typeof res.tabId !== "number") {
       throw new Error(res.error || "Failed to open tab in Chrome");

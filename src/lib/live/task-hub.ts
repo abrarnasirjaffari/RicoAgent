@@ -1756,7 +1756,7 @@ export class RicoMultiTaskHub {
   }
 }
 
-const TASK_HUB_SINGLETON_VERSION = 110;
+const TASK_HUB_SINGLETON_VERSION = 111;
 
 const globalForTaskHub = globalThis as unknown as {
   __ricoMultiTaskHub?: RicoMultiTaskHub;
