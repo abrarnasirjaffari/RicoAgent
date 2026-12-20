@@ -23,6 +23,10 @@ import {
   runComputerUseTask,
 } from "./computer-use-agent";
 import {
+  abortRunningHeliumStreamingTask,
+  runHeliumStreamingTask,
+} from "./helium-streaming-engine";
+import {
   abortRunningVisualTask,
   runVisualDesktopTask,
 } from "./visual-desktop-agent";
@@ -1275,6 +1279,7 @@ class RicoMultiTaskHub {
 
   private async runVisualTask(task: InternalTask): Promise<void> {
     const useLegacy = process.env.RICO_USE_LEGACY_VISUAL_AGENT === "1";
+    const useInteractionsCu = process.env.RICO_USE_COMPUTER_USE_INTERACTIONS === "1";
     for (let attempt = 0; attempt <= 1; attempt++) {
       if (task.aborted) return;
       try {
@@ -1294,23 +1299,41 @@ class RicoMultiTaskHub {
                 this.emit();
               },
             })
-          : await runComputerUseTask({
-              taskId: attempt === 0 ? task.id : `${task.id}_retry${attempt}`,
-              goal: task.goal,
-              maxSteps: task.maxSteps,
-              windowTitle: task.windowTitle,
-              deepMode: task.deepMode,
-              guideMode: task.guideMode,
-              shouldAbort: () => task.aborted,
-              getSteeringNotes: () => task.steeringNotes,
-              onNote: (note) => getLocalTaskBook().addNote(task.id, note),
-              onStep: (step) => {
-                task.stepsDone = step.step;
-                task.stepSummary = "Working…";
-                task.updatedAt = Date.now();
-                this.emit();
-              },
-            });
+          : useInteractionsCu
+            ? await runComputerUseTask({
+                taskId: attempt === 0 ? task.id : `${task.id}_retry${attempt}`,
+                goal: task.goal,
+                maxSteps: task.maxSteps,
+                windowTitle: task.windowTitle,
+                deepMode: task.deepMode,
+                guideMode: task.guideMode,
+                shouldAbort: () => task.aborted,
+                getSteeringNotes: () => task.steeringNotes,
+                onNote: (note) => getLocalTaskBook().addNote(task.id, note),
+                onStep: (step) => {
+                  task.stepsDone = step.step;
+                  task.stepSummary = "Working…";
+                  task.updatedAt = Date.now();
+                  this.emit();
+                },
+              })
+            : await runHeliumStreamingTask({
+                taskId: attempt === 0 ? task.id : `${task.id}_retry${attempt}`,
+                goal: task.goal,
+                maxSteps: task.maxSteps,
+                windowTitle: task.windowTitle,
+                deepMode: task.deepMode,
+                guideMode: task.guideMode,
+                shouldAbort: () => task.aborted,
+                getSteeringNotes: () => task.steeringNotes,
+                onNote: (note) => getLocalTaskBook().addNote(task.id, note),
+                onStep: (step) => {
+                  task.stepsDone = step.step;
+                  task.stepSummary = "Working…";
+                  task.updatedAt = Date.now();
+                  this.emit();
+                },
+              });
 
         if ("traceId" in res) {
           task.traceId = res.traceId;
@@ -1471,6 +1494,7 @@ class RicoMultiTaskHub {
         t.updatedAt = Date.now();
         this.persistTask(t);
         if (t.lane === "screen") {
+          abortRunningHeliumStreamingTask();
           abortRunningComputerUseTask();
           abortRunningVisualTask();
           if (t.kind === "plan") getStreamingPlanner().stop();
@@ -1481,6 +1505,7 @@ class RicoMultiTaskHub {
     }
 
     // Stop ALL tasks
+    abortRunningHeliumStreamingTask();
     abortRunningComputerUseTask();
     abortRunningVisualTask();
     getStreamingPlanner().stop();

@@ -55,6 +55,8 @@ import {
 export type UniversalActionKind =
   | "click"
   | "double_click"
+  | "triple_click"
+  | "middle_click"
   | "right_click"
   | "drag"
   | "scroll"
@@ -99,6 +101,10 @@ export interface UniversalLiveAction {
   press_enter?: boolean;
   /** Vertical scroll delta (negative = down, positive = up). */
   delta_y?: number;
+  /** Optional 4-way scroll direction (`up` | `down` | `left` | `right`). */
+  scroll_direction?: "up" | "down" | "left" | "right";
+  /** Optional wheel-click magnitude for 4-way targeted scroll. */
+  scroll_magnitude?: number;
   /** Wait duration in milliseconds for `wait` (returns early as soon as screen changes!). */
   wait_ms?: number;
   /** When true, wakes up immediately when DXGI screen hash detects a UI/turn change. */

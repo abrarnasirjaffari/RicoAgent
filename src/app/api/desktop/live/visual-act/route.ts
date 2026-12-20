@@ -4,6 +4,10 @@ import {
   runComputerUseTask,
 } from "@/lib/live/computer-use-agent";
 import {
+  abortRunningHeliumStreamingTask,
+  runHeliumStreamingTask,
+} from "@/lib/live/helium-streaming-engine";
+import {
   abortRunningVisualTask,
   clickVisualElementOnScreen,
   locateElementOnDesktopScreen,
@@ -25,7 +29,8 @@ interface VisualActPayload {
   deepMode?: boolean;
   thinkingLevel?: "minimal" | "low";
   guideMode?: boolean;
-  engine?: "helium" | "legacy";
+  cursorPoint?: { x: number; y: number };
+  engine?: "helium_streaming" | "helium" | "computer_use" | "legacy";
 }
 
 export async function POST(req: NextRequest) {
@@ -33,6 +38,7 @@ export async function POST(req: NextRequest) {
     const body = (await req.json()) as VisualActPayload;
 
     if (body.mode === "stop") {
+      abortRunningHeliumStreamingTask();
       abortRunningComputerUseTask();
       abortRunningVisualTask();
       return NextResponse.json({ ok: true, stopped: true });
@@ -79,6 +85,9 @@ export async function POST(req: NextRequest) {
 
       const useLegacy =
         body.engine === "legacy" || process.env.RICO_USE_LEGACY_VISUAL_AGENT === "1";
+      const useInteractionsCu =
+        body.engine === "computer_use" ||
+        process.env.RICO_USE_COMPUTER_USE_INTERACTIONS === "1";
 
       if (body.stream) {
         const encoder = new TextEncoder();
@@ -98,15 +107,26 @@ export async function POST(req: NextRequest) {
                   windowTitle: body.windowTitle,
                   onStep: (step) => send({ type: "step", step }),
                 })
-              : await runComputerUseTask({
-                  goal: body.goal!.trim(),
-                  maxSteps: body.maxSteps,
-                  windowTitle: body.windowTitle,
-                  deepMode: body.deepMode,
-                  thinkingLevel: body.thinkingLevel,
-                  guideMode: body.guideMode,
-                  onStep: (step) => send({ type: "step", step }),
-                });
+              : useInteractionsCu
+                ? await runComputerUseTask({
+                    goal: body.goal!.trim(),
+                    maxSteps: body.maxSteps,
+                    windowTitle: body.windowTitle,
+                    deepMode: body.deepMode,
+                    thinkingLevel: body.thinkingLevel,
+                    guideMode: body.guideMode,
+                    onStep: (step) => send({ type: "step", step }),
+                  })
+                : await runHeliumStreamingTask({
+                    goal: body.goal!.trim(),
+                    maxSteps: body.maxSteps,
+                    windowTitle: body.windowTitle,
+                    deepMode: body.deepMode,
+                    thinkingLevel: body.thinkingLevel,
+                    guideMode: body.guideMode,
+                    cursorPoint: body.cursorPoint,
+                    onStep: (step) => send({ type: "step", step }),
+                  });
             send({ type: "done", result });
             try {
               controller.close();
@@ -130,14 +150,24 @@ export async function POST(req: NextRequest) {
             maxSteps: body.maxSteps,
             windowTitle: body.windowTitle,
           })
-        : await runComputerUseTask({
-            goal: body.goal.trim(),
-            maxSteps: body.maxSteps,
-            windowTitle: body.windowTitle,
-            deepMode: body.deepMode,
-            thinkingLevel: body.thinkingLevel,
-            guideMode: body.guideMode,
-          });
+        : useInteractionsCu
+          ? await runComputerUseTask({
+              goal: body.goal.trim(),
+              maxSteps: body.maxSteps,
+              windowTitle: body.windowTitle,
+              deepMode: body.deepMode,
+              thinkingLevel: body.thinkingLevel,
+              guideMode: body.guideMode,
+            })
+          : await runHeliumStreamingTask({
+              goal: body.goal.trim(),
+              maxSteps: body.maxSteps,
+              windowTitle: body.windowTitle,
+              deepMode: body.deepMode,
+              thinkingLevel: body.thinkingLevel,
+              guideMode: body.guideMode,
+              cursorPoint: body.cursorPoint,
+            });
       return NextResponse.json(result);
     }
 

@@ -66,11 +66,16 @@ export function parseStreamCommandLine(rawLine: string): ParsedCommandLine | nul
   const verb = verbMatch[1].toLowerCase();
   const rest = (verbMatch[2] || "").trim();
 
-  // 0. clickbox YMIN XMIN YMAX XMAX [left|right|double] ["label"]
+  // 0. clickbox / doublebox / triplebox / rightbox YMIN XMIN YMAX XMAX [left|right|double|triple|middle] ["label"]
   // Gemini's native 0-1000 bounding-box format -> 1-pixel dead-center accuracy!
-  if (verb === "clickbox" || verb === "doublebox" || verb === "rightbox") {
+  if (
+    verb === "clickbox" ||
+    verb === "doublebox" ||
+    verb === "triplebox" ||
+    verb === "rightbox"
+  ) {
     const bm = rest.match(
-      /^(\d+(?:\.\d+)?)\s+(\d+(?:\.\d+)?)\s+(\d+(?:\.\d+)?)\s+(\d+(?:\.\d+)?)(?:\s+(left|right|double))?(?:\s+"([^"]*)")?/i
+      /^(\d+(?:\.\d+)?)\s+(\d+(?:\.\d+)?)\s+(\d+(?:\.\d+)?)\s+(\d+(?:\.\d+)?)(?:\s+(left|right|double|triple|middle))?(?:\s+"([^"]*)")?/i
     );
     if (!bm) return null;
     let [ymin, xmin, ymax, xmax] = [
@@ -86,11 +91,15 @@ export function parseStreamCommandLine(rawLine: string): ParsedCommandLine | nul
     if (xmax < xmin) [xmin, xmax] = [xmax, xmin];
     const mod = (bm[5] || "").toLowerCase();
     const op =
-      verb === "doublebox" || mod === "double"
-        ? "double_click"
-        : verb === "rightbox" || mod === "right"
-          ? "right_click"
-          : "click";
+      verb === "triplebox" || mod === "triple"
+        ? "triple_click"
+        : verb === "doublebox" || mod === "double"
+          ? "double_click"
+          : verb === "rightbox" || mod === "right"
+            ? "right_click"
+            : mod === "middle"
+              ? "middle_click"
+              : "click";
     const cx = Math.round((xmin + xmax) / 2);
     const cy = Math.round((ymin + ymax) / 2);
     const label = bm[6]?.trim() || `${op} (${cx}, ${cy})`;
@@ -105,18 +114,32 @@ export function parseStreamCommandLine(rawLine: string): ParsedCommandLine | nul
     };
   }
 
-  // 1. click X Y [left|right|double]  OR  click @eN  OR  click #N / @uN (Windows UIA!)
-  if (verb === "click" || verb === "double" || verb === "double_click" || verb === "right" || verb === "right_click") {
+  // 1. click / double / triple / right / middle X Y  OR  @eN  OR  #N / @uN (Windows UIA!)
+  if (
+    verb === "click" ||
+    verb === "double" ||
+    verb === "double_click" ||
+    verb === "triple" ||
+    verb === "triple_click" ||
+    verb === "middle" ||
+    verb === "middle_click" ||
+    verb === "right" ||
+    verb === "right_click"
+  ) {
+    const resolveClickOp = (mod?: string) => {
+      const m = (mod || "").toLowerCase();
+      if (verb === "triple" || verb === "triple_click" || m === "triple") return "triple_click" as const;
+      if (verb === "double" || verb === "double_click" || m === "double") return "double_click" as const;
+      if (verb === "right" || verb === "right_click" || m === "right") return "right_click" as const;
+      if (verb === "middle" || verb === "middle_click" || m === "middle") return "middle_click" as const;
+      return "click" as const;
+    };
+
     const uiaMatch = rest.match(/^(?:#(\d+)|@u(\d+))\b(?:\s+"([^"]*)")?/i);
     if (uiaMatch) {
       const num = uiaMatch[1] || uiaMatch[2];
       const uiaRef = `@u${num}`;
-      const op =
-        verb === "double" || verb === "double_click"
-          ? "double_click"
-          : verb === "right" || verb === "right_click"
-            ? "right_click"
-            : "click";
+      const op = resolveClickOp();
       return {
         raw: cleaned,
         normalizedKey: `${op}:#${num}`,
@@ -131,12 +154,7 @@ export function parseStreamCommandLine(rawLine: string): ParsedCommandLine | nul
     const refMatch = rest.match(/^(@?e\d+)\b(?:\s+"([^"]*)")?/i);
     if (refMatch) {
       const ref = refMatch[1].startsWith("@") ? refMatch[1] : `@${refMatch[1]}`;
-      const op =
-        verb === "double" || verb === "double_click"
-          ? "double_click"
-          : verb === "right" || verb === "right_click"
-            ? "right_click"
-            : "click";
+      const op = resolveClickOp();
       return {
         raw: cleaned,
         normalizedKey: `${op}:${ref}`,
@@ -149,7 +167,7 @@ export function parseStreamCommandLine(rawLine: string): ParsedCommandLine | nul
     }
 
     const coordMatch = rest.match(
-      /^(\d+(?:\.\d+)?)\s+(\d+(?:\.\d+)?)(?:\s+(left|right|double))?(?:\s+"([^"]*)")?/i
+      /^(\d+(?:\.\d+)?)\s+(\d+(?:\.\d+)?)(?:\s+(left|right|double|triple|middle))?(?:\s+"([^"]*)")?/i
     );
     if (!coordMatch) return null;
     const x = Number(coordMatch[1]);
@@ -157,13 +175,7 @@ export function parseStreamCommandLine(rawLine: string): ParsedCommandLine | nul
     if (!Number.isFinite(x) || !Number.isFinite(y) || x < 0 || x > 1000 || y < 0 || y > 1000) {
       return null;
     }
-    const mod = (coordMatch[3] || "").toLowerCase();
-    const op =
-      verb === "double" || verb === "double_click" || mod === "double"
-        ? "double_click"
-        : verb === "right" || verb === "right_click" || mod === "right"
-          ? "right_click"
-          : "click";
+    const op = resolveClickOp(coordMatch[3]);
     const label = coordMatch[4]?.trim() || `${op} (${Math.round(x)}, ${Math.round(y)})`;
     return {
       raw: cleaned,
@@ -270,16 +282,52 @@ export function parseStreamCommandLine(rawLine: string): ParsedCommandLine | nul
     };
   }
 
-  // 5. scroll [X Y] [DX] DY   OR  scroll down/up [N]
+  // 5. scroll [X Y] (up|down|left|right) [MAG]  OR  scroll down/up/left/right [N]  OR  scroll X Y DX DY
   if (verb === "scroll") {
-    const dirMatch = rest.match(/^(down|up)(?:\s+(\d+))?$/i);
-    if (dirMatch) {
-      const mag = Math.max(120, Math.min(1200, Number(dirMatch[2]) || 420));
-      const delta = dirMatch[1].toLowerCase() === "down" ? -mag : mag;
+    const targetedDir = rest.match(
+      /^(\d+(?:\.\d+)?)\s+(\d+(?:\.\d+)?)\s+(up|down|left|right)(?:\s+(\d+))?$/i
+    );
+    if (targetedDir) {
+      const sx = clampNorm(Number(targetedDir[1]));
+      const sy = clampNorm(Number(targetedDir[2]));
+      const dir = targetedDir[3].toLowerCase() as "up" | "down" | "left" | "right";
+      const mag = Math.max(1, Math.min(20, Number(targetedDir[4]) || 5));
+      const delta = dir === "down" ? -mag * 120 : dir === "up" ? mag * 120 : 0;
       return {
         raw: cleaned,
-        normalizedKey: `scroll:${delta > 0 ? "up" : "down"}`,
-        action: { action: "scroll", delta_y: delta, label: `scroll ${dirMatch[1].toLowerCase()}` },
+        normalizedKey: `scroll:${dir}:${sx},${sy}`,
+        action: {
+          action: "scroll",
+          box_2d: pointToBox2d(sx, sy),
+          delta_y: delta,
+          scroll_direction: dir,
+          scroll_magnitude: mag,
+          label: `scroll ${dir} at (${sx},${sy})`,
+        },
+      };
+    }
+    const dirMatch = rest.match(/^(down|up|left|right)(?:\s+(\d+))?$/i);
+    if (dirMatch) {
+      const dir = dirMatch[1].toLowerCase() as "up" | "down" | "left" | "right";
+      const rawNum = Number(dirMatch[2]) || 0;
+      // Treat small numbers (1..20) as wheel clicks, larger (120..1200) as pixel deltas
+      const mag =
+        rawNum > 0 && rawNum <= 20
+          ? rawNum
+          : rawNum > 20
+            ? Math.max(1, Math.min(12, Math.round(rawNum / 120)))
+            : 5;
+      const delta = dir === "down" ? -mag * 120 : dir === "up" ? mag * 120 : 0;
+      return {
+        raw: cleaned,
+        normalizedKey: `scroll:${dir}`,
+        action: {
+          action: "scroll",
+          delta_y: delta,
+          scroll_direction: dir,
+          scroll_magnitude: mag,
+          label: `scroll ${dir}`,
+        },
       };
     }
     const nums = rest.match(/-?\d+/g)?.map(Number) ?? [];
