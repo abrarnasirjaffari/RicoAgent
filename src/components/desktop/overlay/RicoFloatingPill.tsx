@@ -25,6 +25,7 @@ import type { ManagedTaskSnapshot } from "@/lib/live/task-hub";
 import {
   classifySteeringVsNewTask,
   isMultiStepCompoundGoal,
+  parseTargetedStopCommand,
   parseTeachCommand,
   splitCompoundParallelGoal,
   splitMultiTasks,
@@ -736,9 +737,9 @@ export function RicoFloatingPill() {
       targetHeight = 226;
     } else if (answerText) {
       const lines = Math.min(5, Math.ceil(answerText.length / 60));
-      targetHeight = 148 + lines * 18 + (hasTaskStack ? Math.min(3, visibleTaskCards.length) * 38 + 18 : 0);
+      targetHeight = 148 + lines * 18 + (hasTaskStack ? Math.min(6, visibleTaskCards.length) * 34 + 18 : 0);
     } else if (hasTaskStack) {
-      targetHeight = 92 + Math.min(4, visibleTaskCards.length) * 38;
+      targetHeight = 92 + Math.min(6, visibleTaskCards.length) * 34;
     } else if (liveVoice.error && !typingMode) {
       targetHeight = 122;
     }
@@ -765,7 +766,7 @@ export function RicoFloatingPill() {
     setPendingApproval(null);
     setPendingMessage(null);
     setInkActive(false);
-    liveVoice.disconnect();
+    // Keep Live Voice & the Floating Pill open so stopping tasks NEVER closes or disconnects Rico!
     void osTriggerEmergencyStop("Pill Stop");
     void emitOverlayDraw({ type: "clear_all" });
     void emitOverlayCommand({ action: "emergency_stop" });
@@ -789,8 +790,8 @@ export function RicoFloatingPill() {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ action: "stop" }),
     }).catch(() => {});
-    setAnswerText("Stopped.");
-  }, [liveVoice]);
+    setAnswerText("Stopped all tasks.");
+  }, []);
 
   const handleToggleVoice = useCallback(() => {
     if (liveVoice.status === "connected" || liveVoice.status === "speaking") {
@@ -903,15 +904,57 @@ export function RicoFloatingPill() {
     setPendingApproval(null);
     const t0 = performance.now();
 
-    // Instant stop for continuous scroll or running tasks when user types "stop" / "stop scrolling"
-    if (/^(?:stop(?:\s+scrolling|\s+everything|\s+all)?|halt)$/i.test(text)) {
-      if (isContinuousScrollActive()) {
+    // Granular per-task or global stop:
+    // - "stop the game" / "stop muse" / "stop task 2" / "stop this task" -> stops ONLY that 1 task!
+    // - "stop scrolling" -> stops continuous scroll only
+    // - "stop everything" / "stop all" -> stops all tasks while keeping Rico open!
+    if (/^stop\s+scrolling$/i.test(text)) {
+      stopContinuousScroll();
+      setAnswerText("Stopped scrolling.");
+      setStatus("idle");
+      return;
+    }
+    const parsedStop = parseTargetedStopCommand(text);
+    if (parsedStop) {
+      if (parsedStop.kind === "bare_stop" && isContinuousScrollActive()) {
         stopContinuousScroll();
         setAnswerText("Stopped scrolling.");
         setStatus("idle");
         return;
       }
-      handleEmergencyStop();
+      if (parsedStop.kind === "all") {
+        handleEmergencyStop();
+        return;
+      }
+      const runningCountNow = activeManagedTasks.filter(
+        (t) => t.status === "running" || t.status === "queued"
+      ).length;
+      if (parsedStop.kind === "bare_stop" && runningCountNow <= 1) {
+        handleEmergencyStop();
+        return;
+      }
+      try {
+        const res = await fetch("/api/desktop/live/tasks", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            action: "stop",
+            ...(parsedStop.kind === "target" ? { target: parsedStop.query } : {}),
+            ...(parsedStop.kind === "index" ? { index: parsedStop.index } : {}),
+            ...(parsedStop.kind === "current" || parsedStop.kind === "bare_stop"
+              ? { currentOnly: true }
+              : {}),
+            windowTitle: activeWindow?.title,
+          }),
+        });
+        const data = (await res.json().catch(() => ({}))) as { message?: string };
+        setLatencyMs(Math.round(performance.now() - t0));
+        setAnswerText(data.message || "Stopped task.");
+        setStatus("idle");
+      } catch {
+        setStatus("error");
+        setAnswerText("Could not stop task.");
+      }
       return;
     }
 
@@ -1849,7 +1892,7 @@ export function RicoFloatingPill() {
           style={{ backgroundColor: "rgba(17, 19, 25, 0.95)" }}
           className="mt-[7px] w-full max-w-[524px] rounded-[14px] border border-white/15 px-[11px] py-[7px] text-white shadow-[0_10px_28px_rgba(0,0,0,0.42)] flex flex-col gap-[5px]"
         >
-          {visibleTaskCards.slice(0, 4).map((task) => {
+          {visibleTaskCards.slice(0, 6).map((task, idx) => {
             const isFinishedBg =
               (task.lane === "background" ||
                 task.lane === "bg_window" ||
@@ -1859,12 +1902,18 @@ export function RicoFloatingPill() {
               task.lane === "background" ||
               task.lane === "bg_window" ||
               task.lane === "chrome_tab";
+            const isActiveTask = task.status === "running" || task.status === "queued";
             return (
               <div
                 key={task.id}
                 className="flex items-center justify-between gap-[8px] text-[12px]"
               >
                 <div className="flex items-center gap-[7px] min-w-0">
+                  {isActiveTask && (
+                    <span className="rounded bg-white/10 px-[5px] py-[0.5px] text-[10px] font-mono text-white/75 shrink-0">
+                      #{idx + 1}
+                    </span>
+                  )}
                   <span
                     className={`w-[7px] h-[7px] rounded-full shrink-0 ${
                       task.status === "running"
@@ -1878,7 +1927,7 @@ export function RicoFloatingPill() {
                             : "bg-[#FBBF24]"
                     }`}
                   />
-                  <span className="font-semibold text-white/95 truncate max-w-[200px]">
+                  <span className="font-semibold text-white/95 truncate max-w-[190px]">
                     {task.title}
                   </span>
                   {isFinishedBg && task.resultSummary && (
@@ -1947,10 +1996,21 @@ export function RicoFloatingPill() {
                         }),
                       }).catch(() => {});
                     }}
-                    title={isFinishedBg ? "Dismiss" : "Stop this task"}
-                    className="text-white/50 hover:text-white p-[2px] rounded-full hover:bg-white/10 cursor-pointer"
+                    title={isFinishedBg ? "Dismiss" : `Stop only task #${idx + 1} (${task.title})`}
+                    className={
+                      isFinishedBg
+                        ? "text-white/50 hover:text-white p-[2px] rounded-full hover:bg-white/10 cursor-pointer"
+                        : "inline-flex items-center gap-[3px] rounded-full bg-[#F43F5E]/20 hover:bg-[#F43F5E]/35 px-[7px] py-[1px] text-[10px] font-medium text-[#FDA4AF] cursor-pointer"
+                    }
                   >
-                    <X className="w-[12px] h-[12px]" />
+                    {isFinishedBg ? (
+                      <X className="w-[12px] h-[12px]" />
+                    ) : (
+                      <>
+                        <Square className="w-[8px] h-[8px] fill-current" />
+                        Stop
+                      </>
+                    )}
                   </button>
                 </div>
               </div>

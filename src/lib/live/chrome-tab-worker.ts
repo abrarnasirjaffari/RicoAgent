@@ -12,6 +12,16 @@ import { LIVE_GUARDRAILS_ENABLED } from "./user-intent-guard";
 
 export interface ChromeTabBridgeLike {
   isConnected(): boolean;
+  listTabs?(): Promise<
+    Array<{
+      tabId: number;
+      windowId?: number;
+      url: string;
+      title: string;
+      active: boolean;
+      status?: string;
+    }>
+  >;
   openTab(
     url: string,
     newTab?: boolean,
@@ -76,6 +86,7 @@ export type ChromeTabTurnDecider = (opts: {
   steeringNotes: string[];
   memoryProfile: Record<string, string>;
   apiKey?: string;
+  abortSignal?: AbortSignal;
 }) => Promise<ChromeTabTurnDecision | null>;
 
 export interface ParallelChromeTabWorkerOptions {
@@ -85,6 +96,10 @@ export interface ParallelChromeTabWorkerOptions {
   memoryMd?: string;
   closeTabOnReadOnlyDone?: boolean;
   shouldAbort: () => boolean;
+  /** Per-task AbortSignal so stopping this specific tab cancels in-flight LLM/DOM waits in < 1 ms! */
+  abortSignal?: AbortSignal;
+  /** Tab IDs currently owned by OTHER running tasks — never steal or overlap them! */
+  claimedTabIds?: Set<number>;
   getSteeringNotes?: () => string[];
   onTabOpened?: (tabId: number) => void;
   onProgress: (msg: string) => void;
@@ -329,7 +344,9 @@ export async function decideChromeTabActionsWithHelium(opts: {
   steeringNotes: string[];
   memoryProfile: Record<string, string>;
   apiKey?: string;
+  abortSignal?: AbortSignal;
 }): Promise<ChromeTabTurnDecision | null> {
+  if (opts.abortSignal?.aborted) return null;
   const apiKey = opts.apiKey || getConfiguredGeminiApiKey();
   if (!apiKey) return null;
 
@@ -394,7 +411,10 @@ export async function decideChromeTabActionsWithHelium(opts: {
   ];
 
   for (const cand of models) {
+    if (opts.abortSignal?.aborted) return null;
     const controller = new AbortController();
+    const onExternalAbort = () => controller.abort();
+    opts.abortSignal?.addEventListener("abort", onExternalAbort, { once: true });
     const timer = setTimeout(() => controller.abort(), 12_000);
     if (typeof timer === "object" && "unref" in timer) {
       (timer as { unref?: () => void }).unref?.();
@@ -436,9 +456,11 @@ export async function decideChromeTabActionsWithHelium(opts: {
         return { ...parsed, modelUsed: cand.model };
       }
     } catch {
+      if (opts.abortSignal?.aborted) return null;
       // Try next candidate
     } finally {
       clearTimeout(timer);
+      opts.abortSignal?.removeEventListener("abort", onExternalAbort);
     }
   }
 
@@ -496,14 +518,58 @@ export async function runParallelChromeTabWorker(
   try {
     // Clear any stale `killed` state from an earlier Esc Esc before starting a brand-new user task
     bridge.setControlState?.("idle");
-    opts.onProgress(`Opening silent Chrome tab: ${opts.url.slice(0, 38)}…`);
-    const opened = await bridge.openTab(opts.url, true, { background: true });
-    tabId = opened.tabId;
-    opts.onTabOpened?.(tabId);
-    pageTitle = opened.title || opts.url;
-    pageUrl = opened.url || opts.url;
 
-    if (opts.shouldAbort()) {
+    // Smart Existing-Tab Reuse (Zero duplicate tabs, ZERO focus stealing, works even if tab is in background!):
+    // If the user already has an unclaimed tab open on the exact target host (e.g., muse.ai, Gmail,
+    // WhatsApp Web, Password Game), attach directly to that tabId silently in the background!
+    let reusedTab: { tabId: number; url: string; title: string } | null = null;
+    if (bridge.listTabs && /^https?:\/\//i.test(opts.url)) {
+      try {
+        const targetParsed = new URL(opts.url);
+        const targetHost = targetParsed.hostname.toLowerCase().replace(/^www\./, "");
+        const targetPath = targetParsed.pathname.replace(/\/+$/, "");
+        const existingTabs = await bridge.listTabs().catch(() => []);
+        const match = existingTabs.find((t) => {
+          if (opts.claimedTabIds?.has(t.tabId)) return false;
+          if (!t.url || !/^https?:\/\//i.test(t.url)) return false;
+          try {
+            const u = new URL(t.url);
+            const h = u.hostname.toLowerCase().replace(/^www\./, "");
+            const sameHost = h === targetHost || h.endsWith(`.${targetHost}`) || targetHost.endsWith(`.${h}`);
+            if (!sameHost) return false;
+            // If goal targeted a specific path (like /password-game), prefer matching path
+            if (targetPath && targetPath.length > 1) {
+              return u.pathname.toLowerCase().includes(targetPath.toLowerCase());
+            }
+            return true;
+          } catch {
+            return false;
+          }
+        });
+        if (match) {
+          reusedTab = { tabId: match.tabId, url: match.url, title: match.title };
+        }
+      } catch {
+        // Fall through to opening a new background tab
+      }
+    }
+
+    if (reusedTab) {
+      opts.onProgress(`Attached to background Chrome tab: ${reusedTab.title.slice(0, 32)}…`);
+      tabId = reusedTab.tabId;
+      opts.onTabOpened?.(tabId);
+      pageTitle = reusedTab.title || opts.url;
+      pageUrl = reusedTab.url || opts.url;
+    } else {
+      opts.onProgress(`Opening silent Chrome tab: ${opts.url.slice(0, 38)}…`);
+      const opened = await bridge.openTab(opts.url, true, { background: true });
+      tabId = opened.tabId;
+      opts.onTabOpened?.(tabId);
+      pageTitle = opened.title || opts.url;
+      pageUrl = opened.url || opts.url;
+    }
+
+    if (opts.shouldAbort() || opts.abortSignal?.aborted) {
       return {
         ok: false,
         status: "stopped",
@@ -517,12 +583,14 @@ export async function runParallelChromeTabWorker(
     }
 
     let domSnap = await bridge.snapshotDom(tabId, { background: true }).catch(() => null);
-    if (!domSnap) {
+    if (!domSnap && !opts.shouldAbort() && !opts.abortSignal?.aborted) {
       domSnap = await waitForTabDomSettle(bridge, tabId, "", 450);
     }
 
+    let consecutiveErrors = 0;
+
     for (let step = 1; step <= maxSteps; step++) {
-      if (opts.shouldAbort()) {
+      if (opts.shouldAbort() || opts.abortSignal?.aborted) {
         return {
           ok: false,
           status: "stopped",
@@ -542,6 +610,18 @@ export async function runParallelChromeTabWorker(
         domSnap = await bridge.snapshotDom(tabId, { background: true }).catch(() => null);
       }
       if (!domSnap) {
+        if (opts.shouldAbort() || opts.abortSignal?.aborted) {
+          return {
+            ok: false,
+            status: "stopped",
+            summary: "Stopped.",
+            title: pageTitle,
+            url: pageUrl,
+            tabId,
+            actionsExecuted,
+            batchFieldsFilled,
+          };
+        }
         return {
           ok: false,
           status: "needs_screen_escalation",
@@ -640,11 +720,31 @@ export async function runParallelChromeTabWorker(
         steeringNotes: opts.getSteeringNotes?.() ?? [],
         memoryProfile,
         apiKey: opts.apiKey,
+        abortSignal: opts.abortSignal,
       });
 
-      if (!decision || decision.actions.length === 0) {
-        break;
+      if (opts.shouldAbort() || opts.abortSignal?.aborted) {
+        return {
+          ok: false,
+          status: "stopped",
+          summary: "Stopped.",
+          title: pageTitle,
+          url: pageUrl,
+          tabId,
+          actionsExecuted,
+          batchFieldsFilled,
+          batchFillMs,
+          fieldsPerSec,
+          modelUsed,
+        };
       }
+
+      if (!decision || decision.actions.length === 0) {
+        consecutiveErrors += 1;
+        if (consecutiveErrors >= 2) break;
+        continue;
+      }
+      consecutiveErrors = 0;
       if (decision.modelUsed) {
         modelUsed = decision.modelUsed;
       }

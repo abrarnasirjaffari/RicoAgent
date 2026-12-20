@@ -157,13 +157,25 @@ export const RICO_VOICE_INTERACTION_TOOLS: LiveInteractionToolDeclaration[] = [
     type: "function",
     name: "stop_all",
     description:
-      "Immediately halt running tasks, continuous scrolling, and OS actions (0-hop cancel).",
+      "Stop ONE specific running task OR all tasks (0-hop cancel, NEVER closes Rico). CRITICAL: When multiple tasks are running and the user says 'stop the game', 'stop muse', 'stop task 2', or 'stop this task', ALWAYS pass `target`, `task_index`, or `current_only: true` so ONLY that task stops while all other tasks keep running! Omit all selectors ONLY when the user explicitly says 'stop everything' / 'stop all'.",
     parameters: {
       type: "object",
       properties: {
         task_id: {
           type: "string",
-          description: "Optional single task ID to stop; omit to stop everything.",
+          description: "Optional exact task ID to stop.",
+        },
+        target: {
+          type: "string",
+          description: "Task name/keyword to stop ONLY that task (e.g. 'game', 'password game', 'muse', 'canva', 'whatsapp').",
+        },
+        task_index: {
+          type: "number",
+          description: "Optional 1-based running task index (e.g. 2 for 'stop task 2', -1 for 'stop the last task').",
+        },
+        current_only: {
+          type: "boolean",
+          description: "Set true when user says 'stop this task' or 'stop the current task' so other background tasks keep running.",
         },
       },
     },

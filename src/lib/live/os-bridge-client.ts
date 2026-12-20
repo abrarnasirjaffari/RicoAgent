@@ -137,12 +137,20 @@ export interface OsBridgeDriveResult {
   action: string;
   aborted_by_user: boolean;
   emergency_stopped: boolean;
+  wrong_window?: boolean;
   stale_roi?: boolean;
   roi_diff_pct?: number;
   roi_hash?: string;
   expected_roi_hash?: string | null;
   roi_check_ms?: number;
   message: string;
+}
+
+export interface OsBridgeDriveTargetGuard {
+  targetHwnd?: number;
+  targetTitle?: string;
+  strictTarget?: boolean;
+  forbiddenProcesses?: string[];
 }
 
 export type OsBridgeBatchOp =
@@ -665,6 +673,8 @@ export async function driveClickOsViaBridge(opts: {
   label?: string;
   targetHwnd?: number;
   targetTitle?: string;
+  strictTarget?: boolean;
+  forbiddenProcesses?: string[];
   /** Task 10A: Optional 6 ms 48×48px Pre-Click ROI Guard referencing the frame ring seq */
   sourceFrameSeq?: number;
   /** Task 10A: Optional explicit 48×48px ROI hash to verify before clicking */
@@ -736,7 +746,7 @@ export async function resumeOsEngineViaBridge(): Promise<void> {
 
 export async function driveTypeOsViaBridge(
   text: string,
-  target?: { targetHwnd?: number; targetTitle?: string }
+  target?: OsBridgeDriveTargetGuard
 ): Promise<OsBridgeDriveResult | null> {
   return requestOsBridge<OsBridgeDriveResult>("/drive/type", "POST", {
     text,
@@ -746,7 +756,7 @@ export async function driveTypeOsViaBridge(
 
 export async function driveHotkeyOsViaBridge(
   combo: string,
-  target?: { targetHwnd?: number; targetTitle?: string }
+  target?: OsBridgeDriveTargetGuard
 ): Promise<OsBridgeDriveResult | null> {
   return requestOsBridge<OsBridgeDriveResult>("/drive/hotkey", "POST", {
     combo,
@@ -756,7 +766,7 @@ export async function driveHotkeyOsViaBridge(
 
 export async function driveScrollOsViaBridge(
   deltaY: number,
-  target?: { targetHwnd?: number; targetTitle?: string }
+  target?: OsBridgeDriveTargetGuard
 ): Promise<OsBridgeDriveResult | null> {
   return requestOsBridge<OsBridgeDriveResult>("/drive/scroll", "POST", {
     deltaY,
@@ -772,6 +782,8 @@ export async function driveScrollAtOsViaBridge(opts: {
   magnitude?: number;
   targetHwnd?: number;
   targetTitle?: string;
+  strictTarget?: boolean;
+  forbiddenProcesses?: string[];
 }): Promise<OsBridgeDriveResult | null> {
   return requestOsBridge<OsBridgeDriveResult>("/drive/scroll", "POST", {
     ...opts,
@@ -787,6 +799,8 @@ export async function drivePasteOsViaBridge(
     restoreClipboard?: boolean;
     targetHwnd?: number;
     targetTitle?: string;
+    strictTarget?: boolean;
+    forbiddenProcesses?: string[];
   }
 ): Promise<OsBridgeDriveResult | null> {
   return requestOsBridge<OsBridgeDriveResult>("/drive/paste", "POST", {
@@ -795,6 +809,8 @@ export async function drivePasteOsViaBridge(
     restoreClipboard: opts?.restoreClipboard ?? true,
     targetHwnd: opts?.targetHwnd,
     targetTitle: opts?.targetTitle,
+    strictTarget: opts?.strictTarget,
+    forbiddenProcesses: opts?.forbiddenProcesses,
   });
 }
 
@@ -807,13 +823,15 @@ export async function driveDragOsViaBridge(opts: {
   label?: string;
   targetHwnd?: number;
   targetTitle?: string;
+  strictTarget?: boolean;
+  forbiddenProcesses?: string[];
 }): Promise<OsBridgeDriveResult | null> {
   return requestOsBridge<OsBridgeDriveResult>("/drive/drag", "POST", opts);
 }
 
 export async function driveBatchOsViaBridge(
   actions: OsBridgeBatchOp[],
-  target?: { targetHwnd?: number; targetTitle?: string }
+  target?: OsBridgeDriveTargetGuard
 ): Promise<OsBridgeBatchResult | null> {
   return requestOsBridge<OsBridgeBatchResult>(
     "/drive/batch",

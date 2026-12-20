@@ -64,6 +64,12 @@ interface TaskActionPayload {
   url?: string;
   instruction?: string;
   taskId?: string;
+  /** Fuzzy task name/keyword to stop ONLY that task (e.g. "game", "password game", "muse", "canva"). */
+  target?: string;
+  /** 1-based task index (or -1 for latest) to stop ONLY that single task. */
+  index?: number;
+  /** When true, stops ONLY the current foreground/active task while keeping all other running tasks alive. */
+  currentOnly?: boolean;
   windowTitle?: string;
   maxSteps?: number;
   preferBackgroundWindow?: boolean;
@@ -118,8 +124,19 @@ export async function POST(req: NextRequest) {
         });
       }
       case "stop": {
-        const snap = hub.stopTask(body.taskId);
-        return NextResponse.json({ ok: true, ...snap });
+        const result = hub.stopTasks({
+          taskId: body.taskId,
+          target: body.target,
+          index: body.index,
+          currentOnly: body.currentOnly,
+          activeWindowTitle: body.windowTitle,
+        });
+        return NextResponse.json({
+          ok: true,
+          stoppedTasks: result.stoppedTasks,
+          message: result.message,
+          ...result.snapshot,
+        });
       }
       case "dismiss": {
         const snap = body.taskId ? hub.dismissTask(body.taskId) : hub.getSnapshot();

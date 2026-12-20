@@ -8,6 +8,7 @@ import {
   hasValidUserInstruction,
   isMultiStepCompoundGoal,
   isUrlRelatedToGoal,
+  parseTargetedStopCommand,
   parseTeachCommand,
   splitCompoundParallelGoal,
   splitMultiTasks,
@@ -983,28 +984,66 @@ export function useGeminiLiveVoice(opts: UseGeminiLiveVoiceOptions) {
           summaryLabel = data.ok ? `Steered: “${instruction}”` : "No active task to steer.";
           toolResponse = { ok: Boolean(data.ok), summary: summaryLabel };
         } else if (name === "stop_all") {
-          stopContinuousScroll();
           const taskId = typeof args.task_id === "string" ? args.task_id.trim() : undefined;
-          summaryLabel = taskId ? "Stopped task." : "Stopped all tasks.";
-          appendTranscript("tool", summaryLabel);
-          await Promise.all([
-            fetch("/api/desktop/live", {
+          const target = typeof args.target === "string" ? args.target.trim() : undefined;
+          const taskIndex =
+            typeof args.task_index === "number" && Number.isFinite(args.task_index)
+              ? Math.trunc(args.task_index)
+              : undefined;
+          const currentOnly = Boolean(args.current_only);
+          const isTargeted = Boolean(taskId || target || taskIndex || currentOnly);
+
+          if (isTargeted) {
+            const res = await fetch("/api/desktop/live/tasks", {
               method: "POST",
               headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({ action: "stop" }),
-            }).catch(() => {}),
-            fetch("/api/desktop/live/visual-act", {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({ mode: "stop" }),
-            }).catch(() => {}),
-            fetch("/api/desktop/live/tasks", {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({ action: "stop", taskId }),
-            }).catch(() => {}),
-          ]);
-          toolResponse = { ok: true, status: "stopped", summary: summaryLabel };
+              body: JSON.stringify({
+                action: "stop",
+                taskId,
+                target,
+                index: taskIndex,
+                currentOnly,
+                windowTitle: contextRef.current.activeWindow?.title,
+              }),
+            }).catch(() => null);
+            const data = (await res?.json().catch(() => ({}))) as {
+              message?: string;
+              stoppedTasks?: Array<{ id: string; title: string }>;
+              activeCount?: number;
+            };
+            summaryLabel = data?.message || (target ? `Stopped ${target}.` : "Stopped task.");
+            appendTranscript("tool", summaryLabel);
+            toolResponse = {
+              ok: true,
+              status: "stopped",
+              targeted: true,
+              stoppedCount: data?.stoppedTasks?.length ?? 0,
+              remainingActive: data?.activeCount ?? 0,
+              summary: summaryLabel,
+            };
+          } else {
+            stopContinuousScroll();
+            summaryLabel = "Stopped all tasks.";
+            appendTranscript("tool", summaryLabel);
+            await Promise.all([
+              fetch("/api/desktop/live", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ action: "stop" }),
+              }).catch(() => {}),
+              fetch("/api/desktop/live/visual-act", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ mode: "stop" }),
+              }).catch(() => {}),
+              fetch("/api/desktop/live/tasks", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ action: "stop" }),
+              }).catch(() => {}),
+            ]);
+            toolResponse = { ok: true, status: "stopped", summary: summaryLabel };
+          }
         } else if (name === "guide_on_screen") {
           const question = String(args.question || "").trim();
           if (!question) {
@@ -1096,28 +1135,91 @@ export function useGeminiLiveVoice(opts: UseGeminiLiveVoiceOptions) {
         callbacksRef.current.onNotify?.("Silent text-only mode active");
       }
 
-      // 0-hop instant cancel on "stop everything" / "cancel everything" across ALL 4 lanes (no model round-trip!)
-      const isExplicitStopAll =
-        /^(?:stop\s+(?:everything|all|now)|cancel\s+(?:everything|all)|abort)[.!]?$/i.test(
-          merged.trim()
-        );
-      const isShortStop = /^(?:stop|cancel(?:\s+that)?)[.!]?$/i.test(merged.trim());
-      if (
-        isExplicitStopAll ||
-        (isShortStop && (contextRef.current.hasActiveScreenTask || isContinuousScrollActive()))
-      ) {
-        const stopKey = "instant:stop_all";
-        if (!wasJustExecutedLocally(stopKey, 900)) {
-          markExecutedLocally(stopKey);
-          stopContinuousScroll();
-          void fetch("/api/desktop/live/tasks", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ action: "stop" }),
-          }).catch(() => {});
-          callbacksRef.current.onToolExecuted?.("Stopped.", "stop_all");
+      // 0-hop targeted or global stop (NEVER stops unrelated running tasks & NEVER closes Rico!)
+      const parsedStop = parseTargetedStopCommand(merged);
+      if (parsedStop) {
+        if (parsedStop.kind === "all") {
+          const stopKey = "instant:stop_all";
+          if (!wasJustExecutedLocally(stopKey, 900)) {
+            markExecutedLocally(stopKey);
+            stopContinuousScroll();
+            void fetch("/api/desktop/live/tasks", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ action: "stop" }),
+            }).catch(() => {});
+            callbacksRef.current.onToolExecuted?.("Stopped all tasks.", "stop_all");
+          }
+          return;
         }
-        return;
+        if (parsedStop.kind === "target" || parsedStop.kind === "index" || parsedStop.kind === "current") {
+          // Wait briefly for final utterance on target queries so "stop the..." doesn't fire prematurely
+          if (parsedStop.kind === "target" && !isFinished && parsedStop.query.length < 4) {
+            return;
+          }
+          const stopKey =
+            parsedStop.kind === "target"
+              ? `instant:stop_target:${parsedStop.query.toLowerCase()}`
+              : parsedStop.kind === "index"
+                ? `instant:stop_index:${parsedStop.index}`
+                : "instant:stop_current";
+          if (!wasJustExecutedLocally(stopKey, 1200)) {
+            markExecutedLocally(stopKey);
+            void fetch("/api/desktop/live/tasks", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                action: "stop",
+                ...(parsedStop.kind === "target" ? { target: parsedStop.query } : {}),
+                ...(parsedStop.kind === "index" ? { index: parsedStop.index } : {}),
+                ...(parsedStop.kind === "current" ? { currentOnly: true } : {}),
+                windowTitle: contextRef.current.activeWindow?.title,
+              }),
+            })
+              .then((r) => (r.ok ? r.json() : null))
+              .then((data: { message?: string } | null) => {
+                callbacksRef.current.onToolExecuted?.(
+                  data?.message || "Stopped task.",
+                  "stop_all"
+                );
+              })
+              .catch(() => {});
+          }
+          return;
+        }
+        if (
+          parsedStop.kind === "bare_stop" &&
+          (contextRef.current.hasActiveScreenTask || isContinuousScrollActive())
+        ) {
+          const stopKey = "instant:bare_stop";
+          if (!wasJustExecutedLocally(stopKey, 900)) {
+            markExecutedLocally(stopKey);
+            if (isContinuousScrollActive()) {
+              stopContinuousScroll();
+              callbacksRef.current.onToolExecuted?.("Stopped scrolling.", "stop_all");
+            } else {
+              // Bare "stop" stops ONLY the active foreground task — never kills unrelated parallel tasks!
+              void fetch("/api/desktop/live/tasks", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({
+                  action: "stop",
+                  currentOnly: true,
+                  windowTitle: contextRef.current.activeWindow?.title,
+                }),
+              })
+                .then((r) => (r.ok ? r.json() : null))
+                .then((data: { message?: string } | null) => {
+                  callbacksRef.current.onToolExecuted?.(
+                    data?.message || "Stopped current task.",
+                    "stop_all"
+                  );
+                })
+                .catch(() => {});
+            }
+          }
+          return;
+        }
       }
 
       // osmodive UX #7A: Voice-paced slow reading scroll ("scroll down slowly", "faster", "slower", "stop")

@@ -559,3 +559,132 @@ export function classifySteeringVsNewTask(
   return "queue_screen";
 }
 
+export type ParsedStopCommand =
+  | { kind: "all" }
+  | { kind: "current" }
+  | { kind: "index"; index: number }
+  | { kind: "target"; query: string }
+  | { kind: "bare_stop" };
+
+const ORDINAL_TASK_NUMBERS: Record<string, number> = {
+  first: 1,
+  "1st": 1,
+  one: 1,
+  "1": 1,
+  second: 2,
+  "2nd": 2,
+  two: 2,
+  "2": 2,
+  third: 3,
+  "3rd": 3,
+  three: 3,
+  "3": 3,
+  fourth: 4,
+  "4th": 4,
+  four: 4,
+  "4": 4,
+  fifth: 5,
+  "5th": 5,
+  five: 5,
+  "5": 5,
+  sixth: 6,
+  "6th": 6,
+  six: 6,
+  "6": 6,
+  last: -1,
+};
+
+/**
+ * Pure parser distinguishing:
+ * - `"stop everything"` / `"stop all tasks"` -> `{ kind: "all" }`
+ * - `"stop this task"` / `"stop the current task"` -> `{ kind: "current" }` (ONLY stops the active foreground/current task!)
+ * - `"stop task 2"` / `"cancel the second task"` -> `{ kind: "index", index: 2 }`
+ * - `"stop the game"` / `"stop muse"` / `"cancel password game"` -> `{ kind: "target", query: "game" | "muse" | "password game" }`
+ * - `"stop"` / `"cancel"` / `"halt"` -> `{ kind: "bare_stop" }`
+ *
+ * NEVER returns a match for non-stop steering like `"stop talking"` or `"don't stop"`.
+ */
+export function parseTargetedStopCommand(rawText: string): ParsedStopCommand | null {
+  const clean = rawText
+    .trim()
+    .replace(/^(?:hey\s+rico[,\s]+|rico[,\s]+|please\s+|can\s+you\s+|could\s+you\s+|just\s+)+/i, "")
+    .replace(/[.!?]+$/g, "")
+    .trim();
+  if (!clean) return null;
+
+  // Never misclassify "don't stop" or voice-silence commands as task stops
+  if (/^(?:don'?t\s+stop|do\s+not\s+stop|never\s+stop)\b/i.test(clean)) return null;
+  if (/^(?:stop\s+talking|stop\s+speaking|stop\s+scrolling)\b/i.test(clean)) return null;
+
+  // 1. Explicit stop-all commands
+  if (
+    /^(?:stop|cancel|abort|halt|kill|end)\s+(?:everything|all(?:\s+(?:of\s+the\s+)?(?:tasks?|jobs?|runs?|actions?))?|them\s+all)$/i.test(
+      clean
+    )
+  ) {
+    return { kind: "all" };
+  }
+
+  // 2. Bare stop ("stop", "cancel", "halt", "abort")
+  if (/^(?:stop|cancel|halt|abort)(?:\s+now)?$/i.test(clean)) {
+    return { kind: "bare_stop" };
+  }
+
+  // 3. Explicit "stop this task" / "stop the current task" / "stop this one" / "cancel that task"
+  if (
+    /^(?:stop|cancel|abort|halt|kill|end|pause)\s+(?:only\s+)?(?:this|the\s+current|current|that|this\s+one|that\s+one)(?:\s+(?:task|job|one|run|game|tab|window))?$/i.test(
+      clean
+    ) ||
+    /^(?:stop|cancel|abort|halt|kill|end)\s+(?:the\s+)?(?:foreground|screen|active)\s+(?:task|one|job)$/i.test(
+      clean
+    )
+  ) {
+    return { kind: "current" };
+  }
+
+  // 4. Indexed task stop: "stop task 2", "cancel task #3", "stop the second task", "stop the 3rd one"
+  const idxAfterMatch = clean.match(
+    /^(?:stop|cancel|abort|halt|kill|end)\s+(?:only\s+)?(?:the\s+)?(?:task|job)\s*(?:#|number\s+)?(\d+|one|two|three|four|five|six|first|second|third|fourth|fifth|sixth|last)$/i
+  );
+  if (idxAfterMatch) {
+    const token = idxAfterMatch[1].toLowerCase();
+    const num = ORDINAL_TASK_NUMBERS[token] ?? Number.parseInt(token, 10);
+    if (Number.isFinite(num) && num !== 0) {
+      return { kind: "index", index: num };
+    }
+  }
+  const idxBeforeMatch = clean.match(
+    /^(?:stop|cancel|abort|halt|kill|end)\s+(?:only\s+)?(?:the\s+)?(1st|2nd|3rd|4th|5th|6th|first|second|third|fourth|fifth|sixth|last)\s+(?:task|job|one|run)$/i
+  );
+  if (idxBeforeMatch) {
+    const num = ORDINAL_TASK_NUMBERS[idxBeforeMatch[1].toLowerCase()];
+    if (typeof num === "number" && num !== 0) {
+      return { kind: "index", index: num };
+    }
+  }
+
+  // 5. "stop playing" (with no trailing noun) -> target "game"
+  if (/^(?:stop|quit|end)\s+playing$/i.test(clean)) {
+    return { kind: "target", query: "game" };
+  }
+
+  // 6. Targeted stop by name/keyword: "stop the game", "stop playing the game", "cancel muse.ai",
+  //    "stop password game", "quit the game", "stop canva task", "stop the whatsapp message"
+  const targetMatch = clean.match(
+    /^(?:stop|cancel|abort|halt|kill|end|quit)\s+(?:only\s+)?(?:playing\s+|doing\s+|running\s+|working\s+on\s+|typing\s+(?:in|on)\s+)?(?:the\s+|my\s+|that\s+)?(.{2,64})$/i
+  );
+  if (targetMatch) {
+    let query = targetMatch[1]
+      .replace(/\s+(?:task|job|right\s+now|now|please|only|for\s+me)$/i, "")
+      .trim();
+    if (!query && /\bplaying\b/i.test(clean)) {
+      query = "game";
+    }
+    if (query.length >= 2) {
+      return { kind: "target", query };
+    }
+  }
+
+  return null;
+}
+

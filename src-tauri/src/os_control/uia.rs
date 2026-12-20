@@ -105,6 +105,86 @@ fn is_rico_own_window(title: &str, process_name: &str) -> bool {
     p == "rico-desktop.exe" || p == "rico-desktop"
 }
 
+/// Pure cross-platform foreground-target verifier used before OS `SendInput` / clipboard `Ctrl+V`
+/// so a task NEVER types or pastes into the wrong application (e.g. OpenCode) when focus changed!
+pub fn validate_foreground_window_match(
+    actual_hwnd: isize,
+    actual_title: &str,
+    actual_proc: &str,
+    expected_hwnd: Option<isize>,
+    expected_title: Option<&str>,
+    strict_target: bool,
+    forbidden_processes: &[String],
+) -> Result<(), String> {
+    if is_rico_own_window(actual_title, actual_proc) {
+        return Err(format!(
+            "Refused OS input — foreground window is Rico's own overlay ('{}').",
+            actual_title
+        ));
+    }
+
+    let title_lower = actual_title.to_ascii_lowercase();
+    let proc_lower = actual_proc.to_ascii_lowercase();
+
+    for raw_forbid in forbidden_processes {
+        let f = raw_forbid.trim().to_ascii_lowercase();
+        if f.is_empty() {
+            continue;
+        }
+        if proc_lower.contains(&f) || title_lower.contains(&f) {
+            let expected_desc = expected_title
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("the task window");
+            return Err(format!(
+                "Refused OS input — foreground window '{}' ({}) is unrelated while target is '{}'.",
+                actual_title, actual_proc, expected_desc
+            ));
+        }
+    }
+
+    if !strict_target {
+        return Ok(());
+    }
+
+    if let Some(exp_h) = expected_hwnd {
+        if exp_h != 0 && actual_hwnd == exp_h {
+            return Ok(());
+        }
+        if let Some(exp_t) = expected_title.map(|s| s.trim()).filter(|s| !s.is_empty()) {
+            let exp_l = exp_t.to_ascii_lowercase();
+            let same_browser = (exp_l.contains("chrome") && proc_lower.contains("chrome"))
+                || (exp_l.contains("edge") && proc_lower.contains("msedge"))
+                || (exp_l.contains("brave") && proc_lower.contains("brave"));
+            if same_browser || title_lower.contains(&exp_l) || proc_lower.contains(&exp_l) {
+                return Ok(());
+            }
+        }
+        return Err(format!(
+            "Refused OS input — foreground window is '{}' ({}), not bound target window '{}'.",
+            actual_title,
+            actual_proc,
+            expected_title.unwrap_or("target")
+        ));
+    }
+
+    if let Some(exp_t) = expected_title.map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        let exp_l = exp_t.to_ascii_lowercase();
+        let same_browser = (exp_l.contains("chrome") && proc_lower.contains("chrome"))
+            || (exp_l.contains("edge") && proc_lower.contains("msedge"))
+            || (exp_l.contains("brave") && proc_lower.contains("brave"));
+        if same_browser || title_lower.contains(&exp_l) || proc_lower.contains(&exp_l) {
+            return Ok(());
+        }
+        return Err(format!(
+            "Refused OS input — foreground window is '{}' ({}), not target '{}'.",
+            actual_title, actual_proc, exp_t
+        ));
+    }
+
+    Ok(())
+}
+
 #[cfg(target_os = "windows")]
 mod win_impl {
     use super::*;
@@ -336,6 +416,58 @@ mod win_impl {
             }
         }
         None
+    }
+
+    /// Strict target-window guard for `SendInput` / clipboard `Ctrl+V`:
+    /// - If foreground is Rico's own overlay pill, focuses the bound target window first.
+    /// - If foreground is an unrelated or forbidden window (e.g. OpenCode while a game task runs)
+    ///   when `strict_target` is true or `forbidden_processes` matches, **refuses the input**
+    ///   instead of hijacking focus or pasting into the wrong app!
+    pub fn verify_or_focus_target_window(
+        target_hwnd: Option<isize>,
+        target_title: Option<&str>,
+        strict_target: bool,
+        forbidden_processes: &[String],
+    ) -> Result<Option<DesktopWindowInfo>, String> {
+        let fg = unsafe { GetForegroundWindow() };
+        let fg_title = window_title(fg);
+        let fg_proc = process_name_for_hwnd(fg);
+        let fg_is_rico = is_rico_own_window(&fg_title, &fg_proc);
+
+        if !fg_is_rico {
+            if let Some(live_fg) = inspect_hwnd(fg, true) {
+                validate_foreground_window_match(
+                    live_fg.hwnd,
+                    &live_fg.title,
+                    &live_fg.process_name,
+                    target_hwnd,
+                    target_title,
+                    strict_target,
+                    forbidden_processes,
+                )?;
+                if let Ok(mut guard) = last_target_window_store().lock() {
+                    *guard = Some(live_fg.clone());
+                }
+                return Ok(Some(live_fg));
+            }
+        }
+
+        // Foreground IS Rico (e.g. Floating Pill): restore the bound target window and re-verify!
+        let focused = ensure_target_window_focused(target_hwnd, target_title);
+        std::thread::sleep(std::time::Duration::from_millis(12));
+        let fg_after = unsafe { GetForegroundWindow() };
+        let after_title = window_title(fg_after);
+        let after_proc = process_name_for_hwnd(fg_after);
+        validate_foreground_window_match(
+            fg_after.0 as isize,
+            &after_title,
+            &after_proc,
+            target_hwnd,
+            target_title,
+            strict_target,
+            forbidden_processes,
+        )?;
+        Ok(focused.or_else(|| inspect_hwnd(fg_after, true)))
     }
 
     struct EnumCollector {
@@ -1365,7 +1497,8 @@ mod win_impl {
 pub use win_impl::{
     background_focus, background_invoke, background_set_value, ensure_target_window_focused,
     focus_window_by_hwnd, focus_window_by_title, get_active_target_window, list_windows,
-    read_ui_tree, remember_foreground_target_window, window_state_action,
+    read_ui_tree, remember_foreground_target_window, verify_or_focus_target_window,
+    window_state_action,
 };
 
 #[cfg(not(target_os = "windows"))]
@@ -1393,6 +1526,16 @@ pub fn ensure_target_window_focused(
     _target_title: Option<&str>,
 ) -> Option<DesktopWindowInfo> {
     None
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn verify_or_focus_target_window(
+    _target_hwnd: Option<isize>,
+    _target_title: Option<&str>,
+    _strict_target: bool,
+    _forbidden_processes: &[String],
+) -> Result<Option<DesktopWindowInfo>, String> {
+    Ok(None)
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -1476,5 +1619,81 @@ pub fn background_focus(
         window_title: String::new(),
         fallback_rect: None,
         message: "Windows UIA background focus is available on Windows.".into(),
+    }
+}
+
+#[cfg(test)]
+mod target_guard_tests {
+    use super::validate_foreground_window_match;
+
+    #[test]
+    fn refuses_paste_into_opencode_when_game_or_chrome_is_target() {
+        let forbidden = vec!["opencode".to_string()];
+        let res = validate_foreground_window_match(
+            999,
+            "OpenCode — RicoAgent",
+            "opencode.exe",
+            Some(1234),
+            Some("The Password Game - Google Chrome"),
+            true,
+            &forbidden,
+        );
+        assert!(res.is_err(), "Must refuse OS input when OpenCode is in foreground");
+        assert!(res.unwrap_err().to_ascii_lowercase().contains("opencode"));
+    }
+
+    #[test]
+    fn refuses_wrong_foreground_window_under_strict_target() {
+        let res = validate_foreground_window_match(
+            555,
+            "Visual Studio Code",
+            "Code.exe",
+            Some(1234),
+            Some("Google Chrome"),
+            true,
+            &[],
+        );
+        assert!(res.is_err(), "Must refuse mismatched foreground window under strict_target");
+    }
+
+    #[test]
+    fn allows_matching_bound_hwnd_or_same_browser_process() {
+        let forbidden = vec!["opencode".to_string()];
+        assert!(validate_foreground_window_match(
+            1234,
+            "The Password Game - Google Chrome",
+            "chrome.exe",
+            Some(1234),
+            Some("Google Chrome"),
+            true,
+            &forbidden,
+        )
+        .is_ok());
+
+        // Same Chrome process even if tab title changed
+        assert!(validate_foreground_window_match(
+            5678,
+            "New Tab - Google Chrome",
+            "chrome.exe",
+            Some(1234),
+            Some("Google Chrome"),
+            true,
+            &forbidden,
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn refuses_rico_own_overlay_window() {
+        let res = validate_foreground_window_match(
+            777,
+            "Rico Live Pill",
+            "rico-desktop.exe",
+            None,
+            None,
+            false,
+            &[],
+        );
+        assert!(res.is_err());
     }
 }

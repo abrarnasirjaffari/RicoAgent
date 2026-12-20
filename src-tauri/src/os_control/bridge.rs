@@ -12,6 +12,59 @@ use crate::overlay;
 pub const OS_BRIDGE_PORT: u16 = 3011;
 static BRIDGE_STARTED: AtomicBool = AtomicBool::new(false);
 
+fn extract_forbidden_processes(body: &Value) -> Vec<String> {
+    body.get("forbiddenProcesses")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| item.as_str().map(|s| s.trim().to_string()))
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Verifies that the current foreground window matches the task's bound target (and is NOT an
+/// unrelated/forbidden window like OpenCode) before firing OS `SendInput` or `Ctrl+V`.
+fn verify_drive_target(
+    body: &Value,
+    action_name: &str,
+) -> Result<Option<uia::DesktopWindowInfo>, (&'static str, Value)> {
+    let target_hwnd = body
+        .get("targetHwnd")
+        .and_then(|v| v.as_i64())
+        .map(|n| n as isize);
+    let target_title = body.get("targetTitle").and_then(|v| v.as_str());
+    let strict_target = body
+        .get("strictTarget")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let forbidden = extract_forbidden_processes(body);
+
+    if strict_target || !forbidden.is_empty() {
+        match uia::verify_or_focus_target_window(target_hwnd, target_title, strict_target, &forbidden) {
+            Ok(win) => Ok(win),
+            Err(reason) => Err((
+                "200 OK",
+                json!({
+                    "ok": false,
+                    "action": action_name,
+                    "aborted_by_user": false,
+                    "emergency_stopped": false,
+                    "wrong_window": true,
+                    "message": reason,
+                }),
+            )),
+        }
+    } else {
+        let focused = uia::ensure_target_window_focused(target_hwnd, target_title);
+        if focused.is_some() {
+            std::thread::sleep(Duration::from_millis(12));
+        }
+        Ok(focused)
+    }
+}
+
 fn write_json_response(stream: &mut TcpStream, status: &str, body: &Value) {
     let payload = body.to_string();
     let response = format!(
@@ -285,11 +338,6 @@ pub(crate) fn dispatch_bridge_request<R: Runtime>(
             let button = body.get("button").and_then(|v| v.as_str()).unwrap_or("left");
             let click = body.get("click").and_then(|v| v.as_bool()).unwrap_or(true);
             let label = body.get("label").and_then(|v| v.as_str());
-            let target_hwnd = body
-                .get("targetHwnd")
-                .and_then(|v| v.as_i64())
-                .map(|n| n as isize);
-            let target_title = body.get("targetTitle").and_then(|v| v.as_str());
 
             // Task 10A: Optional 6 ms 48×48px Pre-Click ROI Guard (beats stale-frame misclicks!)
             let source_frame_seq = body.get("sourceFrameSeq").and_then(|v| v.as_u64());
@@ -343,34 +391,24 @@ pub(crate) fn dispatch_bridge_request<R: Runtime>(
                 }
             }
 
-            if uia::ensure_target_window_focused(target_hwnd, target_title).is_some() {
-                std::thread::sleep(Duration::from_millis(12));
+            if let Err(err_resp) = verify_drive_target(&body, "drive_click") {
+                return err_resp;
             }
             let res = input::drive_move_and_click(app, x, y, button, click, label);
             ("200 OK", json!(res))
         }
         ("POST", "/drive/type") => {
             let text = body.get("text").and_then(|v| v.as_str()).unwrap_or("");
-            let target_hwnd = body
-                .get("targetHwnd")
-                .and_then(|v| v.as_i64())
-                .map(|n| n as isize);
-            let target_title = body.get("targetTitle").and_then(|v| v.as_str());
-            if uia::ensure_target_window_focused(target_hwnd, target_title).is_some() {
-                std::thread::sleep(Duration::from_millis(15));
+            if let Err(err_resp) = verify_drive_target(&body, "drive_type") {
+                return err_resp;
             }
             let res = input::drive_type_text(app, text);
             ("200 OK", json!(res))
         }
         ("POST", "/drive/hotkey") => {
             let combo = body.get("combo").and_then(|v| v.as_str()).unwrap_or("");
-            let target_hwnd = body
-                .get("targetHwnd")
-                .and_then(|v| v.as_i64())
-                .map(|n| n as isize);
-            let target_title = body.get("targetTitle").and_then(|v| v.as_str());
-            if uia::ensure_target_window_focused(target_hwnd, target_title).is_some() {
-                std::thread::sleep(Duration::from_millis(15));
+            if let Err(err_resp) = verify_drive_target(&body, "drive_hotkey") {
+                return err_resp;
             }
             let res = input::drive_hotkey(combo);
             ("200 OK", json!(res))
@@ -388,13 +426,8 @@ pub(crate) fn dispatch_bridge_request<R: Runtime>(
                 (raw_x.round() as i32, raw_y.round() as i32)
             };
             let label = body.get("label").and_then(|v| v.as_str());
-            let target_hwnd = body
-                .get("targetHwnd")
-                .and_then(|v| v.as_i64())
-                .map(|n| n as isize);
-            let target_title = body.get("targetTitle").and_then(|v| v.as_str());
-            if uia::ensure_target_window_focused(target_hwnd, target_title).is_some() {
-                std::thread::sleep(Duration::from_millis(12));
+            if let Err(err_resp) = verify_drive_target(&body, "drive_move") {
+                return err_resp;
             }
             let res = input::drive_move_and_click(app, x, y, "left", false, label);
             ("200 OK", json!(res))
@@ -414,13 +447,8 @@ pub(crate) fn dispatch_bridge_request<R: Runtime>(
             };
             let button = body.get("button").and_then(|v| v.as_str()).unwrap_or("left");
             let label = body.get("label").and_then(|v| v.as_str());
-            let target_hwnd = body
-                .get("targetHwnd")
-                .and_then(|v| v.as_i64())
-                .map(|n| n as isize);
-            let target_title = body.get("targetTitle").and_then(|v| v.as_str());
-            if uia::ensure_target_window_focused(target_hwnd, target_title).is_some() {
-                std::thread::sleep(Duration::from_millis(12));
+            if let Err(err_resp) = verify_drive_target(&body, if down { "drive_mouse_down" } else { "drive_mouse_up" }) {
+                return err_resp;
             }
             let res = input::drive_mouse_button_state(app, x, y, button, down, label);
             ("200 OK", json!(res))
@@ -428,27 +456,19 @@ pub(crate) fn dispatch_bridge_request<R: Runtime>(
         ("POST", "/drive/key-down") | ("POST", "/drive/key-up") => {
             let down = path == "/drive/key-down";
             let key = body.get("key").and_then(|v| v.as_str()).unwrap_or("");
-            let target_hwnd = body
-                .get("targetHwnd")
-                .and_then(|v| v.as_i64())
-                .map(|n| n as isize);
-            let target_title = body.get("targetTitle").and_then(|v| v.as_str());
-            if down && uia::ensure_target_window_focused(target_hwnd, target_title).is_some() {
-                std::thread::sleep(Duration::from_millis(12));
+            if down {
+                if let Err(err_resp) = verify_drive_target(&body, "drive_key_down") {
+                    return err_resp;
+                }
             }
             let res = input::drive_key_state(key, down);
             ("200 OK", json!(res))
         }
         ("POST", "/drive/scroll") => {
-            let target_hwnd = body
-                .get("targetHwnd")
-                .and_then(|v| v.as_i64())
-                .map(|n| n as isize);
-            let target_title = body.get("targetTitle").and_then(|v| v.as_str());
-            let focused = uia::ensure_target_window_focused(target_hwnd, target_title);
-            if focused.is_some() {
-                std::thread::sleep(Duration::from_millis(12));
-            }
+            let focused = match verify_drive_target(&body, "drive_scroll") {
+                Ok(w) => w,
+                Err(err_resp) => return err_resp,
+            };
             let rect = focused.map(|w| (w.x, w.y, w.width, w.height));
 
             let has_explicit_xy = body.get("x").and_then(|v| v.as_f64()).is_some()
@@ -494,13 +514,8 @@ pub(crate) fn dispatch_bridge_request<R: Runtime>(
                 .get("restoreClipboard")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(true);
-            let target_hwnd = body
-                .get("targetHwnd")
-                .and_then(|v| v.as_i64())
-                .map(|n| n as isize);
-            let target_title = body.get("targetTitle").and_then(|v| v.as_str());
-            if uia::ensure_target_window_focused(target_hwnd, target_title).is_some() {
-                std::thread::sleep(Duration::from_millis(12));
+            if let Err(err_resp) = verify_drive_target(&body, "drive_paste") {
+                return err_resp;
             }
             let res = input::drive_paste_text(text, press_enter, restore);
             ("200 OK", json!(res))
@@ -525,23 +540,13 @@ pub(crate) fn dispatch_bridge_request<R: Runtime>(
                 (raw_x2.round() as i32, raw_y2.round() as i32)
             };
             let label = body.get("label").and_then(|v| v.as_str());
-            let target_hwnd = body
-                .get("targetHwnd")
-                .and_then(|v| v.as_i64())
-                .map(|n| n as isize);
-            let target_title = body.get("targetTitle").and_then(|v| v.as_str());
-            if uia::ensure_target_window_focused(target_hwnd, target_title).is_some() {
-                std::thread::sleep(Duration::from_millis(12));
+            if let Err(err_resp) = verify_drive_target(&body, "drive_drag") {
+                return err_resp;
             }
             let res = input::drive_drag(app, x1, y1, x2, y2, label);
             ("200 OK", json!(res))
         }
         ("POST", "/drive/batch") => {
-            let target_hwnd = body
-                .get("targetHwnd")
-                .and_then(|v| v.as_i64())
-                .map(|n| n as isize);
-            let target_title = body.get("targetTitle").and_then(|v| v.as_str());
             let ops: Vec<input::BatchDriveOp> = body
                 .get("actions")
                 .cloned()
@@ -553,8 +558,8 @@ pub(crate) fn dispatch_bridge_request<R: Runtime>(
                     json!({ "ok": false, "error": "actions array is required." }),
                 )
             } else {
-                if uia::ensure_target_window_focused(target_hwnd, target_title).is_some() {
-                    std::thread::sleep(Duration::from_millis(12));
+                if let Err(err_resp) = verify_drive_target(&body, "drive_batch") {
+                    return err_resp;
                 }
                 let res = input::drive_execute_batch(app, &ops);
                 ("200 OK", json!(res))

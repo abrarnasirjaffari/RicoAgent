@@ -142,6 +142,7 @@ export interface TaskHubRuntimeDeps {
 
 interface InternalTask extends ManagedTaskSnapshot {
   aborted: boolean;
+  abortController: AbortController;
   windowTitle?: string;
   boundHwnd?: number;
   boundTabId?: number;
@@ -151,6 +152,76 @@ interface InternalTask extends ManagedTaskSnapshot {
   guideMode?: boolean;
   cursorPoint?: { x: number; y: number };
   videoIntent?: VideoIntelligenceIntent;
+}
+
+const TARGET_STOP_ALIAS_GROUPS: Array<{ triggers: RegExp; matchers: RegExp }> = [
+  {
+    triggers: /\b(game|gaming|playing|puzzle|wordle|ludo|chess|2048|password|captcha|robot)\b/i,
+    matchers: /\b(game|play|playing|password|neal\.fun|ludo|chess|2048|wordle|poki|sudoku|tetris|snake|captcha|not\s+a\s+robot|not-a-robot)\b/i,
+  },
+  {
+    triggers: /\b(muse|message|messaging|chat|dm|reply)\b/i,
+    matchers: /\b(muse|muse\.ai|message|messaging|chat|whatsapp|slack|discord|gmail|reply|send)\b/i,
+  },
+  {
+    triggers: /\b(deck|slide|slides|design|presentation|canva)\b/i,
+    matchers: /\b(canva|deck|slide|slides|presentation|design|poster|figma)\b/i,
+  },
+  {
+    triggers: /\b(research|search|lookup|pricing|background)\b/i,
+    matchers: /\b(research|search|look\s+up|pricing|compare|check|summarize)\b/i,
+  },
+];
+
+function scoreTaskForStopQuery(task: InternalTask, rawQuery: string): number {
+  const q = rawQuery.trim().toLowerCase();
+  if (!q) return 0;
+  const haystack = [
+    task.title,
+    task.goal,
+    task.url || "",
+    task.boundWindowTitle || "",
+    task.windowTitle || "",
+    task.lane,
+  ]
+    .join(" ")
+    .toLowerCase();
+
+  let score = 0;
+  if (task.id.toLowerCase() === q) return 1000;
+  if (haystack.includes(q)) {
+    score += 120;
+  }
+
+  // Domain/app-name without TLD (e.g. "muse" matches "muse.ai", "canva" matches "canva.com")
+  const qNoTld = q.replace(/\.(com|ai|io|dev|org|net|app|fun|co)$/i, "");
+  if (qNoTld.length >= 2 && qNoTld !== q && haystack.includes(qNoTld)) {
+    score += 110;
+  }
+
+  // Semantic alias matching ("game" matches "neal.fun/password-game", "play ludo", etc.)
+  for (const group of TARGET_STOP_ALIAS_GROUPS) {
+    if (group.triggers.test(q) && group.matchers.test(haystack)) {
+      score += 75;
+    }
+  }
+
+  // Lane keywords ("chrome tab", "background", "screen")
+  if (/\b(chrome|tab|browser)\b/i.test(q) && task.lane === "chrome_tab") score += 45;
+  if (/\b(background|research)\b/i.test(q) && task.lane === "background") score += 45;
+  if (/\b(screen|foreground)\b/i.test(q) && task.lane === "screen") score += 45;
+
+  // Token overlap for multi-word queries ("password game", "whatsapp wasiq")
+  const tokens = q
+    .split(/[^a-z0-9]+/)
+    .filter((tok) => tok.length >= 2 && !["the", "my", "that", "this", "task", "job", "on", "in", "to"].includes(tok));
+  for (const tok of tokens) {
+    if (haystack.includes(tok)) {
+      score += 30;
+    }
+  }
+
+  return score;
 }
 
 function makeShortTitle(goal: string): string {
@@ -956,6 +1027,7 @@ export class RicoMultiTaskHub {
       startedAt: now,
       updatedAt: now,
       aborted: false,
+      abortController: new AbortController(),
       windowTitle: opts.windowTitle,
       preferBackgroundWindow: opts.preferBackgroundWindow,
       deepMode: opts.deepMode,
@@ -1149,6 +1221,7 @@ export class RicoMultiTaskHub {
             boundHwnd: hwnd,
             deepMode: task.deepMode,
             shouldAbort: () => task.aborted,
+            abortSignal: task.abortController.signal,
             getSteeringNotes: () => task.steeringNotes,
             onNote: (note) => getLocalTaskBook().addNote(task.id, note),
             onStep: (step) => {
@@ -1238,6 +1311,8 @@ export class RicoMultiTaskHub {
       goal: task.goal,
       url: targetUrl,
       shouldAbort: () => task.aborted,
+      abortSignal: task.abortController.signal,
+      claimedTabIds: new Set(this.activeChromeTabIds),
       getSteeringNotes: () => task.steeringNotes,
       onTabOpened: (tid) => {
         openedTabId = tid;
@@ -1246,6 +1321,7 @@ export class RicoMultiTaskHub {
         this.emit();
       },
       onProgress: (msg) => {
+        if (task.aborted) return;
         task.stepSummary = msg;
         task.updatedAt = Date.now();
         this.emit();
@@ -1275,7 +1351,8 @@ export class RicoMultiTaskHub {
       task.resultSummary = res.summary;
       getUnifiedLiveBrain().recordBackgroundArtifact(task.title, res.summary);
     } else if (
-      (res.status === "needs_screen_escalation" || task.retryCount < 1) &&
+      !task.aborted &&
+      res.status === "needs_screen_escalation" &&
       task.retryCount < 1
     ) {
       // Self-healing escalation: remember the already-loaded background tab so `drainScreenQueue`
@@ -1546,6 +1623,7 @@ export class RicoMultiTaskHub {
                 guideMode: task.guideMode,
                 cursorPoint: task.cursorPoint,
                 shouldAbort: () => task.aborted,
+                abortSignal: task.abortController.signal,
                 getSteeringNotes: () => task.steeringNotes,
                 onNote: (note) => getLocalTaskBook().addNote(task.id, note),
                 onStep: (step) => {
@@ -1702,30 +1780,165 @@ export class RicoMultiTaskHub {
     return this.getSnapshot().tasks.find((t) => t.id === target.id) ?? null;
   }
 
-  public stopTask(taskId?: string): TaskHubSnapshot {
-    getUnifiedLiveBrain().bumpSteeringRevision("task_hub_stop");
+  private abortSingleTaskInternal(t: InternalTask): void {
+    t.aborted = true;
+    t.abortController.abort();
+    t.status = "stopped";
+    t.stepSummary = "Stopped.";
+    t.resultSummary = "Stopped.";
+    t.updatedAt = Date.now();
+    this.persistTask(t);
+    // Abort ONLY this specific task's Helium/Visual worker — NEVER touch other running tasks!
+    abortRunningHeliumStreamingTask(t.id);
+    if (t.lane === "screen") {
+      abortRunningComputerUseTask();
+      abortRunningVisualTask();
+      if (t.kind === "plan") getStreamingPlanner().stop();
+    }
+  }
 
-    if (taskId) {
-      const t = this.tasks.find((item) => item.id === taskId);
-      if (t && (t.status === "running" || t.status === "queued")) {
-        t.aborted = true;
-        t.status = "stopped";
-        t.stepSummary = "Stopped.";
-        t.resultSummary = "Stopped.";
-        t.updatedAt = Date.now();
-        this.persistTask(t);
-        if (t.lane === "screen") {
-          abortRunningHeliumStreamingTask();
-          abortRunningComputerUseTask();
-          abortRunningVisualTask();
-          if (t.kind === "plan") getStreamingPlanner().stop();
-        }
+  /**
+   * Granular targeted stop (supports stopping 1 specific task out of 5+ running tasks!):
+   * - `taskId`: stops ONLY that exact task ID
+   * - `index`: stops the Nth active/queued task (1-based, or -1 for most recent)
+   * - `currentOnly`: stops ONLY the current foreground/active task (matches `activeWindowTitle` or screen lane)
+   * - `target`: fuzzy-matches active tasks by name/keyword/app/URL (e.g. "game", "password game", "muse", "canva")
+   * - none of the above: stops ALL active/queued tasks across all lanes (NEVER hides/closes Rico!)
+   */
+  public stopTasks(opts?: {
+    taskId?: string;
+    target?: string;
+    index?: number;
+    currentOnly?: boolean;
+    activeWindowTitle?: string;
+  }): {
+    snapshot: TaskHubSnapshot;
+    stoppedTasks: ManagedTaskSnapshot[];
+    message: string;
+  } {
+    getUnifiedLiveBrain().bumpSteeringRevision("task_hub_stop");
+    const active = this.tasks.filter((t) => t.status === "running" || t.status === "queued");
+
+    // 1. Exact taskId
+    if (opts?.taskId?.trim()) {
+      const id = opts.taskId.trim();
+      const match = active.find((t) => t.id === id);
+      if (!match) {
+        return {
+          snapshot: this.getSnapshot(),
+          stoppedTasks: [],
+          message: "Task was not running.",
+        };
       }
+      this.abortSingleTaskInternal(match);
       this.emit();
-      return this.getSnapshot();
+      const snap = this.getSnapshot();
+      const stoppedSnap = snap.tasks.find((item) => item.id === match.id);
+      return {
+        snapshot: snap,
+        stoppedTasks: stoppedSnap ? [stoppedSnap] : [],
+        message: `Stopped "${match.title}".${snap.activeCount > 0 ? ` (${snap.activeCount} other task${snap.activeCount === 1 ? "" : "s"} still running)` : ""}`,
+      };
     }
 
-    // Stop ALL tasks
+    // 2. Indexed task ("stop task 2" / "stop the last task")
+    if (typeof opts?.index === "number" && opts.index !== 0) {
+      const idx = opts.index < 0 ? active.length + opts.index : opts.index - 1;
+      const match = idx >= 0 && idx < active.length ? active[idx] : undefined;
+      if (!match) {
+        return {
+          snapshot: this.getSnapshot(),
+          stoppedTasks: [],
+          message:
+            active.length === 0
+              ? "No active tasks running."
+              : `No task #${opts.index} (${active.length} active).`,
+        };
+      }
+      this.abortSingleTaskInternal(match);
+      this.emit();
+      const snap = this.getSnapshot();
+      const stoppedSnap = snap.tasks.find((item) => item.id === match.id);
+      return {
+        snapshot: snap,
+        stoppedTasks: stoppedSnap ? [stoppedSnap] : [],
+        message: `Stopped task #${idx + 1}: "${match.title}".${snap.activeCount > 0 ? ` (${snap.activeCount} still running)` : ""}`,
+      };
+    }
+
+    // 3. "stop this task" / "stop current task" -> ONLY the active foreground / matching window task!
+    if (opts?.currentOnly) {
+      let match: InternalTask | undefined;
+      const aw = opts.activeWindowTitle?.trim().toLowerCase();
+      if (aw) {
+        match = active.find(
+          (t) =>
+            (t.boundWindowTitle && aw.includes(t.boundWindowTitle.toLowerCase())) ||
+            (t.windowTitle && aw.includes(t.windowTitle.toLowerCase())) ||
+            (t.url && aw.includes(t.url.replace(/^https?:\/\/(?:www\.)?/i, "").split("/")[0].toLowerCase()))
+        );
+      }
+      if (!match) {
+        match =
+          active.find((t) => t.lane === "screen" && t.status === "running") ??
+          [...active].reverse().find((t) => t.status === "running") ??
+          active[active.length - 1];
+      }
+      if (!match) {
+        return {
+          snapshot: this.getSnapshot(),
+          stoppedTasks: [],
+          message: "No active task to stop.",
+        };
+      }
+      this.abortSingleTaskInternal(match);
+      this.emit();
+      const snap = this.getSnapshot();
+      const stoppedSnap = snap.tasks.find((item) => item.id === match.id);
+      return {
+        snapshot: snap,
+        stoppedTasks: stoppedSnap ? [stoppedSnap] : [],
+        message: `Stopped "${match.title}".${snap.activeCount > 0 ? ` (${snap.activeCount} other task${snap.activeCount === 1 ? "" : "s"} still running)` : ""}`,
+      };
+    }
+
+    // 4. Fuzzy target query ("stop the game", "stop muse", "cancel password game")
+    if (opts?.target?.trim()) {
+      const q = opts.target.trim();
+      const scored = active
+        .map((t) => ({ task: t, score: scoreTaskForStopQuery(t, q) }))
+        .filter((x) => x.score > 0)
+        .sort((a, b) => b.score - a.score);
+
+      if (scored.length === 0) {
+        return {
+          snapshot: this.getSnapshot(),
+          stoppedTasks: [],
+          message:
+            active.length === 0
+              ? "No active tasks running."
+              : `No active task matched "${q}" — kept ${active.length} running task${active.length === 1 ? "" : "s"} untouched.`,
+        };
+      }
+
+      const bestScore = scored[0].score;
+      const toStop = scored.filter((x) => x.score === bestScore).map((x) => x.task);
+      for (const t of toStop) {
+        this.abortSingleTaskInternal(t);
+      }
+      this.emit();
+      const snap = this.getSnapshot();
+      const stoppedIds = new Set(toStop.map((t) => t.id));
+      const stoppedSnaps = snap.tasks.filter((item) => stoppedIds.has(item.id));
+      const names = toStop.map((t) => `"${t.title}"`).join(", ");
+      return {
+        snapshot: snap,
+        stoppedTasks: stoppedSnaps,
+        message: `Stopped ${names}.${snap.activeCount > 0 ? ` (${snap.activeCount} other task${snap.activeCount === 1 ? "" : "s"} still running)` : ""}`,
+      };
+    }
+
+    // 5. Global Stop ALL tasks (explicit "stop everything" / "stop all" / Esc Esc)
     abortRunningHeliumStreamingTask();
     abortRunningComputerUseTask();
     abortRunningVisualTask();
@@ -1735,18 +1948,31 @@ export class RicoMultiTaskHub {
       ext.emergencyStop("Stopped all tasks");
     }
     void stopOsEngineViaBridge();
-    for (const t of this.tasks) {
-      if (t.status === "running" || t.status === "queued") {
-        t.aborted = true;
-        t.status = "stopped";
-        t.stepSummary = "Stopped.";
-        t.resultSummary = "Stopped.";
-        t.updatedAt = Date.now();
-        this.persistTask(t);
-      }
+    const stoppedIds = new Set<string>();
+    for (const t of active) {
+      t.aborted = true;
+      t.abortController.abort();
+      t.status = "stopped";
+      t.stepSummary = "Stopped.";
+      t.resultSummary = "Stopped.";
+      t.updatedAt = Date.now();
+      this.persistTask(t);
+      stoppedIds.add(t.id);
     }
     this.emit();
-    return this.getSnapshot();
+    const snap = this.getSnapshot();
+    return {
+      snapshot: snap,
+      stoppedTasks: snap.tasks.filter((item) => stoppedIds.has(item.id)),
+      message:
+        stoppedIds.size > 0
+          ? `Stopped all ${stoppedIds.size} task${stoppedIds.size === 1 ? "" : "s"}.`
+          : "Stopped.",
+    };
+  }
+
+  public stopTask(taskId?: string): TaskHubSnapshot {
+    return this.stopTasks(taskId ? { taskId } : undefined).snapshot;
   }
 
   public dismissTask(taskId: string): TaskHubSnapshot {
@@ -1756,7 +1982,7 @@ export class RicoMultiTaskHub {
   }
 }
 
-const TASK_HUB_SINGLETON_VERSION = 111;
+const TASK_HUB_SINGLETON_VERSION = 112;
 
 const globalForTaskHub = globalThis as unknown as {
   __ricoMultiTaskHub?: RicoMultiTaskHub;

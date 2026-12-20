@@ -299,11 +299,32 @@ chrome.runtime.onMessage.addListener((message: CoreToExtensionMessage, _sender, 
             sel.removeAllRanges();
             sel.addRange(range);
           }
-          const inserted =
-            typeof document.execCommand === "function" &&
-            document.execCommand("insertText", false, text);
-          if (!inserted || (el.innerText || "").replace(/\s+$/, "") !== text.replace(/\s+$/, "")) {
-            el.textContent = text;
+          // Try synthetic ClipboardEvent('paste') / beforeinput first for ProseMirror, Lexical, Slate,
+          // and React rich-text chat inputs (muse.ai, ChatGPT, Notion, WhatsApp Web, Password Game)
+          // — ZERO OS clipboard access, 100% isolated inside this Chrome tab!
+          let applied = false;
+          try {
+            const dt = new DataTransfer();
+            dt.setData("text/plain", text);
+            const pasteEv = new ClipboardEvent("paste", {
+              bubbles: true,
+              cancelable: true,
+              clipboardData: dt,
+            });
+            el.dispatchEvent(pasteEv);
+            if ((el.innerText || "").replace(/\s+$/, "") === text.replace(/\s+$/, "")) {
+              applied = true;
+            }
+          } catch {
+            // DataTransfer/ClipboardEvent fallback below
+          }
+          if (!applied) {
+            const inserted =
+              typeof document.execCommand === "function" &&
+              document.execCommand("insertText", false, text);
+            if (!inserted || (el.innerText || "").replace(/\s+$/, "") !== text.replace(/\s+$/, "")) {
+              el.textContent = text;
+            }
           }
         } catch {
           el.textContent = text;
@@ -418,15 +439,21 @@ chrome.runtime.onMessage.addListener((message: CoreToExtensionMessage, _sender, 
     ) {
       const targetAtPt = document.elementFromPoint(message.x, message.y) as HTMLElement | null;
       if (targetAtPt) {
+        lastInteractedElement = targetAtPt;
         const opts: MouseEventInit = {
           bubbles: true,
           cancelable: true,
           clientX: message.x,
           clientY: message.y,
         };
+        targetAtPt.dispatchEvent(new PointerEvent("pointerdown", { ...opts, pointerId: 1 }));
         targetAtPt.dispatchEvent(new MouseEvent("mousedown", opts));
+        targetAtPt.dispatchEvent(new PointerEvent("pointerup", { ...opts, pointerId: 1 }));
         targetAtPt.dispatchEvent(new MouseEvent("mouseup", opts));
         targetAtPt.dispatchEvent(new MouseEvent("click", opts));
+        if (typeof targetAtPt.focus === "function") {
+          targetAtPt.focus({ preventScroll: isBg });
+        }
         sendResponse({
           type: "act_result",
           requestId: message.requestId,
@@ -440,13 +467,19 @@ chrome.runtime.onMessage.addListener((message: CoreToExtensionMessage, _sender, 
     if (message.action === "select" && target instanceof HTMLSelectElement) {
       if (!isBg) renderHighlight(message.elementRef, "Selecting");
       const desired = (message.text ?? "").trim();
-      const matchedOpt = Array.from(target.options).find(
-        (opt) =>
-          opt.value.toLowerCase() === desired.toLowerCase() ||
-          opt.text.trim().toLowerCase() === desired.toLowerCase() ||
-          opt.text.trim().toLowerCase().includes(desired.toLowerCase())
-      );
+      const desiredLower = desired.toLowerCase();
+      const opts = Array.from(target.options);
+      // 2-pass match: exact match FIRST (so "Seed" NEVER wrongly matches "Pre-Seed"!),
+      // substring fallback only if no exact match exists!
+      const matchedOpt =
+        opts.find(
+          (opt) =>
+            opt.value.trim().toLowerCase() === desiredLower ||
+            opt.text.trim().toLowerCase() === desiredLower
+        ) ??
+        opts.find((opt) => opt.text.trim().toLowerCase().includes(desiredLower));
       target.value = matchedOpt ? matchedOpt.value : desired;
+      target.dispatchEvent(new Event("input", { bubbles: true }));
       target.dispatchEvent(new Event("change", { bubbles: true }));
       sendResponse({ type: "act_result", requestId: message.requestId, ok: true });
       return true;
@@ -465,15 +498,31 @@ chrome.runtime.onMessage.addListener((message: CoreToExtensionMessage, _sender, 
           ? document.activeElement
           : null;
       const pressTarget = target ?? docActive ?? lastInteractedElement ?? document.body;
-      pressTarget.dispatchEvent(
-        new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true })
-      );
-      pressTarget.dispatchEvent(
-        new KeyboardEvent("keypress", { key, bubbles: true, cancelable: true })
-      );
-      pressTarget.dispatchEvent(
-        new KeyboardEvent("keyup", { key, bubbles: true, cancelable: true })
-      );
+      const keyCodeMap: Record<string, { code: string; keyCode: number }> = {
+        Enter: { code: "Enter", keyCode: 13 },
+        Tab: { code: "Tab", keyCode: 9 },
+        Escape: { code: "Escape", keyCode: 27 },
+        Backspace: { code: "Backspace", keyCode: 8 },
+        Delete: { code: "Delete", keyCode: 46 },
+        ArrowUp: { code: "ArrowUp", keyCode: 38 },
+        ArrowDown: { code: "ArrowDown", keyCode: 40 },
+        ArrowLeft: { code: "ArrowLeft", keyCode: 37 },
+        ArrowRight: { code: "ArrowRight", keyCode: 39 },
+        " ": { code: "Space", keyCode: 32 },
+        Space: { code: "Space", keyCode: 32 },
+      };
+      const meta = keyCodeMap[key];
+      const kbInit: KeyboardEventInit = {
+        key: key === "Space" ? " " : key,
+        code: meta?.code,
+        keyCode: meta?.keyCode,
+        which: meta?.keyCode,
+        bubbles: true,
+        cancelable: true,
+      };
+      pressTarget.dispatchEvent(new KeyboardEvent("keydown", kbInit));
+      pressTarget.dispatchEvent(new KeyboardEvent("keypress", kbInit));
+      pressTarget.dispatchEvent(new KeyboardEvent("keyup", kbInit));
       if (
         key === "Enter" &&
         (pressTarget instanceof HTMLInputElement || pressTarget instanceof HTMLTextAreaElement) &&

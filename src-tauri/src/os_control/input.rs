@@ -1,8 +1,15 @@
 use serde::{Deserialize, Serialize};
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, Runtime};
 
 use crate::os_control::safety;
+
+static CLIPBOARD_MUTEX: OnceLock<Mutex<()>> = OnceLock::new();
+
+fn clipboard_lock() -> &'static Mutex<()> {
+    CLIPBOARD_MUTEX.get_or_init(|| Mutex::new(()))
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct DriveActionResult {
@@ -643,11 +650,12 @@ pub fn drive_mouse_button_state<R: Runtime>(
     }
 }
 
-/// Types arbitrary Unicode text safely with ZERO typos or dropped characters:
-/// - Any string >= 8 characters or containing newlines routes atomically through
-///   Win32 `CF_UNICODETEXT` clipboard paste (`Ctrl+V`) so Electron/WhatsApp/Chrome/editors
-///   receive 100% exact text in ~20 ms with zero dropped or transposed keys!
-/// - Tiny 1–7 char inputs use paced `SendInput` (`KEYEVENTF_UNICODE`, >= 8 ms spacing).
+/// Types arbitrary Unicode text safely WITHOUT touching the shared OS clipboard:
+/// - Never hijacks Windows `CF_UNICODETEXT` or fires `Ctrl+V` (preventing clipboard races
+///   and accidental pastes when multitasking!).
+/// - Short ASCII inputs (<= 10 chars, single-line) use real virtual-key events with scan codes
+///   so DirectInput/WebGL/Canvas games receive hardware keydowns; longer/Unicode/multiline strings
+///   use fast zero-clipboard `SendInput(KEYEVENTF_UNICODE)`.
 pub fn drive_type_text<R: Runtime>(app: &AppHandle<R>, text: &str) -> DriveActionResult {
     if safety::is_emergency_stopped() {
         return DriveActionResult {
@@ -661,30 +669,28 @@ pub fn drive_type_text<R: Runtime>(app: &AppHandle<R>, text: &str) -> DriveActio
 
     #[cfg(target_os = "windows")]
     {
-        if text.chars().count() >= 8 || text.contains('\n') {
-            let pasted = drive_paste_text(text, false, true);
-            if pasted.ok {
-                return DriveActionResult {
-                    ok: true,
-                    action: "drive_type".into(),
-                    aborted_by_user: false,
-                    emergency_stopped: false,
-                    message: format!("Entered {} characters cleanly via clipboard.", text.chars().count()),
-                };
-            }
-        }
-
         use windows::Win32::UI::Input::KeyboardAndMouse::{
             MapVirtualKeyW, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP,
             KEYEVENTF_UNICODE, MAPVK_VK_TO_VSC, VIRTUAL_KEY, VK_RETURN, VK_SHIFT, VK_SPACE,
         };
 
+        let char_count = text.chars().count();
+        let use_vk_for_short_game_keys = char_count <= 10 && !text.contains('\n');
         let speed = safety::get_cursor_speed();
-        let char_delay_ms = match speed {
-            safety::CursorSpeed::Deliberate => 18,
-            safety::CursorSpeed::Balanced => 12,
-            safety::CursorSpeed::Fast => 9,
-            safety::CursorSpeed::Turbo => 8,
+        let char_delay_ms = if char_count > 16 {
+            match speed {
+                safety::CursorSpeed::Deliberate => 6,
+                safety::CursorSpeed::Balanced => 3,
+                safety::CursorSpeed::Fast => 2,
+                safety::CursorSpeed::Turbo => 1,
+            }
+        } else {
+            match speed {
+                safety::CursorSpeed::Deliberate => 16,
+                safety::CursorSpeed::Balanced => 10,
+                safety::CursorSpeed::Fast => 7,
+                safety::CursorSpeed::Turbo => 5,
+            }
         };
 
         for ch in text.chars() {
@@ -696,6 +702,10 @@ pub fn drive_type_text<R: Runtime>(app: &AppHandle<R>, text: &str) -> DriveActio
                     emergency_stopped: true,
                     message: "Typing halted by Emergency Stop (Esc Esc).".into(),
                 };
+            }
+
+            if ch == '\r' {
+                continue;
             }
 
             if ch == '\n' {
@@ -726,12 +736,15 @@ pub fn drive_type_text<R: Runtime>(app: &AppHandle<R>, text: &str) -> DriveActio
                 unsafe {
                     SendInput(&[down, up], std::mem::size_of::<INPUT>() as i32);
                 }
+                if char_delay_ms > 0 {
+                    std::thread::sleep(Duration::from_millis(char_delay_ms));
+                }
                 continue;
             }
 
-            // Real virtual-key events with hardware scan codes + 10 ms key hold so BOTH <input>
+            // Real virtual-key events with hardware scan codes for short inputs so BOTH <input>
             // fields AND DirectInput/WebGL/Canvas games (Level Devil, Wordle, Canva, Figma) receive every key!
-            if ch.is_ascii_alphanumeric() || ch == ' ' {
+            if use_vk_for_short_game_keys && (ch.is_ascii_alphanumeric() || ch == ' ') {
                 let vk = if ch == ' ' {
                     VK_SPACE
                 } else {
@@ -1462,6 +1475,9 @@ pub fn drive_paste_text(
 
     #[cfg(target_os = "windows")]
     {
+        // Serialize global clipboard access so concurrent tasks can NEVER stomp on each other!
+        let _clip_guard = clipboard_lock().lock().unwrap_or_else(|e| e.into_inner());
+
         let prev_clipboard = if restore_clipboard {
             read_clipboard_unicode_text()
         } else {

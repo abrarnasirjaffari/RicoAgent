@@ -111,6 +111,8 @@ export interface HeliumActionOutcome {
   ok: boolean;
   summary: string;
   staleRoi?: boolean;
+  wrongWindow?: boolean;
+  openedTabId?: number;
   needsDriveEscalation?: boolean;
   blockedBySafety?: boolean;
   safetyReason?: string;
@@ -131,6 +133,10 @@ export type HeliumActionExecutor = (
     frame: HeliumScreenFrame;
     executionMode?: "drive" | "background";
     boundHwnd?: number;
+    boundTabId?: number;
+    lockedTargetHwnd?: number;
+    lockedTargetTitle?: string;
+    forbiddenProcesses?: string[];
     shouldAbort: () => boolean;
   }
 ) => Promise<HeliumActionOutcome>;
@@ -159,6 +165,7 @@ export type HeliumStreamTurnGenerator = (opts: {
   mediaResolution: "MEDIA_RESOLUTION_MEDIUM" | "MEDIA_RESOLUTION_HIGH";
   apiKey?: string;
   shouldAbort: () => boolean;
+  abortSignal?: AbortSignal;
 }) => AsyncGenerator<
   ParsedCommandLine,
   {
@@ -204,6 +211,8 @@ export interface HeliumStreamingTaskOptions {
   getChromeDom?: () => Promise<SemanticDomSnapshot | null>;
   getWindowsUia?: (hwnd?: number) => Promise<OsBridgeUiaSnapshot | null>;
   shouldAbort?: () => boolean;
+  /** Per-task AbortSignal so stopping this specific task cancels in-flight SSE streams in < 1 ms! */
+  abortSignal?: AbortSignal;
   getSteeringNotes?: () => string[];
   onNote?: (note: string) => void;
   onStep?: (step: VisualLoopStep) => void;
@@ -248,11 +257,36 @@ export interface RecentTaskEntry {
 
 const globalHeliumState = globalThis as unknown as {
   __ricoHeliumStreamingAbort?: boolean;
+  __ricoHeliumTaskAbortMap?: Map<string, AbortController>;
   __ricoRecentTaskMemory?: RecentTaskEntry[];
 };
 
-export function abortRunningHeliumStreamingTask(): void {
+function getHeliumTaskAbortMap(): Map<string, AbortController> {
+  if (!globalHeliumState.__ricoHeliumTaskAbortMap) {
+    globalHeliumState.__ricoHeliumTaskAbortMap = new Map();
+  }
+  return globalHeliumState.__ricoHeliumTaskAbortMap;
+}
+
+/**
+ * Aborts EITHER one specific Helium task (leaving all other running tasks untouched!)
+ * OR all running screen Helium tasks when `taskId` is omitted.
+ */
+export function abortRunningHeliumStreamingTask(taskId?: string): void {
+  const map = getHeliumTaskAbortMap();
+  if (taskId) {
+    const ctrl = map.get(taskId);
+    if (ctrl) {
+      ctrl.abort();
+      map.delete(taskId);
+    }
+    return;
+  }
   globalHeliumState.__ricoHeliumStreamingAbort = true;
+  for (const ctrl of Array.from(map.values())) {
+    ctrl.abort();
+  }
+  map.clear();
   getUnifiedLiveBrain().bumpSteeringRevision("abort_helium_streaming_task");
 }
 
@@ -422,6 +456,7 @@ export async function* streamHeliumCommandLines(opts: {
   mediaResolution: "MEDIA_RESOLUTION_MEDIUM" | "MEDIA_RESOLUTION_HIGH";
   apiKey?: string;
   shouldAbort: () => boolean;
+  abortSignal?: AbortSignal;
 }): AsyncGenerator<
   ParsedCommandLine,
   {
@@ -499,8 +534,20 @@ export async function* streamHeliumCommandLines(opts: {
   ];
 
   for (const candidate of candidates) {
+    if (opts.shouldAbort() || opts.abortSignal?.aborted) {
+      return {
+        ok: false,
+        provider: candidate.model,
+        linesYielded: 0,
+        ttftMs: 0,
+        totalMs: 0,
+        rawLines: [],
+      };
+    }
     const t0 = Date.now();
     const controller = new AbortController();
+    const onExternalAbort = () => controller.abort();
+    opts.abortSignal?.addEventListener("abort", onExternalAbort, { once: true });
     // 5.2s TTFT watchdog on fast MINIMAL turns (9.5s on LOW deep-inspection turns) so a rare spike never freezes for 14s!
     const ttftWatchdogMs =
       candidate.model === HELIUM_STREAMING_MODEL
@@ -628,6 +675,16 @@ export async function* streamHeliumCommandLines(opts: {
       }
       continue;
     } catch {
+      if (opts.shouldAbort() || opts.abortSignal?.aborted) {
+        return {
+          ok: false,
+          provider: candidate.model,
+          linesYielded: yielded,
+          ttftMs: ttftMs || Date.now() - t0,
+          totalMs: Date.now() - t0,
+          rawLines,
+        };
+      }
       if (yielded > 0) {
         return {
           ok: true,
@@ -642,6 +699,7 @@ export async function* streamHeliumCommandLines(opts: {
     } finally {
       clearTimeout(timer);
       clearTimeout(ttftTimer);
+      opts.abortSignal?.removeEventListener("abort", onExternalAbort);
     }
   }
 
@@ -776,12 +834,31 @@ export async function executeHeliumStreamAction(
     frame: HeliumScreenFrame;
     executionMode?: "drive" | "background";
     boundHwnd?: number;
+    boundTabId?: number;
+    lockedTargetHwnd?: number;
+    lockedTargetTitle?: string;
+    forbiddenProcesses?: string[];
     shouldAbort: () => boolean;
   }
 ): Promise<HeliumActionOutcome> {
+  if (ctx.shouldAbort()) {
+    return { ok: false, summary: "Stopped by user.", error: "aborted" };
+  }
   const isBgWindow =
     ctx.executionMode === "background" && typeof ctx.boundHwnd === "number" && ctx.boundHwnd > 0;
   const bgHwnd = isBgWindow ? ctx.boundHwnd! : undefined;
+  const driveGuard = {
+    ...(typeof ctx.lockedTargetHwnd === "number" && ctx.lockedTargetHwnd > 0
+      ? { targetHwnd: ctx.lockedTargetHwnd }
+      : {}),
+    ...(ctx.lockedTargetTitle ? { targetTitle: ctx.lockedTargetTitle } : {}),
+    ...(typeof ctx.lockedTargetHwnd === "number" || ctx.lockedTargetTitle
+      ? { strictTarget: true }
+      : {}),
+    ...(ctx.forbiddenProcesses && ctx.forbiddenProcesses.length > 0
+      ? { forbiddenProcesses: ctx.forbiddenProcesses }
+      : {}),
+  };
 
   // Optional 0 ms deterministic safety gate (currently disabled when LIVE_GUARDRAILS_ENABLED=false)
   if (
@@ -803,13 +880,14 @@ export async function executeHeliumStreamAction(
     }
   }
 
-  // 1. Chrome Extension `@eN` Fast Lane
+  // 1. Chrome Extension `@eN` Fast Lane (strictly scoped to this task's `boundTabId` when known!)
   if (action.ref) {
     const ext = getChromeExtensionBridge();
     if (ext.isConnected()) {
       try {
         if (action.action === "type" || action.action === "paste") {
           const r = await ext.act({
+            ...(typeof ctx.boundTabId === "number" ? { tabId: ctx.boundTabId } : {}),
             action: "type",
             elementRef: action.ref,
             text: action.text ?? "",
@@ -828,7 +906,11 @@ export async function executeHeliumStreamAction(
             : action.action === "right_click"
               ? "right_click"
               : "click";
-        const r = await ext.act({ action: domOp, elementRef: action.ref });
+        const r = await ext.act({
+          ...(typeof ctx.boundTabId === "number" ? { tabId: ctx.boundTabId } : {}),
+          action: domOp,
+          elementRef: action.ref,
+        });
         return {
           ok: r.ok,
           summary: r.summary || `${domOp} ${action.ref}`,
@@ -1026,10 +1108,19 @@ export async function executeHeliumStreamAction(
       button,
       click: true,
       label: action.label?.slice(0, 48),
+      ...driveGuard,
       ...(typeof ctx.frame.seq === "number" ? { sourceFrameSeq: ctx.frame.seq } : {}),
     });
     if (!res) {
       return { ok: false, summary: "OS bridge offline for click.", error: "os_bridge_offline" };
+    }
+    if (res.wrong_window) {
+      return {
+        ok: false,
+        wrongWindow: true,
+        summary: res.message,
+        error: "wrong_window",
+      };
     }
     if (res.stale_roi) {
       return {
@@ -1077,7 +1168,16 @@ export async function executeHeliumStreamAction(
       y2: ey,
       normalized: true,
       label: action.label?.slice(0, 48),
+      ...driveGuard,
     });
+    if (res?.wrong_window) {
+      return {
+        ok: false,
+        wrongWindow: true,
+        summary: res.message,
+        error: "wrong_window",
+      };
+    }
     return {
       ok: Boolean(res?.ok),
       summary: res?.ok
@@ -1089,7 +1189,8 @@ export async function executeHeliumStreamAction(
     };
   }
 
-  // 5. Paste / Type
+  // 5. Paste / Type (Zero-clipboard typing by default! Explicit paste ALWAYS enforces strictTarget
+  //    + forbiddenProcesses so Ctrl+V can NEVER leak into OpenCode or an unrelated window!)
   if (action.action === "paste" || action.action === "type") {
     const text = String(action.text ?? "");
     if (isBgWindow && bgHwnd) {
@@ -1108,16 +1209,26 @@ export async function executeHeliumStreamAction(
         error: bgRes?.ok ? undefined : bgRes?.message,
       };
     }
+    // Prefer zero-clipboard Unicode SendInput for normal single-line strings (<= 60 chars) so we
+    // never fight over the shared Windows clipboard; reserve clipboard paste for long/multiline text.
     const usePaste =
-      action.action === "paste" ||
-      text.length > 18 ||
+      text.length > 60 ||
       /[\r\n]/.test(text) ||
-      /[^\x20-\x7e]/.test(text);
+      (action.action === "paste" && text.length > 32);
     if (usePaste) {
       const res = await drivePasteOsViaBridge(text, {
         pressEnter: Boolean(action.press_enter),
         restoreClipboard: true,
+        ...driveGuard,
       });
+      if (res?.wrong_window) {
+        return {
+          ok: false,
+          wrongWindow: true,
+          summary: res.message,
+          error: "wrong_window",
+        };
+      }
       return {
         ok: Boolean(res?.ok),
         summary: res?.ok ? `Pasted ${text.length} chars` : res?.message || "Paste failed",
@@ -1127,9 +1238,17 @@ export async function executeHeliumStreamAction(
         error: res?.ok ? undefined : res?.message,
       };
     }
-    const res = await driveTypeOsViaBridge(text);
+    const res = await driveTypeOsViaBridge(text, driveGuard);
+    if (res?.wrong_window) {
+      return {
+        ok: false,
+        wrongWindow: true,
+        summary: res.message,
+        error: "wrong_window",
+      };
+    }
     if (res?.ok && action.press_enter) {
-      await driveHotkeyOsViaBridge("Enter");
+      await driveHotkeyOsViaBridge("Enter", driveGuard);
     }
     return {
       ok: Boolean(res?.ok),
@@ -1157,7 +1276,15 @@ export async function executeHeliumStreamAction(
         error: bgKey?.ok ? undefined : bgKey?.message,
       };
     }
-    const res = await driveHotkeyOsViaBridge(action.combo);
+    const res = await driveHotkeyOsViaBridge(action.combo, driveGuard);
+    if (res?.wrong_window) {
+      return {
+        ok: false,
+        wrongWindow: true,
+        summary: res.message,
+        error: "wrong_window",
+      };
+    }
     return {
       ok: Boolean(res?.ok),
       summary: res?.ok ? `Pressed ${action.combo}` : res?.message || "Hotkey failed",
@@ -1203,7 +1330,16 @@ export async function executeHeliumStreamAction(
       normalized: true,
       direction,
       magnitude,
+      ...driveGuard,
     });
+    if (res?.wrong_window) {
+      return {
+        ok: false,
+        wrongWindow: true,
+        summary: res.message,
+        error: "wrong_window",
+      };
+    }
     return {
       ok: Boolean(res?.ok),
       summary: res?.ok ? `Scrolled ${direction} (${magnitude})` : res?.message || "Scroll failed",
@@ -1224,6 +1360,7 @@ export async function executeHeliumStreamAction(
         return {
           ok: true,
           summary: `Opened ${tab.url} in real Chrome`,
+          openedTabId: tab.tabId,
           usedExtensionDom: true,
         };
       } catch {
@@ -1383,13 +1520,41 @@ export async function runHeliumStreamingTask(
   const isBgWindow = executionMode === "background";
   const boundHwnd = isBgWindow ? opts.boundHwnd! : undefined;
 
+  const taskAbortController = new AbortController();
+  const activeTaskId = opts.taskId || `hs_${startedAt}_${Math.random().toString(36).slice(2, 6)}`;
+  const onExternalAbort = () => taskAbortController.abort();
+  opts.abortSignal?.addEventListener("abort", onExternalAbort, { once: true });
+  getHeliumTaskAbortMap().set(activeTaskId, taskAbortController);
+
   if (!isBgWindow) {
     globalHeliumState.__ricoHeliumStreamingAbort = false;
   }
 
+  const shouldAbort = () =>
+    Boolean(
+      taskAbortController.signal.aborted ||
+        opts.abortSignal?.aborted ||
+        (!isBgWindow && globalHeliumState.__ricoHeliumStreamingAbort) ||
+        opts.shouldAbort?.()
+    );
+
+  // Protect OpenCode (and unrelated dev shells) from accidental background typing/pasting
+  // whenever the user's goal is NOT explicitly about OpenCode!
+  const goalTargetsOpenCode = /\bopen\s*code\b/i.test(opts.goal);
+  const forbiddenProcesses = goalTargetsOpenCode ? [] : ["opencode"];
+
+  const cleanupTaskAbort = () => {
+    opts.abortSignal?.removeEventListener("abort", onExternalAbort);
+    const map = getHeliumTaskAbortMap();
+    if (map.get(activeTaskId) === taskAbortController) {
+      map.delete(activeTaskId);
+    }
+  };
+
   const isCustomDriver = Boolean(opts.streamTurn);
   const apiKey = opts.apiKey || getConfiguredGeminiApiKey();
   if (!apiKey && !isCustomDriver) {
+    cleanupTaskAbort();
     return {
       ok: false,
       status: "error",
@@ -1430,10 +1595,6 @@ export async function runHeliumStreamingTask(
   const captureZoomFn = opts.captureZoom ?? defaultCaptureZoom;
   const executeFn = opts.executeAction ?? executeHeliumStreamAction;
   const streamFn = opts.streamTurn ?? streamHeliumCommandLines;
-  const shouldAbort = () =>
-    Boolean(
-      (!isBgWindow && globalHeliumState.__ricoHeliumStreamingAbort) || opts.shouldAbort?.()
-    );
 
   // Warm persistent Rust WS + clear any stale emergency-stop flag on brand-new user task start!
   if (!opts.executeAction) {
@@ -1466,6 +1627,7 @@ export async function runHeliumStreamingTask(
   // Initial capture: PrintWindow (for `bg_window`) or Task 10A 1024px JPEG DXGI ring (for `screen`)
   let currentFrame = await captureFn(true);
   if (!currentFrame.ok || !currentFrame.base64) {
+    cleanupTaskAbort();
     const errMsg = currentFrame.error || "Failed to capture initial desktop frame.";
     await recorder.finish("error", errMsg);
     return {
@@ -1519,6 +1681,14 @@ export async function runHeliumStreamingTask(
   let zoomRecoveries = 0;
   let roiAborts = 0;
   let consecutiveNoChange = 0;
+  let consecutiveWrongWindow = 0;
+  let consecutiveTurnErrors = 0;
+  let lockedTargetHwnd: number | undefined = boundHwnd;
+  let lockedTargetTitle: string | undefined =
+    opts.windowTitle && !(!goalTargetsOpenCode && /\bopencode\b/i.test(opts.windowTitle))
+      ? opts.windowTitle
+      : undefined;
+  let boundTabId: number | undefined;
   let lastVerifyPageSig = "";
   let consecutiveFailedSubmits = 0;
   let pendingZoomFrame: {
@@ -1536,6 +1706,7 @@ export async function runHeliumStreamingTask(
     summary: string,
     extra?: { safetyReason?: string }
   ): Promise<HeliumStreamingTaskResult> => {
+    cleanupTaskAbort();
     strategist.abort();
     const recorderStatus = status === "needs_drive_escalation" ? "stopped" : status;
     await recorder.finish(recorderStatus, summary);
@@ -1590,6 +1761,20 @@ export async function runHeliumStreamingTask(
       }
     }
 
+    // Update bound target window automatically once a valid non-OpenCode/non-Rico target window is active
+    if (
+      !isBgWindow &&
+      currentFrame.activeHwnd &&
+      currentFrame.activeWindow &&
+      !/rico\s+(?:live\s+pill|screen\s+overlay)/i.test(currentFrame.activeWindow) &&
+      (goalTargetsOpenCode || !/\bopencode\b/i.test(currentFrame.activeWindow))
+    ) {
+      if (!lockedTargetHwnd) {
+        lockedTargetHwnd = currentFrame.activeHwnd;
+        lockedTargetTitle = currentFrame.activeWindow;
+      }
+    }
+
     // Gather pre-attached hybrid controls (Chrome `@eN` DOM, Windows UIA `#N`, Window Geometry) in parallel!
     const needsWindowList =
       turn === 1 || /\b(window|left|right|behind|switch|close\s+the\s+app|minimize|maximize)\b/i.test(opts.goal);
@@ -1613,7 +1798,7 @@ export async function runHeliumStreamingTask(
               ) {
                 return null;
               }
-              return ext.snapshotDom().catch(() => null);
+              return ext.snapshotDom(boundTabId).catch(() => null);
             })(),
       opts.getWindowsUia
         ? opts.getWindowsUia(targetUiaHwnd).catch(() => null)
@@ -1775,6 +1960,8 @@ export async function runHeliumStreamingTask(
     let needsDriveEscalationReason: string | null = null;
     let stoppedReason: string | null = null;
     let turnHadError = false;
+    let turnHadWrongWindow = false;
+    let wrongWindowMessage = "";
     let turnHadRoiAbort = false;
     let usedExtensionDom = false;
     let usedFastPaste = false;
@@ -1797,6 +1984,7 @@ export async function runHeliumStreamingTask(
       mediaResolution: turnMediaRes,
       apiKey: apiKey ?? undefined,
       shouldAbort,
+      abortSignal: taskAbortController.signal,
     });
 
     let streamMeta: {
@@ -1864,6 +2052,10 @@ export async function runHeliumStreamingTask(
           frame: currentFrame,
           executionMode,
           boundHwnd,
+          boundTabId,
+          lockedTargetHwnd,
+          lockedTargetTitle,
+          forbiddenProcesses,
           shouldAbort,
         });
         const actDur = Date.now() - actT0;
@@ -1871,6 +2063,16 @@ export async function runHeliumStreamingTask(
         totalActionsExecuted += 1;
         executedCmdRawLines.push(cmd.raw);
 
+        if (typeof outcome.openedTabId === "number") {
+          boundTabId = outcome.openedTabId;
+          // Clear previous locked HWND so next turn binds cleanly to the newly opened Chrome window
+          lockedTargetHwnd = undefined;
+          lockedTargetTitle = "Google Chrome";
+        } else if (act.action === "launch" || act.action === "focus") {
+          // Intentionally switched apps -> update target window lock on next capture
+          lockedTargetHwnd = undefined;
+          lockedTargetTitle = act.app || undefined;
+        }
         if (outcome.usedExtensionDom) usedExtensionDom = true;
         if (outcome.usedFastPaste) usedFastPaste = true;
 
@@ -1930,6 +2132,12 @@ export async function runHeliumStreamingTask(
           stoppedReason = outcome.emergencyStopped
             ? "Emergency stop (Esc Esc) triggered."
             : "Paused — you took control of the mouse/keyboard.";
+          break;
+        }
+        if (outcome.wrongWindow) {
+          turnHadWrongWindow = true;
+          wrongWindowMessage = outcome.summary || "Target window is not in foreground.";
+          turnHadError = true;
           break;
         }
         if (outcome.staleRoi) {
@@ -2026,8 +2234,35 @@ export async function runHeliumStreamingTask(
     if (needsDriveEscalationReason) {
       return finishAndRemember("needs_drive_escalation", needsDriveEscalationReason);
     }
-    if (stoppedReason) {
-      return finishAndRemember("stopped", stoppedReason);
+    if (stoppedReason || shouldAbort()) {
+      return finishAndRemember("stopped", stoppedReason || "Stopped by user.");
+    }
+
+    if (turnHadWrongWindow) {
+      consecutiveWrongWindow += 1;
+      if (consecutiveWrongWindow >= 2) {
+        return finishAndRemember(
+          "stopped",
+          `Paused — ${wrongWindowMessage || "another app is in front, so Rico did not type into it."}`
+        );
+      }
+      pendingSidekickAlert =
+        `WRONG FOREGROUND WINDOW GUARD: ${wrongWindowMessage}. NEVER type or paste into OpenCode or an unrelated app! Focus your target app/window first (or wait for the user).`;
+    } else {
+      consecutiveWrongWindow = 0;
+    }
+
+    if (turnHadError || (!streamMeta.ok && recordedActions.length === 0)) {
+      consecutiveTurnErrors += 1;
+      if (consecutiveTurnErrors >= 4) {
+        const lastErr = recordedActions[recordedActions.length - 1]?.error || "repeated action failures";
+        return finishAndRemember(
+          "error",
+          `Stopped after ${consecutiveTurnErrors} consecutive errors (${lastErr}) instead of retrying endlessly.`
+        );
+      }
+    } else {
+      consecutiveTurnErrors = 0;
     }
 
     // Handle model's explicit `done` (with hard anti-premature-done guard so games/multi-step

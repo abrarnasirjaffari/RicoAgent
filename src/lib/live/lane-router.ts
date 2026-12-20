@@ -45,6 +45,9 @@ const DOM_FRIENDLY_WEB_DESTINATIONS: Array<{ pattern: RegExp; url: string; name:
   { pattern: /\bwikipedia\b/i, url: "https://en.wikipedia.org", name: "Wikipedia" },
   { pattern: /\bstack\s*overflow\b/i, url: "https://stackoverflow.com", name: "Stack Overflow" },
   { pattern: /\bamazon\b/i, url: "https://www.amazon.com", name: "Amazon" },
+  { pattern: /\bmuse(?:\.ai|\s+ai)?\b/i, url: "https://muse.ai", name: "Muse" },
+  { pattern: /\bdiscord\s+web\b/i, url: "https://discord.com/app", name: "Discord Web" },
+  { pattern: /\bslack\s+web\b/i, url: "https://app.slack.com", name: "Slack Web" },
 ];
 
 /**
@@ -329,7 +332,7 @@ export function decideTaskLane(opts: {
   //    Extension is connected, run it IN PARALLEL on a background Chrome tab (`chrome_tab` lane)!
   const isDomPlayablePasswordGame =
     /\bpassword\s+game\b|neal\.fun\/password-game/i.test(`${goal} ${opts.explicitUrl || ""}`);
-  if (isDomPlayablePasswordGame && opts.extensionConnected) {
+  if (isDomPlayablePasswordGame && opts.screenBusy && opts.extensionConnected) {
     return {
       lane: "chrome_tab",
       kind: "chrome_tab",
@@ -387,20 +390,22 @@ export function decideTaskLane(opts: {
     };
   }
 
-  // 8. If Screen is busy and this is a parallelizable web lookup / research / draft
+  // 8. If Screen is busy and this is a parallelizable web task/lookup/research/draft
   //    (and NOT an explicit native desktop app like Calculator/Notepad/Excel!),
-  //    run immediately in parallel on the silent `background` lane!
+  //    run immediately in parallel on the silent `background` lane with its own isolated
+  //    virtual Playwright mouse & keyboard (never colliding with the Screen task!).
   if (
     opts.screenBusy &&
     !appHint &&
-    classifySteeringVsNewTask(goal, true) === "parallel_bg"
+    (classifySteeringVsNewTask(goal, true) === "parallel_bg" ||
+      (Boolean(webUrl) && !explicitForegroundOnly && !opts.extensionConnected))
   ) {
-    const isWeb = looksLikeWebLookupGoal(goal, opts.explicitUrl);
+    const isWeb = Boolean(webUrl) || looksLikeWebLookupGoal(goal, opts.explicitUrl);
     return {
       lane: "background",
       kind: isWeb ? "background_browser" : "background",
-      reason: "Screen lane busy — auto-routed lookup/research to silent parallel worker.",
-      resolvedUrl: resolveWebUrlFromGoal(goal, opts.explicitUrl, false) ?? undefined,
+      reason: "Screen lane busy — auto-routed web task to isolated parallel browser worker (dedicated virtual mouse/keyboard).",
+      resolvedUrl: webUrl ?? resolveWebUrlFromGoal(goal, opts.explicitUrl, false) ?? undefined,
       keepsMouseFree: true,
     };
   }
