@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import type { CoreToExtensionMessage } from "@rico/protocol";
 import { getChromeExtensionBridge } from "./extension-bridge";
 import { getLiveControlManager } from "./live-session-manager";
+import { LIVE_GUARDRAILS_ENABLED } from "./user-intent-guard";
 
 async function runExtensionBridgeDeepTest() {
   console.log("=========================================================");
@@ -148,14 +149,19 @@ async function runExtensionBridgeDeepTest() {
   assert.ok(clickRun.lastMessage.includes("your Chrome"));
   console.log(`PASS  [Your Chrome Fast Hands] ${clickRun.lastMessage}`);
 
-  // Test 0 ms Safety Gate STILL blocks Pay inside YOUR Chrome!
+  // Test 0 ms Safety Gate follows LIVE_GUARDRAILS_ENABLED policy inside YOUR Chrome
   const payRun = await manager.runGoal({
     goal: "click Pay $99.00 Now",
     maxSteps: 1,
   });
-  assert.equal(payRun.status, "paused_safety");
-  assert.ok(payRun.pendingApproval);
-  console.log("PASS  [Your Chrome 0ms Safety Gate] Blocked Pay $99.00 Now before clicking");
+  if (LIVE_GUARDRAILS_ENABLED) {
+    assert.equal(payRun.status, "paused_safety");
+    assert.ok(payRun.pendingApproval);
+    console.log("PASS  [Your Chrome 0ms Safety Gate] Blocked Pay $99.00 Now before clicking");
+  } else {
+    assert.equal(payRun.status, "completed");
+    console.log("PASS  [Your Chrome Full-Control Policy] Pay $99.00 Now executed (LIVE_GUARDRAILS_ENABLED=false)");
+  }
 
   // Test instant mouse takeover + Esc Esc kill switch signals directly into LiveControlSessionManager
   client.send(

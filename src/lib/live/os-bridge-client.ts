@@ -652,7 +652,7 @@ export async function captureWindowOsViaBridge(opts: {
 }): Promise<OsBridgeWindowCaptureResult | null> {
   return requestOsBridge<OsBridgeWindowCaptureResult>("/capture/window", "POST", {
     hwnd: opts.hwnd,
-    maxWidth: opts.maxWidth ?? 960,
+    maxWidth: opts.maxWidth ?? 1024,
   });
 }
 

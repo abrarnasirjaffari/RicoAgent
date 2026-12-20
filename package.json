@@ -41,6 +41,7 @@
     "test:task7": "tsx --env-file=.env.local src/lib/live/test-task7.ts",
     "test:task10a": "tsx --env-file=.env.local src/lib/live/test-task10a.ts",
     "test:task10b": "tsx --env-file=.env.local src/lib/live/test-task10b.ts",
+    "test:task10c": "tsx --env-file=.env.local src/lib/live/test-task10c.ts",
     "test:long-obstacle": "tsx --env-file=.env.local src/lib/live/test-long-obstacle.ts",
     "bench:skydive": "tsx --env-file=.env.local src/lib/live/bench-skydive-tasks.ts",
     "test:gemini4-live": "tsx --env-file=.env.local src/lib/live/test-gemini4-live.ts",

@@ -262,7 +262,7 @@ pub(crate) fn dispatch_bridge_request<R: Runtime>(
         }
         ("POST", "/capture/window") => {
             let hwnd = body.get("hwnd").and_then(|v| v.as_i64()).unwrap_or(0) as isize;
-            let max_w = body.get("maxWidth").and_then(|v| v.as_u64()).unwrap_or(960) as u32;
+            let max_w = body.get("maxWidth").and_then(|v| v.as_u64()).unwrap_or(1024) as u32;
             let res = background::capture_window_jpeg(hwnd, max_w);
             ("200 OK", json!(res))
         }

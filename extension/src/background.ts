@@ -10,7 +10,9 @@ const KEEPALIVE_ALARM = "rico_ws_keepalive";
 let socket: WebSocket | null = null;
 let controlState: BrowserControlState = "idle";
 let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+let reconnectAttempts = 0;
 let activeControlledTabId: number | null = null;
+const backgroundTabIds = new Set<number>();
 
 async function getConnectionSettings(): Promise<{ wsUrl: string; authToken: string }> {
   const stored = await chrome.storage.local.get(["ricoWsUrl", "ricoAuthToken"]);
@@ -112,8 +114,15 @@ async function handleCoreMessage(msg: CoreToExtensionMessage): Promise<void> {
 
     case "open_tab": {
       try {
+        const isBackground = Boolean(msg.background);
         let tab: chrome.tabs.Tab | undefined;
-        if (msg.newTab || activeControlledTabId === null) {
+        if (isBackground) {
+          // Silent parallel background tab: active: false, ZERO window focus stealing!
+          tab = await chrome.tabs.create({ url: msg.url, active: false });
+          if (tab?.id) {
+            backgroundTabIds.add(tab.id);
+          }
+        } else if (msg.newTab || activeControlledTabId === null) {
           tab = await chrome.tabs.create({ url: msg.url, active: true });
         } else {
           const existing = await chrome.tabs.get(activeControlledTabId).catch(() => null);
@@ -124,9 +133,11 @@ async function handleCoreMessage(msg: CoreToExtensionMessage): Promise<void> {
           }
         }
         if (tab?.id) {
-          activeControlledTabId = tab.id;
-          if (typeof tab.windowId === "number") {
-            await chrome.windows.update(tab.windowId, { focused: true }).catch(() => {});
+          if (!isBackground) {
+            activeControlledTabId = tab.id;
+            if (typeof tab.windowId === "number") {
+              await chrome.windows.update(tab.windowId, { focused: true }).catch(() => {});
+            }
           }
           const loaded = await waitForTabComplete(tab.id, 10000);
           sendToCore({
@@ -136,6 +147,7 @@ async function handleCoreMessage(msg: CoreToExtensionMessage): Promise<void> {
             tabId: tab.id,
             url: loaded?.url || msg.url,
             title: loaded?.title || msg.url,
+            active: !isBackground,
           });
           return;
         }
@@ -151,6 +163,61 @@ async function handleCoreMessage(msg: CoreToExtensionMessage): Promise<void> {
           requestId: msg.requestId,
           ok: false,
           error: err instanceof Error ? err.message : "OPEN_TAB_ERROR",
+        });
+      }
+      return;
+    }
+
+    case "close_tab": {
+      try {
+        backgroundTabIds.delete(msg.tabId);
+        if (activeControlledTabId === msg.tabId) {
+          activeControlledTabId = null;
+        }
+        await chrome.tabs.remove(msg.tabId);
+        sendToCore({
+          type: "tab_closed",
+          requestId: msg.requestId,
+          ok: true,
+          tabId: msg.tabId,
+        });
+      } catch (err) {
+        sendToCore({
+          type: "tab_closed",
+          requestId: msg.requestId,
+          ok: false,
+          tabId: msg.tabId,
+          error: err instanceof Error ? err.message : "CLOSE_TAB_ERROR",
+        });
+      }
+      return;
+    }
+
+    case "list_tabs": {
+      try {
+        const tabs = await chrome.tabs.query({});
+        sendToCore({
+          type: "tabs_list",
+          requestId: msg.requestId,
+          ok: true,
+          tabs: tabs
+            .filter((t): t is chrome.tabs.Tab & { id: number } => typeof t.id === "number")
+            .map((t) => ({
+              tabId: t.id,
+              windowId: t.windowId,
+              url: t.url || "",
+              title: t.title || "",
+              active: Boolean(t.active),
+              status: t.status,
+            })),
+        });
+      } catch (err) {
+        sendToCore({
+          type: "tabs_list",
+          requestId: msg.requestId,
+          ok: false,
+          tabs: [],
+          error: err instanceof Error ? err.message : "LIST_TABS_ERROR",
         });
       }
       return;
@@ -243,14 +310,23 @@ async function handleCoreMessage(msg: CoreToExtensionMessage): Promise<void> {
           return;
         }
         if (msg.action === "navigate" && msg.url) {
-          await chrome.tabs.update(tabId, { url: msg.url, active: true });
+          const isBg = Boolean(msg.background) || backgroundTabIds.has(tabId);
+          await chrome.tabs.update(tabId, { url: msg.url, active: !isBg });
           await waitForTabComplete(tabId, 10000);
           sendToCore({ type: "act_result", requestId: msg.requestId, ok: true, summary: `Opened ${msg.url}` });
           return;
         }
       }
 
-      const response = await ensureContentScriptAndSend(tabId, { ...msg, tabId });
+      const isBg =
+        (msg.type === "act" && Boolean(msg.background)) ||
+        (msg.type === "snapshot_dom" && Boolean(msg.background)) ||
+        backgroundTabIds.has(tabId);
+      const response = await ensureContentScriptAndSend(tabId, {
+        ...msg,
+        tabId,
+        ...(msg.type === "act" || msg.type === "snapshot_dom" ? { background: isBg } : {}),
+      } as CoreToExtensionMessage);
       if (response) {
         sendToCore(response as ExtensionToCoreMessage);
       } else if (msg.type === "act") {
@@ -308,6 +384,7 @@ async function connectToDesktop(): Promise<void> {
   }
 
   socket.onopen = () => {
+    reconnectAttempts = 0;
     sendToCore({
       type: "hello",
       extensionVersion: chrome.runtime.getManifest().version,
@@ -338,13 +415,15 @@ async function connectToDesktop(): Promise<void> {
 
 function scheduleReconnect(): void {
   if (reconnectTimer) return;
+  reconnectAttempts += 1;
+  const delayMs = reconnectAttempts <= 3 ? 1000 : 2500;
   reconnectTimer = setTimeout(() => {
     reconnectTimer = null;
     void connectToDesktop();
-  }, 2500);
+  }, delayMs);
 }
 
-// Keep MV3 service worker connected cleanly
+// Keep MV3 service worker always-on and auto-reconnected cleanly
 chrome.alarms.create(KEEPALIVE_ALARM, { periodInMinutes: 0.4 });
 chrome.alarms.onAlarm.addListener((alarm) => {
   if (alarm.name === KEEPALIVE_ALARM) {
@@ -353,6 +432,23 @@ chrome.alarms.onAlarm.addListener((alarm) => {
     } else {
       sendToCore({ type: "pong", ts: Date.now() });
     }
+  }
+});
+
+chrome.runtime.onStartup.addListener(() => {
+  void connectToDesktop();
+});
+
+chrome.windows.onFocusChanged.addListener(() => {
+  if (!socket || socket.readyState !== WebSocket.OPEN) {
+    void connectToDesktop();
+  }
+});
+
+chrome.tabs.onRemoved.addListener((tabId) => {
+  backgroundTabIds.delete(tabId);
+  if (activeControlledTabId === tabId) {
+    activeControlledTabId = null;
   }
 });
 

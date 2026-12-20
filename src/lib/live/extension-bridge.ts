@@ -1,12 +1,16 @@
 import { createHash } from "node:crypto";
+import { existsSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server } from "node:http";
+import path from "node:path";
 import type { Duplex } from "node:stream";
 import type {
   BrowserControlState,
+  ChromeTabInfo,
   CoreToExtensionMessage,
   ExtensionToCoreMessage,
   SemanticDomSnapshot,
 } from "@rico/protocol";
+import { launchChromeWithExtensionViaBridge } from "./os-bridge-client";
 
 const EXTENSION_BRIDGE_HOST = "127.0.0.1";
 const EXTENSION_BRIDGE_PORT = 3010;
@@ -53,6 +57,7 @@ function encodeWsText(text: string): Buffer {
  */
 class ChromeExtensionBridge {
   private server: Server | null = null;
+  private startPromise: Promise<boolean> | null = null;
   private socket: Duplex | null = null;
   private rxBuffer: Buffer = Buffer.alloc(0);
   private fragmentedOpcode: number | null = null;
@@ -62,16 +67,36 @@ class ChromeExtensionBridge {
   private extensionVersion: string | null = null;
   private lastSeenAt: number | null = null;
   private activeTabId: number | null = null;
+  private lastAutoPairAttemptAt = 0;
   private pending = new Map<string, PendingRequest<ExtensionToCoreMessage>>();
+  private connectionListeners = new Set<(connected: boolean) => void>();
 
   public onUserTakeover?: (tabId: number, trigger: string) => void;
   public onHandBack?: (tabId: number) => void;
   public onEmergencyKill?: (trigger: string) => void;
 
+  public subscribeConnection(cb: (connected: boolean) => void): () => void {
+    this.connectionListeners.add(cb);
+    return () => {
+      this.connectionListeners.delete(cb);
+    };
+  }
+
+  private notifyConnection(next: boolean): void {
+    this.connectionListeners.forEach((cb) => {
+      try {
+        cb(next);
+      } catch {
+        // ignore listener error
+      }
+    });
+  }
+
   public async ensureStarted(): Promise<boolean> {
     if (this.server) return true;
+    if (this.startPromise) return this.startPromise;
 
-    return await new Promise<boolean>((resolve) => {
+    this.startPromise = new Promise<boolean>((resolve) => {
       const srv = createServer((_req, res) => {
         res.writeHead(200, { "Content-Type": "application/json" });
         res.end(
@@ -118,15 +143,114 @@ class ChromeExtensionBridge {
 
       srv.on("error", () => {
         // Port already bound by another local Rico process — non-fatal
+        this.startPromise = null;
         resolve(false);
       });
 
       srv.listen(EXTENSION_BRIDGE_PORT, EXTENSION_BRIDGE_HOST, () => {
         srv.unref();
         this.server = srv;
+        this.startPromise = null;
         resolve(true);
       });
     });
+
+    return this.startPromise;
+  }
+
+  /**
+   * Task 10C: Always-On Chrome Extension Auto-Pairing.
+   * - Guarantees `ws://127.0.0.1:3010/ws/extension` is listening.
+   * - If already connected, returns immediately in < 1 ms.
+   * - When `autoLaunchChrome` is true (and cooldown elapsed), launches real Chrome
+   *   with `--load-extension=<extension/dist>` via the local Rust OS bridge and waits
+   *   briefly for the extension handshake so the user never has to manually pair!
+   */
+  public async ensureAutoPaired(opts?: {
+    autoLaunchChrome?: boolean;
+    url?: string;
+    waitForConnectMs?: number;
+    force?: boolean;
+  }): Promise<{ started: boolean; connected: boolean; launchedChrome: boolean; message: string }> {
+    const started = await this.ensureStarted();
+    if (this.isConnected()) {
+      return {
+        started: true,
+        connected: true,
+        launchedChrome: false,
+        message: "Chrome Extension is paired and connected.",
+      };
+    }
+
+    const shouldLaunch =
+      Boolean(opts?.autoLaunchChrome) && process.env.RICO_AUTO_PAIR_CHROME !== "0";
+    if (!shouldLaunch) {
+      return {
+        started,
+        connected: this.isConnected(),
+        launchedChrome: false,
+        message: started
+          ? "Extension WebSocket bridge listening on ws://127.0.0.1:3010/ws/extension."
+          : "Extension bridge port busy.",
+      };
+    }
+
+    const now = Date.now();
+    const cooldownMs = 60_000;
+    if (!opts?.force && now - this.lastAutoPairAttemptAt < cooldownMs) {
+      return {
+        started,
+        connected: this.isConnected(),
+        launchedChrome: false,
+        message: "Auto-pair recently attempted; waiting for Chrome Extension to connect.",
+      };
+    }
+    this.lastAutoPairAttemptAt = now;
+
+    const extDistDir = path.join(process.cwd(), "extension", "dist");
+    const extensionDir = existsSync(extDistDir) ? extDistDir : undefined;
+
+    let launchedChrome = false;
+    try {
+      const launchRes = await launchChromeWithExtensionViaBridge({
+        extensionDir,
+        url: opts?.url,
+      });
+      launchedChrome = Boolean(launchRes?.ok);
+    } catch {
+      launchedChrome = false;
+    }
+
+    const waitMs = Math.max(0, Math.min(8000, opts?.waitForConnectMs ?? 2400));
+    if (launchedChrome && waitMs > 0 && !this.isConnected()) {
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(() => {
+          unsub();
+          resolve();
+        }, waitMs);
+        if (typeof timer === "object" && timer !== null && "unref" in timer) {
+          (timer as { unref?: () => void }).unref?.();
+        }
+        const unsub = this.subscribeConnection((isConn) => {
+          if (isConn) {
+            clearTimeout(timer);
+            unsub();
+            resolve();
+          }
+        });
+      });
+    }
+
+    return {
+      started,
+      connected: this.isConnected(),
+      launchedChrome,
+      message: this.isConnected()
+        ? "Auto-paired your real Chrome Extension!"
+        : launchedChrome
+          ? "Launched real Chrome with Rico Extension — waiting for handshake."
+          : "Extension bridge listening; open Chrome with Rico Extension to pair.",
+    };
   }
 
   private attachClientSocket(socket: Duplex, head: Buffer): void {
@@ -144,6 +268,7 @@ class ChromeExtensionBridge {
     this.fragmentedChunks = [];
     this.connected = true;
     this.lastSeenAt = Date.now();
+    this.notifyConnection(true);
 
     socket.on("data", (chunk: Buffer) => {
       this.rxBuffer = Buffer.concat([this.rxBuffer, chunk]);
@@ -154,6 +279,7 @@ class ChromeExtensionBridge {
       if (this.socket === socket) {
         this.socket = null;
         this.connected = false;
+        this.notifyConnection(false);
         this.rejectAllPending(new Error("Chrome Extension disconnected"));
       }
     };
@@ -342,41 +468,90 @@ class ChromeExtensionBridge {
     });
   }
 
-  public async openTab(url: string, newTab = false): Promise<{
+  public async openTab(
+    url: string,
+    newTab = false,
+    opts?: { background?: boolean }
+  ): Promise<{
     tabId: number;
     url: string;
     title: string;
+    active: boolean;
   }> {
+    const background = Boolean(opts?.background);
     const res = await this.request<Extract<ExtensionToCoreMessage, { type: "tab_opened" }>>(
       {
         type: "open_tab",
         requestId: `open-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
         url,
-        newTab,
+        newTab: background ? true : newTab,
+        background,
       },
       12000
     );
     if (!res.ok || typeof res.tabId !== "number") {
       throw new Error(res.error || "Failed to open tab in Chrome");
     }
-    this.activeTabId = res.tabId;
+    if (!background) {
+      this.activeTabId = res.tabId;
+    }
     return {
       tabId: res.tabId,
       url: res.url || url,
       title: res.title || url,
+      active: res.active ?? !background,
     };
   }
 
-  public async snapshotDom(tabId?: number): Promise<SemanticDomSnapshot> {
+  public async closeTab(tabId: number): Promise<boolean> {
+    try {
+      const res = await this.request<Extract<ExtensionToCoreMessage, { type: "tab_closed" }>>(
+        {
+          type: "close_tab",
+          requestId: `close-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+          tabId,
+        },
+        4000
+      );
+      if (this.activeTabId === tabId) {
+        this.activeTabId = null;
+      }
+      return Boolean(res.ok);
+    } catch {
+      return false;
+    }
+  }
+
+  public async listTabs(): Promise<ChromeTabInfo[]> {
+    try {
+      const res = await this.request<Extract<ExtensionToCoreMessage, { type: "tabs_list" }>>(
+        {
+          type: "list_tabs",
+          requestId: `tabs-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        },
+        4000
+      );
+      return res.ok ? res.tabs : [];
+    } catch {
+      return [];
+    }
+  }
+
+  public async snapshotDom(
+    tabId?: number,
+    opts?: { background?: boolean }
+  ): Promise<SemanticDomSnapshot> {
+    const background = Boolean(opts?.background);
     const res = await this.request<Extract<ExtensionToCoreMessage, { type: "dom_snapshot" }>>(
       {
         type: "snapshot_dom",
         requestId: `snap-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-        tabId: tabId ?? this.activeTabId ?? undefined,
+        tabId: tabId ?? (background ? undefined : this.activeTabId ?? undefined),
+        background,
       },
       6000
     );
-    if (res.snapshot.tabId > 0) {
+    if (!background && res.snapshot.tabId > 0) {
       this.activeTabId = res.snapshot.tabId;
     }
     return res.snapshot;
@@ -414,12 +589,25 @@ class ChromeExtensionBridge {
       {
         type: "act",
         requestId: `act-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-        tabId: payload.tabId ?? this.activeTabId ?? undefined,
+        tabId: payload.tabId ?? (payload.background ? undefined : this.activeTabId ?? undefined),
         ...payload,
       },
       8000
     );
     return { ok: res.ok, summary: res.summary, error: res.error };
+  }
+
+  public async batchFill(
+    batchFills: Array<{ elementRef: string; text: string }>,
+    opts?: { tabId?: number; background?: boolean; allowSensitive?: boolean }
+  ): Promise<{ ok: boolean; summary?: string; error?: string }> {
+    return this.act({
+      action: "batch_fill",
+      tabId: opts?.tabId,
+      background: opts?.background,
+      allowSensitive: opts?.allowSensitive,
+      batchFills,
+    });
   }
 
   public setControlState(state: BrowserControlState): void {

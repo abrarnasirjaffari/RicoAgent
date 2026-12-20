@@ -3,8 +3,19 @@ import {
   captureSemanticSnapshot,
   executeSemanticAction,
 } from "@/lib/browser/semantic-snapshot";
+import {
+  runParallelChromeTabWorker,
+  type ParallelChromeTabWorkerOptions,
+  type ParallelChromeTabWorkerResult,
+} from "./chrome-tab-worker";
 import { getChromeExtensionBridge } from "./extension-bridge";
 import { getConfiguredGeminiApiKey } from "./gemini-decision-client";
+import {
+  decideTaskLane,
+  extractTargetDesktopAppFromGoal,
+  looksLikeWebLookupGoal,
+  resolveWebUrlFromGoal,
+} from "./lane-router";
 import {
   classifySteeringVsNewTask,
   computeStepBudget,
@@ -25,11 +36,15 @@ import {
 import {
   abortRunningHeliumStreamingTask,
   runHeliumStreamingTask,
+  type HeliumStreamingTaskOptions,
+  type HeliumStreamingTaskResult,
 } from "./helium-streaming-engine";
 import {
   abortRunningVisualTask,
   runVisualDesktopTask,
 } from "./visual-desktop-agent";
+
+export { extractTargetDesktopAppFromGoal };
 
 export type ManagedTaskKind =
   | "visual"
@@ -54,6 +69,9 @@ export interface ManagedTaskSnapshot {
   goal: string;
   url?: string;
   boundWindowTitle?: string;
+  boundTabId?: number;
+  keepsMouseFree?: boolean;
+  routeReason?: string;
   status: ManagedTaskStatus;
   stepSummary: string;
   stepsDone: number;
@@ -74,6 +92,34 @@ export interface TaskHubSnapshot {
   queuedCount: number;
   activeCount: number;
   steeringRevision: number;
+  extensionConnected: boolean;
+  laneCounts: {
+    screen: number;
+    chrome_tab: number;
+    bg_window: number;
+    background: number;
+  };
+}
+
+export interface TaskHubRuntimeDeps {
+  listOpenWindows?: () => Promise<OsBridgeWindowInfo[]>;
+  isExtensionConnected?: () => boolean;
+  runChromeTab?: (
+    opts: ParallelChromeTabWorkerOptions
+  ) => Promise<ParallelChromeTabWorkerResult>;
+  runHeliumTask?: (
+    opts: HeliumStreamingTaskOptions
+  ) => Promise<HeliumStreamingTaskResult>;
+  runBackgroundAi?: (
+    goal: string,
+    shouldAbort: () => boolean
+  ) => Promise<{ ok: boolean; summary: string }>;
+  runBackgroundBrowser?: (opts: {
+    goal: string;
+    url?: string;
+    shouldAbort: () => boolean;
+    onProgress: (msg: string) => void;
+  }) => Promise<{ ok: boolean; summary: string; title: string }>;
 }
 
 interface InternalTask extends ManagedTaskSnapshot {
@@ -81,48 +127,9 @@ interface InternalTask extends ManagedTaskSnapshot {
   windowTitle?: string;
   boundHwnd?: number;
   boundTabId?: number;
+  preferBackgroundWindow?: boolean;
   deepMode?: boolean;
   guideMode?: boolean;
-}
-
-/**
- * Extracts an explicit native desktop app name mentioned in a task goal (e.g.
- * "in Notepad write ...", "in WhatsApp reply to ...", "in Excel update ...") so
- * TaskHub can bind it to an already-open Windows `hwnd` and run it IN PARALLEL
- * via Background Mode (PrintWindow + UIA `#N` + PostMessage) without stealing
- * the user's mouse or blocking Task 1!
- */
-export function extractTargetDesktopAppFromGoal(goal: string): string | null {
-  const clean = goal.trim();
-  const explicitMatch = clean.match(
-    /\b(?:in|on|inside|using|with|open|switch\s+to|focus)\s+(notepad|calculator|calc|whatsapp|excel|word|powerpoint|outlook|slack|discord|notion|vs\s*code|visual\s+studio\s+code|code|explorer|file\s+explorer|terminal|powershell|cmd|paint|mspaint|telegram|spotify|postman|obsidian)\b/i
-  );
-  if (explicitMatch) {
-    const raw = explicitMatch[1].toLowerCase().replace(/\s+/g, " ");
-    if (raw === "calc") return "calculator";
-    if (raw === "vs code" || raw === "visual studio code") return "code";
-    if (raw === "mspaint") return "paint";
-    if (raw === "file explorer") return "explorer";
-    return raw;
-  }
-  return null;
-}
-
-function findMatchingOpenWindow(
-  windows: OsBridgeWindowInfo[],
-  appHint: string
-): OsBridgeWindowInfo | null {
-  const q = appHint.trim().toLowerCase();
-  if (!q) return null;
-  return (
-    windows.find((w) => {
-      const proc = w.process_name.toLowerCase();
-      const title = w.title.toLowerCase();
-      if (q === "code") return proc.includes("code.exe") || title.includes("visual studio code");
-      if (q === "explorer") return proc === "explorer.exe" && !title.includes("program manager");
-      return proc.includes(q) || title.includes(q);
-    }) ?? null
-  );
 }
 
 function makeShortTitle(goal: string): string {
@@ -132,26 +139,7 @@ function makeShortTitle(goal: string): string {
 }
 
 function extractUrlFromGoal(goal: string, explicitUrl?: string): string | null {
-  if (explicitUrl?.trim()) {
-    const raw = explicitUrl.trim();
-    return /^https?:\/\//i.test(raw) || /^data:text\/html/i.test(raw) ? raw : `https://${raw}`;
-  }
-  const urlMatch = goal.match(/https?:\/\/[^\s"'<>]+/i);
-  if (urlMatch) return urlMatch[0].replace(/[.,;!?)]+$/, "");
-
-  const domainMatch = goal.match(
-    /\b([a-z0-9-]+(?:\.[a-z0-9-]+)*\.(?:com|io|ai|dev|org|net|app|co|tech|gov|edu)(?:\/[^\s"'<>]*)?)\b/i
-  );
-  if (domainMatch) return `https://${domainMatch[1].replace(/[.,;!?)]+$/, "")}`;
-  return null;
-}
-
-function looksLikeWebLookupGoal(goal: string, explicitUrl?: string): boolean {
-  if (explicitUrl?.trim()) return true;
-  if (extractUrlFromGoal(goal)) return true;
-  return /\b(check\s+website|scrape|fetch\s+page|browse|look\s+up|search\s+(?:online|the\s+web|for|google|github)|check\s+(?:the\s+)?(?:pricing|price|docs|status|readme|news|weather|github)|find\s+(?:out|online|pricing|the\s+latest)|compare\s+(?:prices|pricing|plans))\b/i.test(
-    goal
-  );
+  return resolveWebUrlFromGoal(goal, explicitUrl, false);
 }
 
 // Dedicated silent headless Playwright browser pool for parallel background workers
@@ -678,126 +666,73 @@ async function runBackgroundAiResearch(
   return { ok: true, summary: text };
 }
 
-/**
- * Silent parallel logged-in Chrome Tab worker (uses your OWN real Chrome via the paired
- * Rico Browser Extension on a dedicated `tabId` — already logged into Gmail, GitHub, Stripe,
- * Notion, etc., without hijacking your mouse or stealing focus from your foreground app!).
- */
-async function runParallelChromeTabWorker(opts: {
-  goal: string;
-  url: string;
-  shouldAbort: () => boolean;
-  onProgress: (msg: string) => void;
-}): Promise<{ ok: boolean; summary: string; title: string; tabId?: number }> {
-  const extBridge = getChromeExtensionBridge();
-  if (!extBridge.isConnected()) {
-    return {
-      ok: false,
-      summary: "Chrome Extension is not connected.",
-      title: opts.goal,
-    };
-  }
-
-  let tabId: number | undefined;
-  let pageTitle = opts.url;
-  const history: string[] = [];
-
-  try {
-    opts.onProgress(`Opening real Chrome tab: ${opts.url.slice(0, 38)}…`);
-    const opened = await extBridge.openTab(opts.url, true);
-    tabId = opened.tabId;
-    pageTitle = opened.title || opts.url;
-    await new Promise((r) => setTimeout(r, 900));
-
-    for (let step = 1; step <= 8; step++) {
-      if (opts.shouldAbort()) {
-        return { ok: false, summary: "Stopped.", title: pageTitle, tabId };
-      }
-      opts.onProgress(`Chrome Tab Step ${step}/8 · Reading page…`);
-      const domSnap = await extBridge.snapshotDom(tabId).catch(() => null);
-      if (!domSnap) {
-        await new Promise((r) => setTimeout(r, 600));
-        continue;
-      }
-      pageTitle = domSnap.title || pageTitle;
-
-      const linksAndButtons = (domSnap.elements ?? [])
-        .filter((el) => !el.sensitive && (el.label || el.placeholder))
-        .slice(0, 36)
-        .map((el) => ({
-          ref: el.ref,
-          role: el.role || el.tag,
-          name: (el.label || el.placeholder || "").slice(0, 64),
-          href: undefined as string | undefined,
-        }));
-
-      const bodyText = linksAndButtons
-        .map((el) => `${el.ref} [${el.role}] ${el.name}`)
-        .join(" | ")
-        .slice(0, 3200);
-
-      const decision = await decideBackgroundBrowserStep({
-        goal: opts.goal,
-        url: domSnap.url || opts.url,
-        title: pageTitle,
-        headings: [pageTitle],
-        bodyText,
-        linksAndButtons,
-        history,
-      });
-
-      if (!decision) break;
-      if (decision.action === "done" && decision.answer?.trim()) {
-        return {
-          ok: true,
-          summary: decision.answer.trim(),
-          title: pageTitle,
-          tabId,
-        };
-      }
-      if (decision.action === "click" && decision.ref) {
-        history.push(`click ${decision.ref}`);
-        await extBridge.act({ action: "click", elementRef: decision.ref, tabId }).catch(() => null);
-        await new Promise((r) => setTimeout(r, 700));
-        continue;
-      }
-      if (decision.action === "goto" && decision.url) {
-        history.push(`goto ${decision.url.slice(0, 32)}`);
-        const nav = await extBridge.openTab(decision.url, false);
-        tabId = nav.tabId;
-        await new Promise((r) => setTimeout(r, 900));
-        continue;
-      }
-      if (decision.action === "scroll") {
-        history.push("scroll");
-        await extBridge.act({ action: "scroll", deltaY: 540, tabId }).catch(() => null);
-        await new Promise((r) => setTimeout(r, 400));
-        continue;
-      }
-      break;
-    }
-
-    return {
-      ok: false,
-      summary: `Opened ${pageTitle} in real Chrome, but task needs visual/mouse interaction.`,
-      title: pageTitle,
-      tabId,
-    };
-  } catch (err) {
-    return {
-      ok: false,
-      summary: err instanceof Error ? err.message : "Chrome tab worker failed.",
-      title: pageTitle,
-      tabId,
-    };
-  }
-}
-
-class RicoMultiTaskHub {
+export class RicoMultiTaskHub {
   private tasks: InternalTask[] = [];
   private screenQueueRunning = false;
   private activeBgHwnds = new Set<number>();
+  private activeChromeTabIds = new Set<number>();
   private listeners = new Set<(snap: TaskHubSnapshot) => void>();
+  private deps: TaskHubRuntimeDeps = {};
+  private extBridgeInitDone = false;
+
+  constructor(deps?: TaskHubRuntimeDeps) {
+    if (deps) this.deps = deps;
+    this.ensureExtensionBridgeAlwaysOn();
+  }
+
+  /**
+   * Task 10C: Ensure the local Chrome Extension WebSocket server
+   * (`ws://127.0.0.1:3010/ws/extension`) is ALWAYS listening by default so real
+   * Chrome auto-pairs the moment Rico Desktop or any Live API route boots.
+   */
+  public ensureExtensionBridgeAlwaysOn(): void {
+    if (this.extBridgeInitDone) return;
+    this.extBridgeInitDone = true;
+    if (process.env.RICO_DISABLE_EXT_BRIDGE_AUTOSTART === "1") return;
+    const bridge = getChromeExtensionBridge();
+    bridge.subscribeConnection(() => {
+      this.emit();
+    });
+    void bridge.ensureStarted().catch(() => false);
+  }
+
+  public async pairChromeExtension(opts?: {
+    url?: string;
+    waitForConnectMs?: number;
+    force?: boolean;
+  }) {
+    const res = await getChromeExtensionBridge().ensureAutoPaired({
+      autoLaunchChrome: true,
+      url: opts?.url,
+      waitForConnectMs: opts?.waitForConnectMs,
+      force: opts?.force,
+    });
+    this.emit();
+    return res;
+  }
+
+  public setRuntimeDeps(deps: TaskHubRuntimeDeps): void {
+    this.deps = { ...deps };
+  }
+
+  public resetForTests(): void {
+    this.tasks = [];
+    this.screenQueueRunning = false;
+    this.activeBgHwnds.clear();
+    this.activeChromeTabIds.clear();
+    this.deps = {};
+    this.emit();
+  }
+
+  private isExtConnected(): boolean {
+    if (this.deps.isExtensionConnected) return this.deps.isExtensionConnected();
+    return getChromeExtensionBridge().isConnected();
+  }
+
+  private async listOpenWindows(): Promise<OsBridgeWindowInfo[]> {
+    if (this.deps.listOpenWindows) return this.deps.listOpenWindows();
+    return listOsWindowsViaBridge();
+  }
 
   public subscribe(cb: (snap: TaskHubSnapshot) => void): () => void {
     this.listeners.add(cb);
@@ -807,7 +742,7 @@ class RicoMultiTaskHub {
   }
 
   public getSnapshot(): TaskHubSnapshot {
-    const visible = this.tasks.slice(-10).map((t) => ({
+    const visible = this.tasks.slice(-12).map((t) => ({
       id: t.id,
       kind: t.kind,
       lane: t.lane,
@@ -815,6 +750,9 @@ class RicoMultiTaskHub {
       goal: t.goal,
       url: t.url,
       boundWindowTitle: t.boundWindowTitle,
+      boundTabId: t.boundTabId,
+      keepsMouseFree: t.keepsMouseFree,
+      routeReason: t.routeReason,
       status: t.status,
       stepSummary: t.stepSummary,
       stepsDone: t.stepsDone,
@@ -830,12 +768,28 @@ class RicoMultiTaskHub {
     }));
     const runningCount = visible.filter((t) => t.status === "running").length;
     const queuedCount = visible.filter((t) => t.status === "queued").length;
+    const laneCounts = {
+      screen: visible.filter(
+        (t) => t.lane === "screen" && (t.status === "running" || t.status === "queued")
+      ).length,
+      chrome_tab: visible.filter(
+        (t) => t.lane === "chrome_tab" && (t.status === "running" || t.status === "queued")
+      ).length,
+      bg_window: visible.filter(
+        (t) => t.lane === "bg_window" && (t.status === "running" || t.status === "queued")
+      ).length,
+      background: visible.filter(
+        (t) => t.lane === "background" && (t.status === "running" || t.status === "queued")
+      ).length,
+    };
     return {
       tasks: visible,
       runningCount,
       queuedCount,
       activeCount: runningCount + queuedCount,
       steeringRevision: getUnifiedLiveBrain().getSteeringRevision(),
+      extensionConnected: this.isExtConnected(),
+      laneCounts,
     };
   }
 
@@ -870,13 +824,15 @@ class RicoMultiTaskHub {
   }
 
   /**
-   * Non-blocking multi-lane task launcher (returns in < 5 ms!):
-   * - `background` & `background_browser`: run IMMEDIATELY IN PARALLEL in silent web/AI workers.
-   * - `bg_window`: binds to an open Windows `hwnd` and runs IMMEDIATELY IN PARALLEL via
-   *   PrintWindow + Windows UIA `#N` + PostMessage (zero mouse hijack, zero waiting for Task 1!).
-   * - `chrome_tab`: runs IN PARALLEL inside a dedicated tab of your real logged-in Chrome!
-   * - `visual` / `screen`: runs on the desktop screen lane (and automatically probes whether
-   *   a 2nd Windows app task can run IN PARALLEL on `bg_window` while Task 1 owns the screen!).
+   * Non-blocking 4-Lane Multi-Task Launcher (returns in < 5 ms!):
+   * - Lane 1 (`chrome_tab`): Standard web tasks → parallel silent background tabs in your
+   *   REAL logged-in Chrome (`@eN` DOM + 64 fields/sec `batch_fill`, mouse stays free!).
+   * - Lane 2 (`bg_window`): Native Windows apps (Notepad, WhatsApp, Excel, Calculator, etc.) →
+   *   parallel background windows via `PrintWindow` + Windows UIA `#N` + `PostMessageW`
+   *   powered by Task 10B's `gemini-helium` streaming engine (mouse stays free!).
+   * - Lane 3 (`background`): Pure web research / drafting → silent parallel workers.
+   * - Lane 4 (`screen`): Reserved strictly for `<canvas>` apps (Canva, Figma, Excalidraw),
+   *   browser games, video watching, Guide Mode, or self-healed escalations!
    */
   public startTask(opts: {
     kind: ManagedTaskKind;
@@ -888,6 +844,8 @@ class RicoMultiTaskHub {
     deepMode?: boolean;
     guideMode?: boolean;
   }): ManagedTaskSnapshot {
+    this.ensureExtensionBridgeAlwaysOn();
+
     const hasActiveScreen =
       this.screenQueueRunning ||
       this.tasks.some(
@@ -895,7 +853,6 @@ class RicoMultiTaskHub {
       );
 
     let resolvedKind: ManagedTaskKind = opts.kind;
-    // Unify legacy `plan` kind onto the single Freefall visual+UIA engine!
     if (resolvedKind === "plan") {
       resolvedKind = "visual";
     }
@@ -903,7 +860,8 @@ class RicoMultiTaskHub {
     if (
       resolvedKind === "visual" &&
       hasActiveScreen &&
-      classifySteeringVsNewTask(opts.goal, true) === "parallel_bg"
+      classifySteeringVsNewTask(opts.goal, true) === "parallel_bg" &&
+      !this.isExtConnected()
     ) {
       resolvedKind = looksLikeWebLookupGoal(opts.goal, opts.url)
         ? "background_browser"
@@ -912,7 +870,7 @@ class RicoMultiTaskHub {
       resolvedKind = "background_browser";
     }
 
-    const lane: ManagedTaskLane =
+    const initialLane: ManagedTaskLane =
       resolvedKind === "background" || resolvedKind === "background_browser"
         ? "background"
         : resolvedKind === "bg_window"
@@ -924,17 +882,16 @@ class RicoMultiTaskHub {
     const task: InternalTask = {
       id: `task-${now}-${Math.random().toString(36).slice(2, 6)}`,
       kind: resolvedKind,
-      lane,
+      lane: initialLane,
       title: makeShortTitle(opts.goal),
       goal: opts.goal.trim(),
       url: opts.url?.trim() || undefined,
-      status: lane === "background" ? "running" : "queued",
+      keepsMouseFree: initialLane !== "screen",
+      status: initialLane === "background" ? "running" : "queued",
       stepSummary:
-        lane === "background"
+        initialLane === "background"
           ? "Running in parallel…"
-          : hasActiveScreen
-            ? "Checking parallel lane…"
-            : "Working…",
+          : "Routing to fastest lane…",
       stepsDone: 0,
       maxSteps:
         resolvedKind === "visual" || resolvedKind === "bg_window"
@@ -947,107 +904,122 @@ class RicoMultiTaskHub {
       updatedAt: now,
       aborted: false,
       windowTitle: opts.windowTitle,
+      preferBackgroundWindow: opts.preferBackgroundWindow,
       deepMode: opts.deepMode,
       guideMode: opts.guideMode,
     };
 
-    if (this.tasks.length > 20) {
+    if (this.tasks.length > 24) {
       this.tasks = this.tasks.filter(
         (t, idx) =>
           t.status === "running" ||
           t.status === "queued" ||
-          idx >= this.tasks.length - 8
+          idx >= this.tasks.length - 10
       );
     }
     this.tasks.push(task);
     this.persistTask(task);
     this.emit();
 
-    if (lane === "background") {
+    if (initialLane === "background") {
       void this.executeBackgroundTask(task);
-    } else if (lane === "bg_window") {
-      void this.dispatchSmartParallelOrScreen(task, true);
-    } else if (lane === "chrome_tab") {
-      void this.executeChromeTabTask(task);
     } else {
-      void this.dispatchSmartParallelOrScreen(task, Boolean(opts.preferBackgroundWindow || hasActiveScreen));
+      void this.dispatchSmartFourLane(task);
     }
 
     return this.getSnapshot().tasks.find((t) => t.id === task.id)!;
   }
 
   /**
-   * Smart Windows Multi-Tasking Dispatcher:
-   * Checks in ~5 ms whether this task targets a distinct open Windows app (`hwnd`) or a
-   * real logged-in Chrome tab that can run IN PARALLEL right now without touching the mouse
-   * or waiting behind Task 1! Otherwise routes cleanly into the Screen Drive queue.
+   * Task 10C Automatic 4-Lane Dispatcher:
+   * Evaluates live open Windows apps + Chrome Extension pairing in ~3 ms via `decideTaskLane()`
+   * so standard web tasks run in parallel background Chrome tabs, native desktop apps run in
+   * parallel background windows (`PrintWindow` + UIA `#N` + `PostMessageW`), and the Main Screen
+   * is reserved cleanly for `<canvas>` apps, games, and foreground visual work!
    */
-  private async dispatchSmartParallelOrScreen(
-    task: InternalTask,
-    tryParallelFirst: boolean
-  ): Promise<void> {
+  private async dispatchSmartFourLane(task: InternalTask): Promise<void> {
     if (task.aborted) return;
 
-    if (tryParallelFirst) {
-      // 1. Check if the task targets a specific open native Windows app whose HWND is free!
-      const appHint = extractTargetDesktopAppFromGoal(task.goal);
-      if (appHint) {
-        try {
-          const openWindows = await listOsWindowsViaBridge();
-          const match = findMatchingOpenWindow(openWindows, appHint);
-          const alreadyClaimedByRunning =
-            match &&
-            (this.activeBgHwnds.has(match.hwnd) ||
-              this.tasks.some(
-                (t) =>
-                  t.id !== task.id &&
-                  t.status === "running" &&
-                  t.boundHwnd === match.hwnd
-              ));
+    const appHint = extractTargetDesktopAppFromGoal(task.goal);
+    let openWindows: OsBridgeWindowInfo[] = [];
+    if (appHint || task.kind === "bg_window" || task.preferBackgroundWindow) {
+      openWindows = await this.listOpenWindows().catch(() => []);
+    }
 
-          if (match && !alreadyClaimedByRunning && !match.is_foreground) {
-            task.kind = "bg_window";
-            task.lane = "bg_window";
-            task.boundHwnd = match.hwnd;
-            task.boundWindowTitle = match.title;
-            task.windowTitle = match.title;
-            task.status = "running";
-            task.stepSummary = `Background · ${match.title.slice(0, 28)}`;
-            task.updatedAt = Date.now();
-            this.persistTask(task);
-            this.emit();
-            void this.executeBgWindowTask(task);
-            return;
-          }
-        } catch {
-          // Fall through cleanly to Chrome tab or Screen queue
-        }
-      }
-
-      // 2. If Screen lane is busy and this task targets a web URL while Chrome Extension is paired,
-      // run it IN PARALLEL inside a real logged-in Chrome tab!
-      const explicitUrl = extractUrlFromGoal(task.goal, task.url);
-      if (
-        this.screenQueueRunning &&
-        explicitUrl &&
-        getChromeExtensionBridge().isConnected()
-      ) {
-        task.kind = "chrome_tab";
-        task.lane = "chrome_tab";
-        task.url = explicitUrl;
-        task.status = "running";
-        task.stepSummary = `Chrome Tab · ${explicitUrl.slice(0, 28)}`;
-        task.updatedAt = Date.now();
-        this.persistTask(task);
-        this.emit();
-        void this.executeChromeTabTask(task);
-        return;
+    const claimedHwnds = new Set<number>(this.activeBgHwnds);
+    for (const t of this.tasks) {
+      if (t.id !== task.id && (t.status === "running" || t.status === "queued") && t.boundHwnd) {
+        claimedHwnds.add(t.boundHwnd);
       }
     }
 
-    // Default: run cleanly on the Screen lane (serialized so two Drive tasks never fight over the mouse)
+    const screenBusy =
+      this.screenQueueRunning ||
+      this.tasks.some(
+        (t) =>
+          t.id !== task.id &&
+          t.lane === "screen" &&
+          (t.status === "running" || t.status === "queued")
+      );
+
+    const route = decideTaskLane({
+      goal: task.goal,
+      explicitUrl: task.url,
+      requestedKind: task.kind,
+      extensionConnected: this.isExtConnected(),
+      screenBusy,
+      openWindows,
+      claimedHwnds,
+      preferBackgroundWindow: task.preferBackgroundWindow,
+      guideMode: task.guideMode,
+    });
+
+    task.lane = route.lane;
+    task.kind = route.kind;
+    task.keepsMouseFree = route.keepsMouseFree;
+    task.routeReason = route.reason;
+    if (route.resolvedUrl) {
+      task.url = route.resolvedUrl;
+    }
+
+    if (route.lane === "bg_window" && route.boundWindow) {
+      task.boundHwnd = route.boundWindow.hwnd;
+      task.boundWindowTitle = route.boundWindow.title;
+      task.windowTitle = route.boundWindow.title;
+      task.status = "running";
+      task.stepSummary = `BG App · ${route.boundWindow.title.slice(0, 28)}`;
+      task.updatedAt = Date.now();
+      this.persistTask(task);
+      this.emit();
+      void this.executeBgWindowTask(task);
+      return;
+    }
+
+    if (route.lane === "chrome_tab" && route.resolvedUrl) {
+      task.url = route.resolvedUrl;
+      task.status = "running";
+      task.stepSummary = `Chrome Tab · ${route.resolvedUrl.slice(0, 28)}`;
+      task.updatedAt = Date.now();
+      this.persistTask(task);
+      this.emit();
+      void this.executeChromeTabTask(task);
+      return;
+    }
+
+    if (route.lane === "background") {
+      task.status = "running";
+      task.stepSummary = "Running in parallel…";
+      task.updatedAt = Date.now();
+      this.persistTask(task);
+      this.emit();
+      void this.executeBackgroundTask(task);
+      return;
+    }
+
+    // Lane 4: Main Screen Drive lane (serialized so two Drive tasks never fight over the mouse)
     task.lane = "screen";
     task.kind = "visual";
+    task.keepsMouseFree = false;
     if (this.screenQueueRunning && task.status === "queued") {
       task.stepSummary = "Queued — runs next";
       task.updatedAt = Date.now();
@@ -1061,6 +1033,7 @@ class RicoMultiTaskHub {
     if (!task.boundHwnd) {
       task.lane = "screen";
       task.kind = "visual";
+      task.keepsMouseFree = false;
       task.status = "queued";
       this.persistTask(task);
       this.emit();
@@ -1070,23 +1043,51 @@ class RicoMultiTaskHub {
 
     const hwnd = task.boundHwnd;
     this.activeBgHwnds.add(hwnd);
+    const useLegacy = process.env.RICO_USE_LEGACY_VISUAL_AGENT === "1";
+    const runHelium = this.deps.runHeliumTask ?? runHeliumStreamingTask;
+
     try {
-      const res = await runVisualDesktopTask({
-        goal: task.goal,
-        maxSteps: task.maxSteps,
-        windowTitle: task.boundWindowTitle || task.windowTitle,
-        executionMode: "background",
-        boundHwnd: hwnd,
-        shouldAbort: () => task.aborted,
-        getSteeringNotes: () => task.steeringNotes,
-        onNote: (note) => getLocalTaskBook().addNote(task.id, note),
-        onStep: (step) => {
-          task.stepsDone = step.step;
-          task.stepSummary = `Background · ${task.boundWindowTitle?.slice(0, 24) || "Working…"}`;
-          task.updatedAt = Date.now();
-          this.emit();
-        },
-      });
+      const res = useLegacy
+        ? await runVisualDesktopTask({
+            goal: task.goal,
+            maxSteps: task.maxSteps,
+            windowTitle: task.boundWindowTitle || task.windowTitle,
+            executionMode: "background",
+            boundHwnd: hwnd,
+            shouldAbort: () => task.aborted,
+            getSteeringNotes: () => task.steeringNotes,
+            onNote: (note) => getLocalTaskBook().addNote(task.id, note),
+            onStep: (step) => {
+              task.stepsDone = step.step;
+              task.stepSummary = `BG App · ${task.boundWindowTitle?.slice(0, 24) || "Working…"}`;
+              task.updatedAt = Date.now();
+              this.emit();
+            },
+          })
+        : await runHelium({
+            taskId: task.id,
+            goal: task.goal,
+            maxSteps: task.maxSteps,
+            windowTitle: task.boundWindowTitle || task.windowTitle,
+            executionMode: "background",
+            boundHwnd: hwnd,
+            deepMode: task.deepMode,
+            shouldAbort: () => task.aborted,
+            getSteeringNotes: () => task.steeringNotes,
+            onNote: (note) => getLocalTaskBook().addNote(task.id, note),
+            onStep: (step) => {
+              task.stepsDone = step.step;
+              task.stepSummary = `BG App · ${task.boundWindowTitle?.slice(0, 24) || "Working…"}`;
+              task.updatedAt = Date.now();
+              this.emit();
+            },
+          });
+
+      if ("traceId" in res) {
+        task.traceId = res.traceId;
+        task.traceUrl = res.traceUrl;
+        task.modelUsed = res.modelUsed;
+      }
 
       if (task.aborted || res.status === "stopped") {
         task.status = "stopped";
@@ -1097,6 +1098,7 @@ class RicoMultiTaskHub {
         // automatically promote to Screen Drive lane instead of failing!
         task.kind = "visual";
         task.lane = "screen";
+        task.keepsMouseFree = false;
         task.status = "queued";
         task.retryCount += 1;
         task.stepSummary = "Continuing in Drive Mode…";
@@ -1121,6 +1123,7 @@ class RicoMultiTaskHub {
         task.retryCount += 1;
         task.kind = "visual";
         task.lane = "screen";
+        task.keepsMouseFree = false;
         task.status = "queued";
         task.stepSummary = "Retrying in Drive Mode…";
         task.updatedAt = Date.now();
@@ -1141,10 +1144,11 @@ class RicoMultiTaskHub {
   }
 
   private async executeChromeTabTask(task: InternalTask): Promise<void> {
-    const targetUrl = extractUrlFromGoal(task.goal, task.url);
+    const targetUrl = resolveWebUrlFromGoal(task.goal, task.url, true);
     if (!targetUrl) {
       task.lane = "screen";
       task.kind = "visual";
+      task.keepsMouseFree = false;
       task.status = "queued";
       this.persistTask(task);
       this.emit();
@@ -1152,10 +1156,12 @@ class RicoMultiTaskHub {
       return;
     }
 
-    const res = await runParallelChromeTabWorker({
+    const runChrome = this.deps.runChromeTab ?? runParallelChromeTabWorker;
+    const res = await runChrome({
       goal: task.goal,
       url: targetUrl,
       shouldAbort: () => task.aborted,
+      getSteeringNotes: () => task.steeringNotes,
       onProgress: (msg) => {
         task.stepSummary = msg;
         task.updatedAt = Date.now();
@@ -1163,21 +1169,37 @@ class RicoMultiTaskHub {
       },
     });
 
-    if (task.aborted) {
+    if (typeof res.tabId === "number") {
+      task.boundTabId = res.tabId;
+      this.activeChromeTabIds.delete(res.tabId);
+    }
+    if (res.modelUsed) {
+      task.modelUsed = res.modelUsed;
+    }
+
+    if (task.aborted || res.status === "stopped") {
       task.status = "stopped";
       task.stepSummary = "Stopped.";
       task.resultSummary = "Stopped.";
     } else if (res.ok) {
       task.status = "completed";
-      task.stepsDone = Math.max(1, task.stepsDone);
-      task.stepSummary = "Done (real Chrome tab)";
+      task.stepsDone = Math.max(1, res.actionsExecuted || task.stepsDone);
+      task.stepSummary =
+        res.batchFieldsFilled > 0 && res.fieldsPerSec
+          ? `Done (Chrome tab · ${res.fieldsPerSec} fields/sec)`
+          : "Done (real Chrome tab)";
       task.resultSummary = res.summary;
       getUnifiedLiveBrain().recordBackgroundArtifact(task.title, res.summary);
-    } else if (task.retryCount < 1) {
-      // Self-healing escalation: if real Chrome tab needs visual/canvas clicks, promote to Screen lane!
+    } else if (
+      (res.status === "needs_screen_escalation" || task.retryCount < 1) &&
+      task.retryCount < 1
+    ) {
+      // Self-healing escalation: if real Chrome tab has a prominent `<canvas>` or needs visual driving,
+      // promote cleanly to Main Screen lane!
       task.retryCount += 1;
       task.kind = "visual";
       task.lane = "screen";
+      task.keepsMouseFree = false;
       task.status = "queued";
       task.stepSummary = "Continuing visually in Chrome…";
       task.updatedAt = Date.now();
@@ -1201,9 +1223,12 @@ class RicoMultiTaskHub {
     task.updatedAt = Date.now();
     this.emit();
 
+    const runBgBrowser = this.deps.runBackgroundBrowser ?? runBackgroundBrowserWorker;
+    const runBgAi = this.deps.runBackgroundAi ?? runBackgroundAiResearch;
+
     let res =
       task.kind === "background_browser"
-        ? await runBackgroundBrowserWorker({
+        ? await runBgBrowser({
             goal: task.goal,
             url: task.url,
             shouldAbort: () => task.aborted,
@@ -1213,7 +1238,7 @@ class RicoMultiTaskHub {
               this.emit();
             },
           })
-        : await runBackgroundAiResearch(task.goal, () => task.aborted);
+        : await runBgAi(task.goal, () => task.aborted);
 
     // Self-healing auto-retry: if headless browser failed or was blocked, automatically retry
     // via live Google Grounded Search before EVER giving up!
@@ -1317,11 +1342,12 @@ class RicoMultiTaskHub {
                   this.emit();
                 },
               })
-            : await runHeliumStreamingTask({
+            : await (this.deps.runHeliumTask ?? runHeliumStreamingTask)({
                 taskId: attempt === 0 ? task.id : `${task.id}_retry${attempt}`,
                 goal: task.goal,
                 maxSteps: task.maxSteps,
                 windowTitle: task.windowTitle,
+                executionMode: "drive",
                 deepMode: task.deepMode,
                 guideMode: task.guideMode,
                 shouldAbort: () => task.aborted,
@@ -1531,7 +1557,7 @@ class RicoMultiTaskHub {
   }
 }
 
-const TASK_HUB_SINGLETON_VERSION = 92;
+const TASK_HUB_SINGLETON_VERSION = 103;
 
 const globalForTaskHub = globalThis as unknown as {
   __ricoMultiTaskHub?: RicoMultiTaskHub;

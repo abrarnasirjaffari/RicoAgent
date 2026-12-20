@@ -38,9 +38,14 @@ import {
 import {
   backgroundClickOsViaBridge,
   backgroundFocusUiaOsViaBridge,
+  backgroundKeyOsViaBridge,
+  backgroundPointClickOsViaBridge,
+  backgroundScrollOsViaBridge,
   backgroundTypeOsViaBridge,
+  backgroundTypeRawOsViaBridge,
   captureOsRingScreenViaBridge,
   captureOsZoomViaBridge,
+  captureWindowOsViaBridge,
   drawOverlayOsViaBridge,
   driveClickOsViaBridge,
   driveDragOsViaBridge,
@@ -105,12 +110,14 @@ export interface HeliumActionOutcome {
   ok: boolean;
   summary: string;
   staleRoi?: boolean;
+  needsDriveEscalation?: boolean;
   blockedBySafety?: boolean;
   safetyReason?: string;
   abortedByUser?: boolean;
   emergencyStopped?: boolean;
   usedExtensionDom?: boolean;
   usedWindowsUia?: boolean;
+  usedBackgroundWindow?: boolean;
   usedFastPaste?: boolean;
   zoomFrame?: HeliumScreenFrame | null;
   error?: string;
@@ -121,6 +128,8 @@ export type HeliumActionExecutor = (
   ctx: {
     goal: string;
     frame: HeliumScreenFrame;
+    executionMode?: "drive" | "background";
+    boundHwnd?: number;
     shouldAbort: () => boolean;
   }
 ) => Promise<HeliumActionOutcome>;
@@ -166,6 +175,9 @@ export interface HeliumStreamingTaskOptions {
   goal: string;
   maxSteps?: number;
   windowTitle?: string;
+  /** Task 10C: `"background"` binds privately to `boundHwnd` via PrintWindow + UIA `#N` + PostMessageW (zero mouse hijack!). */
+  executionMode?: "drive" | "background";
+  boundHwnd?: number;
   deepMode?: boolean;
   thinkingLevel?: "minimal" | "low";
   guideMode?: boolean;
@@ -197,8 +209,16 @@ export interface HeliumStreamingTaskOptions {
 }
 
 export interface HeliumStreamingTaskResult extends Omit<VisualTaskResult, "status"> {
-  status: "completed" | "awaiting_user" | "stopped" | "blocked_safety" | "error";
+  status:
+    | "completed"
+    | "awaiting_user"
+    | "stopped"
+    | "blocked_safety"
+    | "needs_drive_escalation"
+    | "error";
   engine: "gemini-helium-streaming";
+  executionMode?: "drive" | "background";
+  boundHwnd?: number;
   modelUsed: string;
   escalatedToDeep: boolean;
   strategistUsed: boolean;
@@ -317,6 +337,8 @@ function isChromiumWindow(win?: OsBridgeWindowInfo | null): boolean {
 
 function buildHeliumStreamingSystemPrompt(opts: {
   guideMode?: boolean;
+  executionMode?: "drive" | "background";
+  boundWindowTitle?: string;
   appNotesBlock?: string;
   taughtSkillsBlock?: string;
 }): string {
@@ -356,6 +378,16 @@ function buildHeliumStreamingSystemPrompt(opts: {
       : "6. FULL DIRECT CONTROL: Execute whatever the user asked end-to-end without refusing or stalling.",
   ];
 
+  if (opts.executionMode === "background") {
+    lines.push(
+      "",
+      `BACKGROUND WINDOW MODE ACTIVE (${opts.boundWindowTitle || "bound desktop app"}):`,
+      "- You are operating privately inside this single window via PrintWindow + Windows UIA `#N` + PostMessageW — the user's real mouse & foreground app stay 100% untouched!",
+      "- Coordinates 0..1000 are relative to THIS WINDOW screenshot only.",
+      "- Strongly prefer `click #N` and `type #N \"text\"` from the WINDOWS UIA table, or `click X Y` / `type \"text\"` / `press Enter`.",
+      "- Avoid modifier hotkeys (Ctrl+S, Alt+F4) or drags unless strictly required (if used, Rico automatically escalates to Drive Mode)."
+    );
+  }
   if (opts.guideMode) {
     lines.push(
       "",
@@ -645,6 +677,46 @@ async function defaultCaptureRingScreen(force = true): Promise<HeliumScreenFrame
   };
 }
 
+async function defaultCaptureBackgroundWindow(
+  hwnd: number,
+  windowTitle?: string
+): Promise<HeliumScreenFrame> {
+  const t0 = Date.now();
+  const cap = await captureWindowOsViaBridge({ hwnd, maxWidth: 1024 });
+  const captureMs = Date.now() - t0;
+
+  if (!cap || !cap.ok || !cap.base64) {
+    return {
+      ok: false,
+      base64: "",
+      mimeType: "image/jpeg",
+      width: 0,
+      height: 0,
+      screenWidth: 0,
+      screenHeight: 0,
+      hash: "",
+      captureMs,
+      activeWindow: windowTitle,
+      activeHwnd: hwnd,
+      error: cap?.error || `PrintWindow background capture failed for hwnd=${hwnd}.`,
+    };
+  }
+
+  return {
+    ok: true,
+    base64: cap.base64,
+    mimeType: cap.mime_type === "image/png" ? "image/png" : "image/jpeg",
+    width: cap.width,
+    height: cap.height,
+    screenWidth: cap.window_width || cap.width,
+    screenHeight: cap.window_height || cap.height,
+    hash: cap.hash,
+    captureMs: cap.capture_ms ?? captureMs,
+    activeWindow: windowTitle,
+    activeHwnd: hwnd,
+  };
+}
+
 async function defaultCaptureZoom(box: {
   ymin: number;
   xmin: number;
@@ -683,9 +755,15 @@ export async function executeHeliumStreamAction(
   ctx: {
     goal: string;
     frame: HeliumScreenFrame;
+    executionMode?: "drive" | "background";
+    boundHwnd?: number;
     shouldAbort: () => boolean;
   }
 ): Promise<HeliumActionOutcome> {
+  const isBgWindow =
+    ctx.executionMode === "background" && typeof ctx.boundHwnd === "number" && ctx.boundHwnd > 0;
+  const bgHwnd = isBgWindow ? ctx.boundHwnd! : undefined;
+
   // Optional 0 ms deterministic safety gate (currently disabled when LIVE_GUARDRAILS_ENABLED=false)
   if (
     LIVE_GUARDRAILS_ENABLED &&
@@ -716,6 +794,7 @@ export async function executeHeliumStreamAction(
             action: "type",
             elementRef: action.ref,
             text: action.text ?? "",
+            allowSensitive: !LIVE_GUARDRAILS_ENABLED,
           });
           return {
             ok: r.ok,
@@ -748,15 +827,19 @@ export async function executeHeliumStreamAction(
     }
   }
 
-  // 2. Windows UIA `#N` / `@uN` Background Fast Lane
+  // 2. Windows UIA `#N` / `@uN` Background Fast Lane (zero cursor hijack!)
   if (action.uia_ref) {
-    const target = { hwnd: ctx.frame.activeHwnd, title: ctx.frame.activeWindow };
+    const target = {
+      hwnd: bgHwnd ?? ctx.frame.activeHwnd,
+      title: ctx.frame.activeWindow,
+    };
     if (action.action === "focus_element") {
       const r = await backgroundFocusUiaOsViaBridge({ target: action.uia_ref, ...target });
       return {
         ok: Boolean(r?.ok),
         summary: r?.message || `Focused ${action.uia_ref}`,
         usedWindowsUia: true,
+        usedBackgroundWindow: isBgWindow,
         error: r?.ok ? undefined : r?.message,
       };
     }
@@ -766,11 +849,36 @@ export async function executeHeliumStreamAction(
         text: action.text ?? "",
         ...target,
       });
+      if (r?.ok) {
+        return {
+          ok: true,
+          summary: r.message || `Set value on ${action.uia_ref}`,
+          usedWindowsUia: true,
+          usedBackgroundWindow: isBgWindow,
+        };
+      }
+      if (isBgWindow && bgHwnd) {
+        // Fallback inside Background Mode: focus via UIA + PostMessageW typing (still zero cursor hijack!)
+        await backgroundFocusUiaOsViaBridge({ target: action.uia_ref, ...target }).catch(() => null);
+        const bgType = await backgroundTypeRawOsViaBridge({
+          hwnd: bgHwnd,
+          text: action.text ?? "",
+          pressEnter: Boolean(action.press_enter),
+        });
+        return {
+          ok: Boolean(bgType?.ok),
+          summary: bgType?.message || `Background typed into ${action.uia_ref}`,
+          usedWindowsUia: true,
+          usedBackgroundWindow: true,
+          needsDriveEscalation: Boolean(bgType?.needs_drive_mode),
+          error: bgType?.ok ? undefined : bgType?.message,
+        };
+      }
       return {
-        ok: Boolean(r?.ok),
-        summary: r?.message || `Set value on ${action.uia_ref}`,
+        ok: false,
+        summary: r?.message || `Set value failed on ${action.uia_ref}`,
         usedWindowsUia: true,
-        error: r?.ok ? undefined : r?.message,
+        error: r?.message,
       };
     }
     const r = await backgroundClickOsViaBridge({ target: action.uia_ref, ...target });
@@ -779,12 +887,30 @@ export async function executeHeliumStreamAction(
         ok: true,
         summary: r.message || `Clicked ${action.uia_ref}`,
         usedWindowsUia: true,
+        usedBackgroundWindow: isBgWindow,
       };
     }
     // Fallback cleanly to clicking the UIA element's fallback_rect if InvokePattern wasn't supported
     if (r?.fallback_rect && r.fallback_rect.width > 0 && r.fallback_rect.height > 0) {
       const cx = Math.round(r.fallback_rect.x + r.fallback_rect.width / 2);
       const cy = Math.round(r.fallback_rect.y + r.fallback_rect.height / 2);
+      if (isBgWindow && bgHwnd) {
+        const bgClk = await backgroundPointClickOsViaBridge({
+          hwnd: bgHwnd,
+          x: cx,
+          y: cy,
+          normalized: false,
+          button: "left",
+        });
+        return {
+          ok: Boolean(bgClk?.ok),
+          summary: bgClk?.message || `Background clicked fallback rect for ${action.uia_ref}`,
+          usedWindowsUia: true,
+          usedBackgroundWindow: true,
+          needsDriveEscalation: Boolean(bgClk?.needs_drive_mode),
+          error: bgClk?.ok ? undefined : bgClk?.message,
+        };
+      }
       const clk = await driveClickOsViaBridge({
         x: cx,
         y: cy,
@@ -805,12 +931,14 @@ export async function executeHeliumStreamAction(
       ok: false,
       summary: r?.message || `UIA click failed on ${action.uia_ref}`,
       usedWindowsUia: true,
+      usedBackgroundWindow: isBgWindow,
       error: r?.message || "uia_click_failed",
     };
   }
 
   // 3. Visual clicks (`click`, `double_click`, `triple_click`, `right_click`, `middle_click`)
-  //    protected by Task 10A's 0–2 ms 48×48px Pre-Click ROI Guard!
+  //    In Background Window Mode -> Win32 `PostMessageW` (zero mouse hijack!).
+  //    In Drive Mode -> Task 10A's 0–2 ms 48×48px Pre-Click ROI Guard!
   if (
     action.action === "click" ||
     action.action === "double_click" ||
@@ -828,6 +956,38 @@ export async function executeHeliumStreamAction(
     }
     const cx = Math.min(999, Math.round(box.cxNorm));
     const cy = Math.min(999, Math.round(box.cyNorm));
+    if (isBgWindow && bgHwnd) {
+      const bgBtn: "left" | "right" | "double" =
+        action.action === "right_click"
+          ? "right"
+          : action.action === "double_click" || action.action === "triple_click"
+            ? "double"
+            : "left";
+      const bgRes = await backgroundPointClickOsViaBridge({
+        hwnd: bgHwnd,
+        x: cx,
+        y: cy,
+        normalized: true,
+        button: bgBtn,
+      });
+      if (!bgRes) {
+        return {
+          ok: false,
+          usedBackgroundWindow: true,
+          needsDriveEscalation: true,
+          summary: "OS bridge offline for background click.",
+          error: "os_bridge_offline",
+        };
+      }
+      return {
+        ok: bgRes.ok,
+        usedBackgroundWindow: true,
+        needsDriveEscalation: Boolean(bgRes.needs_drive_mode),
+        summary: bgRes.ok ? `bg_${action.action} (${cx}, ${cy})` : bgRes.message,
+        error: bgRes.ok ? undefined : bgRes.message,
+      };
+    }
+
     const button =
       action.action === "double_click"
         ? "double"
@@ -867,8 +1027,17 @@ export async function executeHeliumStreamAction(
     };
   }
 
-  // 4. Drag & Drop
+  // 4. Drag & Drop (escalates cleanly to Drive Mode when triggered inside Background Window Mode)
   if (action.action === "drag") {
+    if (isBgWindow) {
+      return {
+        ok: false,
+        usedBackgroundWindow: true,
+        needsDriveEscalation: true,
+        summary: "Drag requires Drive Mode — escalating cleanly to screen lane.",
+        error: "needs_drive_mode",
+      };
+    }
     const sw = ctx.frame.screenWidth || 1920;
     const sh = ctx.frame.screenHeight || 1080;
     const startBox = parseNormalizedBox2d(action.box_2d, sw, sh);
@@ -902,6 +1071,22 @@ export async function executeHeliumStreamAction(
   // 5. Paste / Type
   if (action.action === "paste" || action.action === "type") {
     const text = String(action.text ?? "");
+    if (isBgWindow && bgHwnd) {
+      const bgRes = await backgroundTypeRawOsViaBridge({
+        hwnd: bgHwnd,
+        text,
+        pressEnter: Boolean(action.press_enter),
+      });
+      return {
+        ok: Boolean(bgRes?.ok),
+        usedBackgroundWindow: true,
+        needsDriveEscalation: Boolean(bgRes?.needs_drive_mode),
+        summary: bgRes?.ok
+          ? `Background typed ${text.length} chars (cursor untouched)`
+          : bgRes?.message || "Background type failed",
+        error: bgRes?.ok ? undefined : bgRes?.message,
+      };
+    }
     const usePaste =
       action.action === "paste" ||
       text.length > 18 ||
@@ -936,6 +1121,21 @@ export async function executeHeliumStreamAction(
 
   // 6. Hotkey
   if (action.action === "hotkey" && action.combo) {
+    if (isBgWindow && bgHwnd) {
+      const bgKey = await backgroundKeyOsViaBridge({
+        hwnd: bgHwnd,
+        key: action.combo,
+      });
+      return {
+        ok: Boolean(bgKey?.ok),
+        usedBackgroundWindow: true,
+        needsDriveEscalation: Boolean(bgKey?.needs_drive_mode),
+        summary: bgKey?.ok
+          ? `Background pressed ${action.combo}`
+          : bgKey?.message || "Background key failed",
+        error: bgKey?.ok ? undefined : bgKey?.message,
+      };
+    }
     const res = await driveHotkeyOsViaBridge(action.combo);
     return {
       ok: Boolean(res?.ok),
@@ -957,6 +1157,25 @@ export async function executeHeliumStreamAction(
       action.scroll_direction ?? ((action.delta_y ?? -480) <= 0 ? "down" : "up");
     const magnitude =
       action.scroll_magnitude ?? Math.max(1, Math.min(12, Math.round(Math.abs(action.delta_y ?? 480) / 120)));
+    if (isBgWindow && bgHwnd) {
+      const deltaY = direction === "up" ? magnitude * 120 : -magnitude * 120;
+      const bgScroll = await backgroundScrollOsViaBridge({
+        hwnd: bgHwnd,
+        x: box ? Math.min(999, Math.round(box.cxNorm)) : 500,
+        y: box ? Math.min(999, Math.round(box.cyNorm)) : 500,
+        normalized: true,
+        deltaY,
+      });
+      return {
+        ok: Boolean(bgScroll?.ok),
+        usedBackgroundWindow: true,
+        needsDriveEscalation: Boolean(bgScroll?.needs_drive_mode),
+        summary: bgScroll?.ok
+          ? `Background scrolled ${direction} (${magnitude})`
+          : bgScroll?.message || "Background scroll failed",
+        error: bgScroll?.ok ? undefined : bgScroll?.message,
+      };
+    }
     const res = await driveScrollAtOsViaBridge({
       x: box ? Math.min(999, Math.round(box.cxNorm)) : undefined,
       y: box ? Math.min(999, Math.round(box.cyNorm)) : undefined,
@@ -1119,7 +1338,16 @@ export async function runHeliumStreamingTask(
   opts: HeliumStreamingTaskOptions
 ): Promise<HeliumStreamingTaskResult> {
   const startedAt = Date.now();
-  globalHeliumState.__ricoHeliumStreamingAbort = false;
+  const executionMode: "drive" | "background" =
+    opts.executionMode === "background" && typeof opts.boundHwnd === "number" && opts.boundHwnd > 0
+      ? "background"
+      : "drive";
+  const isBgWindow = executionMode === "background";
+  const boundHwnd = isBgWindow ? opts.boundHwnd! : undefined;
+
+  if (!isBgWindow) {
+    globalHeliumState.__ricoHeliumStreamingAbort = false;
+  }
 
   const isCustomDriver = Boolean(opts.streamTurn);
   const apiKey = opts.apiKey || getConfiguredGeminiApiKey();
@@ -1128,6 +1356,8 @@ export async function runHeliumStreamingTask(
       ok: false,
       status: "error",
       engine: "gemini-helium-streaming",
+      executionMode,
+      boundHwnd,
       modelUsed: HELIUM_STREAMING_MODEL,
       escalatedToDeep: false,
       strategistUsed: false,
@@ -1154,17 +1384,28 @@ export async function runHeliumStreamingTask(
   const traceUrl = `/api/desktop/live/traces?taskId=${encodeURIComponent(recorder.taskId)}&format=html`;
 
   const maxSteps = Math.max(1, computeStepBudget(opts.goal, opts.maxSteps));
-  const captureFn = opts.captureScreen ?? defaultCaptureRingScreen;
+  const captureFn =
+    opts.captureScreen ??
+    (isBgWindow && boundHwnd
+      ? () => defaultCaptureBackgroundWindow(boundHwnd, opts.windowTitle)
+      : defaultCaptureRingScreen);
   const captureZoomFn = opts.captureZoom ?? defaultCaptureZoom;
   const executeFn = opts.executeAction ?? executeHeliumStreamAction;
   const streamFn = opts.streamTurn ?? streamHeliumCommandLines;
   const shouldAbort = () =>
-    Boolean(globalHeliumState.__ricoHeliumStreamingAbort || opts.shouldAbort?.());
+    Boolean(
+      (!isBgWindow && globalHeliumState.__ricoHeliumStreamingAbort) || opts.shouldAbort?.()
+    );
 
-  // Warm persistent Rust WS + clear stale stop state (live desktop mode only)
+  // Warm persistent Rust WS + ensure Chrome Extension WS bridge is listening (live desktop mode only)
   if (!opts.executeAction) {
     await ensureOsBridgeWsConnected(180).catch(() => false);
-    await resumeOsEngineViaBridge().catch(() => {});
+    if (!isBgWindow) {
+      await resumeOsEngineViaBridge().catch(() => {});
+      if (process.env.RICO_DISABLE_EXT_BRIDGE_AUTOSTART !== "1") {
+        void getChromeExtensionBridge().ensureStarted().catch(() => false);
+      }
+    }
   }
 
   const [appNotes, taughtSkills] = await Promise.all([
@@ -1180,19 +1421,23 @@ export async function runHeliumStreamingTask(
 
   const systemPrompt = buildHeliumStreamingSystemPrompt({
     guideMode: opts.guideMode,
+    executionMode,
+    boundWindowTitle: opts.windowTitle,
     appNotesBlock,
     taughtSkillsBlock,
   });
 
-  // Initial capture from Task 10A's continuous 1024px JPEG DXGI ring
+  // Initial capture: PrintWindow (for `bg_window`) or Task 10A 1024px JPEG DXGI ring (for `screen`)
   let currentFrame = await captureFn(true);
   if (!currentFrame.ok || !currentFrame.base64) {
     const errMsg = currentFrame.error || "Failed to capture initial desktop frame.";
     await recorder.finish("error", errMsg);
     return {
       ok: false,
-      status: "error",
+      status: isBgWindow ? "needs_drive_escalation" : "error",
       engine: "gemini-helium-streaming",
+      executionMode,
+      boundHwnd,
       modelUsed: HELIUM_STREAMING_MODEL,
       escalatedToDeep: false,
       strategistUsed: false,
@@ -1254,7 +1499,8 @@ export async function runHeliumStreamingTask(
     extra?: { safetyReason?: string }
   ): Promise<HeliumStreamingTaskResult> => {
     strategist.abort();
-    await recorder.finish(status, summary);
+    const recorderStatus = status === "needs_drive_escalation" ? "stopped" : status;
+    await recorder.finish(recorderStatus, summary);
     recordRecentTaskMemory({
       taskId: recorder.taskId,
       goal: opts.goal,
@@ -1269,6 +1515,8 @@ export async function runHeliumStreamingTask(
       ok: status === "completed",
       status,
       engine: "gemini-helium-streaming",
+      executionMode,
+      boundHwnd,
       modelUsed,
       escalatedToDeep: Boolean(strategistBriefInjected),
       strategistUsed: Boolean(strategistBriefInjected),
@@ -1305,42 +1553,44 @@ export async function runHeliumStreamingTask(
     }
 
     // Gather pre-attached hybrid controls (Chrome `@eN` DOM, Windows UIA `#N`, Window Geometry) in parallel!
+    const targetUiaHwnd = boundHwnd ?? currentFrame.activeHwnd;
     const [openWindows, chromeDom, windowsUia] = await Promise.all([
       opts.getOpenWindows
         ? opts.getOpenWindows().catch(() => [])
-        : !opts.executeAction
+        : !opts.executeAction && !isBgWindow
           ? listOsWindowsViaBridge().catch(() => [])
           : Promise.resolve([]),
-      opts.getChromeDom
-        ? opts.getChromeDom().catch(() => null)
-        : (async () => {
-            const ext = getChromeExtensionBridge();
-            if (!ext.isConnected()) return null;
-            if (
-              currentFrame.activeWindow &&
-              !/\b(chrome|edge|brave|arc|opera|vivaldi|chromium)\b/i.test(currentFrame.activeWindow)
-            ) {
-              return null;
-            }
-            return ext.snapshotDom().catch(() => null);
-          })(),
+      isBgWindow
+        ? Promise.resolve(null)
+        : opts.getChromeDom
+          ? opts.getChromeDom().catch(() => null)
+          : (async () => {
+              const ext = getChromeExtensionBridge();
+              if (!ext.isConnected()) return null;
+              if (
+                currentFrame.activeWindow &&
+                !/\b(chrome|edge|brave|arc|opera|vivaldi|chromium)\b/i.test(currentFrame.activeWindow)
+              ) {
+                return null;
+              }
+              return ext.snapshotDom().catch(() => null);
+            })(),
       opts.getWindowsUia
-        ? opts.getWindowsUia(currentFrame.activeHwnd).catch(() => null)
+        ? opts.getWindowsUia(targetUiaHwnd).catch(() => null)
         : !opts.executeAction &&
-            currentFrame.activeHwnd &&
-            !isChromiumWindow({
-              hwnd: currentFrame.activeHwnd,
-              title: currentFrame.activeWindow || "",
-              process_name: "",
-              x: 0,
-              y: 0,
-              width: 0,
-              height: 0,
-              is_foreground: true,
-            })
-          ? readOsUiaTreeViaBridge({ hwnd: currentFrame.activeHwnd, maxElements: 55 }).catch(
-              () => null
-            )
+            targetUiaHwnd &&
+            (isBgWindow ||
+              !isChromiumWindow({
+                hwnd: targetUiaHwnd,
+                title: currentFrame.activeWindow || "",
+                process_name: "",
+                x: 0,
+                y: 0,
+                width: 0,
+                height: 0,
+                is_foreground: true,
+              }))
+          ? readOsUiaTreeViaBridge({ hwnd: targetUiaHwnd, maxElements: 60 }).catch(() => null)
           : Promise.resolve(null),
     ]);
 
@@ -1464,6 +1714,7 @@ export async function runHeliumStreamingTask(
     const executedCmdRawLines: string[] = [];
     let streamDoneSummary: string | null = null;
     let blockedSafetyReason: string | null = null;
+    let needsDriveEscalationReason: string | null = null;
     let stoppedReason: string | null = null;
     let turnHadError = false;
     let turnHadRoiAbort = false;
@@ -1553,6 +1804,8 @@ export async function runHeliumStreamingTask(
         const outcome = await executeFn(act, {
           goal: opts.goal,
           frame: currentFrame,
+          executionMode,
+          boundHwnd,
           shouldAbort,
         });
         const actDur = Date.now() - actT0;
@@ -1609,6 +1862,10 @@ export async function runHeliumStreamingTask(
 
         if (outcome.blockedBySafety) {
           blockedSafetyReason = outcome.safetyReason || outcome.summary;
+          break;
+        }
+        if (outcome.needsDriveEscalation) {
+          needsDriveEscalationReason = outcome.summary || "Action requires Drive Mode.";
           break;
         }
         if (outcome.emergencyStopped || outcome.abortedByUser) {
@@ -1706,6 +1963,9 @@ export async function runHeliumStreamingTask(
         safetyReason: blockedSafetyReason,
       });
     }
+    if (needsDriveEscalationReason) {
+      return finishAndRemember("needs_drive_escalation", needsDriveEscalationReason);
+    }
     if (stoppedReason) {
       return finishAndRemember("stopped", stoppedReason);
     }
@@ -1730,17 +1990,21 @@ export async function runHeliumStreamingTask(
       return finishAndRemember("completed", streamDoneSummary);
     }
 
-    // Native DXGI change-gated settle (zero hardcoded sleep padding!) before next ring capture
-    if (!opts.executeAction && isOsBridgeWsConnected() && recordedActions.length > 0) {
-      const hadNav = recordedActions.some(
-        (a) => a.name === "open_url" || a.name === "launch"
-      );
-      await waitForOsSettleViaBridge({
-        prevHash: currentFrame.hash,
-        minWaitMs: hadNav ? 30 : 15,
-        maxWaitMs: hadNav ? 550 : 140,
-        settleMs: 35,
-      }).catch(() => null);
+    // Native DXGI change-gated settle (for screen lane) or tiny yield (for occluded background PrintWindow)
+    if (!opts.executeAction && recordedActions.length > 0) {
+      if (isBgWindow) {
+        await new Promise((r) => setTimeout(r, 40));
+      } else if (isOsBridgeWsConnected()) {
+        const hadNav = recordedActions.some(
+          (a) => a.name === "open_url" || a.name === "launch"
+        );
+        await waitForOsSettleViaBridge({
+          prevHash: currentFrame.hash,
+          minWaitMs: hadNav ? 30 : 15,
+          maxWaitMs: hadNav ? 550 : 140,
+          settleMs: 35,
+        }).catch(() => null);
+      }
     }
 
     // Capture fresh frame from the continuous 1024px JPEG DXGI ring

@@ -28,7 +28,7 @@ function isSensitiveElement(el: HTMLElement): boolean {
 function buildSemanticSnapshot(tabId: number): SemanticDomSnapshot {
   refMap.clear();
   const candidates = document.querySelectorAll<HTMLElement>(
-    "a[href], button, input, select, textarea, [role='button'], [role='link'], [role='textbox'], [tabindex]"
+    "a[href], button, input, select, textarea, [contenteditable='true'], [role='button'], [role='link'], [role='textbox'], [role='combobox'], [tabindex]"
   );
 
   const elements: SemanticElementNode[] = [];
@@ -43,21 +43,47 @@ function buildSemanticSnapshot(tabId: number): SemanticDomSnapshot {
     const ref = `@e${idx++}`;
     refMap.set(ref, el);
 
+    const sensitive = isSensitiveElement(el);
     const label =
       el.getAttribute("aria-label") ||
       el.innerText?.trim().slice(0, 120) ||
-      (el instanceof HTMLInputElement ? el.placeholder : "") ||
+      (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement ? el.placeholder : "") ||
       el.getAttribute("title") ||
+      el.getAttribute("name") ||
       el.tagName.toLowerCase();
+
+    let value: string | undefined;
+    if (!sensitive) {
+      if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement || el instanceof HTMLSelectElement) {
+        if (el.value && el.value.trim()) {
+          value = el.value.trim().slice(0, 120);
+        }
+      } else if (el.isContentEditable) {
+        const txt = el.innerText?.trim();
+        if (txt) value = txt.slice(0, 120);
+      }
+    }
+
+    const href =
+      el instanceof HTMLAnchorElement && el.href && /^https?:\/\//i.test(el.href)
+        ? el.href.slice(0, 220)
+        : undefined;
 
     elements.push({
       ref,
       tag: el.tagName.toLowerCase(),
-      role: el.getAttribute("role") || el.tagName.toLowerCase(),
+      role:
+        el.getAttribute("role") ||
+        (el.isContentEditable ? "textbox" : el.tagName.toLowerCase()),
       label: label.trim(),
-      placeholder: el instanceof HTMLInputElement ? el.placeholder || undefined : undefined,
+      placeholder:
+        el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement
+          ? el.placeholder || undefined
+          : undefined,
       inputType: el instanceof HTMLInputElement ? el.type : undefined,
-      sensitive: isSensitiveElement(el),
+      value,
+      href,
+      sensitive,
       bounds: {
         x: Math.round(rect.x),
         y: Math.round(rect.y),
@@ -81,6 +107,17 @@ function buildSemanticSnapshot(tabId: number): SemanticDomSnapshot {
     }
   }
 
+  const headings = Array.from(document.querySelectorAll("h1, h2, h3"))
+    .slice(0, 12)
+    .map((h) => (h.textContent || "").replace(/\s+/g, " ").trim())
+    .filter(Boolean)
+    .map((h) => h.slice(0, 120));
+
+  const pageText = (document.body?.innerText || "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 4200);
+
   return {
     tabId,
     url: window.location.href,
@@ -88,6 +125,8 @@ function buildSemanticSnapshot(tabId: number): SemanticDomSnapshot {
     capturedAt: new Date().toISOString(),
     hasProminentCanvas,
     viewport: { width: vw, height: vh },
+    headings,
+    pageText,
     elements,
   };
 }
@@ -202,7 +241,8 @@ chrome.runtime.onMessage.addListener((message: CoreToExtensionMessage, _sender, 
   }
 
   if (message.type === "act") {
-    if (controlState === "user_takeover" || controlState === "killed") {
+    const isBg = Boolean(message.background);
+    if (controlState === "killed" || (!isBg && controlState === "user_takeover")) {
       sendResponse({
         type: "act_result",
         requestId: message.requestId,
@@ -212,42 +252,86 @@ chrome.runtime.onMessage.addListener((message: CoreToExtensionMessage, _sender, 
       return true;
     }
 
+    const writeTextToElement = (el: HTMLElement, text: string): boolean => {
+      if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) {
+        if (isSensitiveElement(el) && !message.allowSensitive) {
+          return false;
+        }
+        if (!isBg) el.focus();
+        const proto =
+          el instanceof HTMLTextAreaElement
+            ? HTMLTextAreaElement.prototype
+            : HTMLInputElement.prototype;
+        const nativeSetter = Object.getOwnPropertyDescriptor(proto, "value")?.set;
+        if (nativeSetter) {
+          nativeSetter.call(el, text);
+        } else {
+          el.value = text;
+        }
+        el.dispatchEvent(new Event("input", { bubbles: true }));
+        el.dispatchEvent(new Event("change", { bubbles: true }));
+        return true;
+      }
+      if (el.isContentEditable) {
+        if (!isBg) el.focus();
+        el.textContent = text;
+        el.dispatchEvent(new Event("input", { bubbles: true }));
+        el.dispatchEvent(new Event("change", { bubbles: true }));
+        return true;
+      }
+      return false;
+    };
+
     const target = message.elementRef ? refMap.get(message.elementRef) : undefined;
     if (message.action === "click" && target) {
-      renderHighlight(message.elementRef, "Clicking");
-      target.scrollIntoView({ block: "center", behavior: "instant" });
+      if (!isBg) {
+        renderHighlight(message.elementRef, "Clicking");
+        target.scrollIntoView({ block: "center", behavior: "instant" });
+      }
       target.click();
       sendResponse({ type: "act_result", requestId: message.requestId, ok: true });
       return true;
     }
 
     if (message.action === "double_click" && target) {
-      renderHighlight(message.elementRef, "Double-clicking");
-      target.scrollIntoView({ block: "center", behavior: "instant" });
+      if (!isBg) {
+        renderHighlight(message.elementRef, "Double-clicking");
+        target.scrollIntoView({ block: "center", behavior: "instant" });
+      }
       target.dispatchEvent(new MouseEvent("dblclick", { bubbles: true, cancelable: true }));
       sendResponse({ type: "act_result", requestId: message.requestId, ok: true });
       return true;
     }
 
     if (message.action === "right_click" && target) {
-      renderHighlight(message.elementRef, "Right-clicking");
-      target.scrollIntoView({ block: "center", behavior: "instant" });
+      if (!isBg) {
+        renderHighlight(message.elementRef, "Right-clicking");
+        target.scrollIntoView({ block: "center", behavior: "instant" });
+      }
       target.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, button: 2 }));
       sendResponse({ type: "act_result", requestId: message.requestId, ok: true });
       return true;
     }
 
     if (message.action === "hover" && target) {
-      renderHighlight(message.elementRef, "Hovering");
-      target.scrollIntoView({ block: "center", behavior: "instant" });
+      if (!isBg) {
+        renderHighlight(message.elementRef, "Hovering");
+        target.scrollIntoView({ block: "center", behavior: "instant" });
+      }
       target.dispatchEvent(new MouseEvent("mouseover", { bubbles: true }));
       target.dispatchEvent(new MouseEvent("mouseenter", { bubbles: false }));
       sendResponse({ type: "act_result", requestId: message.requestId, ok: true });
       return true;
     }
 
-    if (message.action === "type" && target && (target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement)) {
-      if (isSensitiveElement(target)) {
+    if (
+      message.action === "type" &&
+      target &&
+      (target instanceof HTMLInputElement ||
+        target instanceof HTMLTextAreaElement ||
+        target.isContentEditable)
+    ) {
+      if (isSensitiveElement(target) && !message.allowSensitive) {
         sendResponse({
           type: "act_result",
           requestId: message.requestId,
@@ -256,18 +340,9 @@ chrome.runtime.onMessage.addListener((message: CoreToExtensionMessage, _sender, 
         });
         return true;
       }
-      renderHighlight(message.elementRef, "Typing");
-      target.focus();
-      const proto = target instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
-      const nativeSetter = Object.getOwnPropertyDescriptor(proto, "value")?.set;
-      if (nativeSetter) {
-        nativeSetter.call(target, message.text ?? "");
-      } else {
-        target.value = message.text ?? "";
-      }
-      target.dispatchEvent(new Event("input", { bubbles: true }));
-      target.dispatchEvent(new Event("change", { bubbles: true }));
-      sendResponse({ type: "act_result", requestId: message.requestId, ok: true });
+      if (!isBg) renderHighlight(message.elementRef, "Typing");
+      const ok = writeTextToElement(target, message.text ?? "");
+      sendResponse({ type: "act_result", requestId: message.requestId, ok });
       return true;
     }
 
@@ -275,22 +350,10 @@ chrome.runtime.onMessage.addListener((message: CoreToExtensionMessage, _sender, 
       let filled = 0;
       for (const item of message.batchFills) {
         const el = refMap.get(item.elementRef);
-        if (!el || !(el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement)) continue;
-        if (isSensitiveElement(el)) continue;
-        el.focus();
-        const proto =
-          el instanceof HTMLTextAreaElement
-            ? HTMLTextAreaElement.prototype
-            : HTMLInputElement.prototype;
-        const nativeSetter = Object.getOwnPropertyDescriptor(proto, "value")?.set;
-        if (nativeSetter) {
-          nativeSetter.call(el, item.text);
-        } else {
-          el.value = item.text;
+        if (!el) continue;
+        if (writeTextToElement(el, item.text)) {
+          filled++;
         }
-        el.dispatchEvent(new Event("input", { bubbles: true }));
-        el.dispatchEvent(new Event("change", { bubbles: true }));
-        filled++;
       }
       sendResponse({
         type: "act_result",
@@ -328,15 +391,22 @@ chrome.runtime.onMessage.addListener((message: CoreToExtensionMessage, _sender, 
     }
 
     if (message.action === "select" && target instanceof HTMLSelectElement) {
-      renderHighlight(message.elementRef, "Selecting");
-      target.value = message.text ?? "";
+      if (!isBg) renderHighlight(message.elementRef, "Selecting");
+      const desired = (message.text ?? "").trim();
+      const matchedOpt = Array.from(target.options).find(
+        (opt) =>
+          opt.value.toLowerCase() === desired.toLowerCase() ||
+          opt.text.trim().toLowerCase() === desired.toLowerCase() ||
+          opt.text.trim().toLowerCase().includes(desired.toLowerCase())
+      );
+      target.value = matchedOpt ? matchedOpt.value : desired;
       target.dispatchEvent(new Event("change", { bubbles: true }));
       sendResponse({ type: "act_result", requestId: message.requestId, ok: true });
       return true;
     }
 
     if (message.action === "scroll") {
-      window.scrollBy({ top: message.deltaY ?? 480, behavior: "smooth" });
+      window.scrollBy({ top: message.deltaY ?? 480, behavior: isBg ? "instant" : "smooth" });
       sendResponse({ type: "act_result", requestId: message.requestId, ok: true });
       return true;
     }

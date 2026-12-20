@@ -637,7 +637,11 @@ export function RicoFloatingPill() {
           tasks?: ManagedTaskSnapshot[];
           runningCount?: number;
           queuedCount?: number;
+          extensionConnected?: boolean;
         };
+        if (typeof snap.extensionConnected === "boolean") {
+          setExtensionConnected(snap.extensionConnected);
+        }
         const list = snap.tasks ?? [];
         setManagedTasks(list);
 
@@ -652,11 +656,13 @@ export function RicoFloatingPill() {
             const anyScreenStillRunning = list.some(
               (other) => other.id !== t.id && other.lane === "screen" && other.status === "running"
             );
-            // If a foreground screen task is still running while a background task finished,
-            // keep the completed background card in the Multi-Task Stack (with Copy/Paste)
+            const isParallelTask =
+              t.lane === "background" || t.lane === "chrome_tab" || t.lane === "bg_window";
+            // If a foreground screen task is still running while a parallel task finished,
+            // keep the completed parallel card in the Multi-Task Stack (with Copy/Paste)
             // instead of hijacking the screen task's live status card!
             if (
-              !(anyScreenStillRunning && t.lane === "background") &&
+              !(anyScreenStillRunning && isParallelTask) &&
               (t.status !== "stopped" || /yielded|halted|blocked/i.test(t.resultSummary))
             ) {
               setAnswerText(t.resultSummary);
@@ -2088,6 +2094,34 @@ export function RicoFloatingPill() {
                   {sp.label}
                 </button>
               ))}
+              <button
+                type="button"
+                onClick={() => {
+                  setShowMoreMenu(false);
+                  void fetch("/api/desktop/live/tasks", {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({ action: "pair_chrome", force: true }),
+                  })
+                    .then((r) => r.json())
+                    .then((d: { pairing?: { message?: string }; extensionConnected?: boolean }) => {
+                      if (typeof d.extensionConnected === "boolean") {
+                        setExtensionConnected(d.extensionConnected);
+                      }
+                      if (d.pairing?.message) {
+                        setAnswerText(d.pairing.message);
+                      }
+                    })
+                    .catch(() => {});
+                }}
+                className={`h-[22px] px-[8px] rounded-full text-[10.5px] font-medium cursor-pointer ml-[2px] ${
+                  extensionConnected
+                    ? "bg-[#34D399]/20 text-[#6EE7B7]"
+                    : "bg-[#38BDF8]/20 text-[#7DD3FC] hover:bg-[#38BDF8]/30"
+                }`}
+              >
+                {extensionConnected ? "Chrome Paired" : "Pair Chrome"}
+              </button>
               <button
                 type="button"
                 onClick={() => {

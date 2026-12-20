@@ -58,7 +58,7 @@ export async function GET(req: NextRequest) {
 }
 
 interface TaskActionPayload {
-  action: "start" | "steer" | "stop" | "dismiss";
+  action: "start" | "steer" | "stop" | "dismiss" | "pair_chrome";
   kind?: ManagedTaskKind;
   goal?: string;
   url?: string;
@@ -69,6 +69,7 @@ interface TaskActionPayload {
   preferBackgroundWindow?: boolean;
   deepMode?: boolean;
   guideMode?: boolean;
+  force?: boolean;
 }
 
 export async function POST(req: NextRequest) {
@@ -121,6 +122,17 @@ export async function POST(req: NextRequest) {
       case "dismiss": {
         const snap = body.taskId ? hub.dismissTask(body.taskId) : hub.getSnapshot();
         return NextResponse.json({ ok: true, ...snap });
+      }
+      case "pair_chrome": {
+        const pairing = await hub.pairChromeExtension({
+          url: body.url,
+          force: body.force,
+        });
+        return NextResponse.json({
+          ok: true,
+          pairing,
+          ...hub.getSnapshot(),
+        });
       }
       default:
         return NextResponse.json(

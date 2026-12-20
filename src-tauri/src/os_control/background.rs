@@ -22,6 +22,7 @@ use crate::os_control::safety;
 pub const WM_KEYDOWN: u32 = 0x0100;
 pub const WM_KEYUP: u32 = 0x0101;
 pub const WM_CHAR: u32 = 0x0102;
+pub const WM_MOUSEMOVE: u32 = 0x0200;
 pub const WM_LBUTTONDOWN: u32 = 0x0201;
 pub const WM_LBUTTONUP: u32 = 0x0202;
 pub const WM_LBUTTONDBLCLK: u32 = 0x0203;
@@ -145,9 +146,9 @@ fn downsample_bgra_to_rgb(
     max_width: u32,
 ) -> (Vec<u8>, u32, u32) {
     let clamped_max = if max_width == 0 {
-        960
+        1024
     } else {
-        max_width.clamp(240, 1280)
+        max_width.clamp(240, 1440)
     };
     let target_w = src_w.min(clamped_max).max(1);
     let target_h = (((src_h as u64) * (target_w as u64) + (src_w as u64 / 2))
@@ -320,6 +321,8 @@ mod win_bg {
         unsafe {
             let (target, cx, cy) = deepest_child_at_screen_point(root, sx, sy);
             let lp = LPARAM(pack_point_lparam(cx, cy));
+            // Hover-activate Win32/Electron/UWP controls before posting click
+            let _ = PostMessageW(Some(target), WM_MOUSEMOVE, WPARAM(0), lp);
             let ok = match button {
                 "right" => {
                     PostMessageW(Some(target), WM_RBUTTONDOWN, WPARAM(MK_RBUTTON), lp).is_ok()
@@ -713,7 +716,7 @@ mod win_bg {
             let (rgb, out_w, out_h) = downsample_bgra_to_rgb(&bgra, w, h, max_width);
             let hash_hex = format!("{:016x}", hash_rgb_sampled(&rgb));
             let mut jpeg_out = Vec::with_capacity(((out_w * out_h) / 10).max(8192) as usize);
-            let enc = JpegEncoder::new(&mut jpeg_out, 70);
+            let enc = JpegEncoder::new(&mut jpeg_out, 78);
             if let Err(err) = enc.encode(&rgb, out_w as u16, out_h as u16, ColorType::Rgb) {
                 return fail(format!("JPEG encode failed: {err}"));
             }

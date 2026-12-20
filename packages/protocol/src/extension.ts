@@ -20,6 +20,10 @@ export interface SemanticElementNode {
   label: string;
   placeholder?: string;
   inputType?: string;
+  /** Current value for non-sensitive input/textarea/select controls. */
+  value?: string;
+  /** Link destination for anchor elements. */
+  href?: string;
   /** True for password, CVV, card number, or OTP fields — values are always redacted. */
   sensitive: boolean;
   bounds: {
@@ -37,7 +41,20 @@ export interface SemanticDomSnapshot {
   capturedAt: string;
   hasProminentCanvas?: boolean;
   viewport?: { width: number; height: number };
+  /** Compact visible headings (h1-h3) for fast parallel Chrome tab reasoning. */
+  headings?: string[];
+  /** Compact visible page text extract (sensitive inputs never included). */
+  pageText?: string;
   elements: SemanticElementNode[];
+}
+
+export interface ChromeTabInfo {
+  tabId: number;
+  windowId?: number;
+  url: string;
+  title: string;
+  active: boolean;
+  status?: string;
 }
 
 export interface TeachModeRecordedStep {
@@ -55,13 +72,26 @@ export interface TeachModeRecordedStep {
 export type CoreToExtensionMessage =
   | { type: "auth_ok"; sessionId: string }
   | { type: "ping"; ts: number }
-  | { type: "open_tab"; requestId: string; url: string; newTab?: boolean }
+  | {
+      type: "open_tab";
+      requestId: string;
+      url: string;
+      newTab?: boolean;
+      /** When true, opens silently in a background tab (`active: false`, zero window focus steal). */
+      background?: boolean;
+    }
+  | { type: "close_tab"; requestId: string; tabId: number }
+  | { type: "list_tabs"; requestId: string }
   | { type: "capture_tab"; requestId: string; tabId?: number }
-  | { type: "snapshot_dom"; requestId: string; tabId?: number }
+  | { type: "snapshot_dom"; requestId: string; tabId?: number; background?: boolean }
   | {
       type: "act";
       requestId: string;
       tabId?: number;
+      /** When true, executes silently in that background tab without stealing focus or foreground highlights. */
+      background?: boolean;
+      /** Optional bypass for benign games/testing when guardrails are explicitly disabled. */
+      allowSensitive?: boolean;
       action:
         | "click"
         | "double_click"
@@ -112,6 +142,21 @@ export type ExtensionToCoreMessage =
       tabId?: number;
       url?: string;
       title?: string;
+      active?: boolean;
+      error?: string;
+    }
+  | {
+      type: "tab_closed";
+      requestId: string;
+      ok: boolean;
+      tabId?: number;
+      error?: string;
+    }
+  | {
+      type: "tabs_list";
+      requestId: string;
+      ok: boolean;
+      tabs: ChromeTabInfo[];
       error?: string;
     }
   | {
