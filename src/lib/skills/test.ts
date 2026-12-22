@@ -3,6 +3,8 @@
  * Run with tsx or node
  */
 
+import fs from "fs";
+import path from "path";
 import { parseSkillMarkdown } from "./parser";
 import { skillRegistry } from "./registry";
 import { skillInjector } from "./injector";
@@ -288,6 +290,20 @@ Instructions here.
         assert(onboardingInstructions.includes("top 5 recurring bills"), "Asks for top 5 recurring bills");
         assert(onboardingInstructions.includes("alert threshold"), "Asks for alert threshold");
         assert(onboardingInstructions.includes("template"), "Includes sample mandate templates");
+
+        // Verify skills/TEMPLATE.md exists, parses cleanly, and is not auto-loaded as a live skill
+        const templatePath = path.resolve(process.cwd(), "skills", "TEMPLATE.md");
+        assert(fs.existsSync(templatePath), "skills/TEMPLATE.md exists");
+        const templateRaw = fs.readFileSync(templatePath, "utf-8");
+        const parsedTemplate = parseSkillMarkdown(templateRaw, templatePath);
+        assert(parsedTemplate.metadata.id === "your-skill-slug", "TEMPLATE.md frontmatter ID parses cleanly");
+        assert(parsedTemplate.rules.length >= 3, "TEMPLATE.md includes example rules");
+        assert(parsedTemplate.fewShotExamples.length >= 1, "TEMPLATE.md includes a few-shot example");
+        assert(!templateRaw.includes("**") && !templateRaw.includes("* "), "TEMPLATE.md conforms to zero-asterisk rule");
+        assert(
+          skillRegistry.getSkill("your-skill-slug") === undefined,
+          "TEMPLATE.md is not auto-registered as a live runtime skill"
+        );
       },
     },
   ];
