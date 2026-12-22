@@ -51,7 +51,7 @@ We are moving RicoAgent to a local-first desktop app so your financial data stay
 
 ## Tests and contributing
 
-Contributions are welcome. Check [open issues](https://github.com/abrarnasirjaffari/RicoAgent/issues) to get started.
+Contributions are welcome. New here? Start with the beginner-friendly [CONTRIBUTING.md](CONTRIBUTING.md) guide (Windows, macOS, and Linux setup), then check [open issues](https://github.com/abrarnasirjaffari/RicoAgent/issues) to get started.
 
 ```bash
 npm --prefix website install
