@@ -26,12 +26,14 @@ export default function FAQPage() {
           title="Frequently Asked Questions"
           lede={
             <>
-              Everything you need to know about RICO: the 30 FPS CDP verification viewport,
-              Zero-Knowledge Vault security, deterministic budget ceilings, discount probes, and
-              omnichannel bot integrations.
+              Clear, plain-English answers about RICO: local-only privacy, how your funds stay in
+              your own accounts, global currency support, offline free AI, the 30 FPS verification
+              viewport, budget ceilings, and omnichannel alerts.
             </>
           }
           outline={[
+            { id: "privacy-and-local-data", label: "Privacy, Funds & Local Data" },
+            { id: "global-and-offline-ai", label: "Global Payments & Offline AI" },
             { id: "general-architecture", label: "General & Architecture" },
             { id: "verification-viewport", label: "Verification Viewport" },
             { id: "vault-and-security", label: "Vault & Security" },
@@ -42,7 +44,80 @@ export default function FAQPage() {
           prevPager={{ title: "Support & Help", href: "/support" }}
           nextPager={{ title: "Documentation", href: "/docs" }}
         >
-          <DocsSection id="general-architecture" title="General & Architecture" first>
+          <DocsSection id="privacy-and-local-data" title="Privacy, Funds & Local Data" first>
+            <DocsParagraph>
+              <strong className="text-[#F4F4F6]">Does RICO hold my money or act as a bank?</strong>
+              <br />
+              No. RICO never holds, moves, or stores your funds. Your money stays in your own bank,
+              card, or payment account at all times. RICO works as a protective layer on top of your
+              existing accounts—checking prices, catching hidden increases, and enforcing the
+              spending limits you set.
+            </DocsParagraph>
+            <DocsParagraph>
+              <strong className="text-[#F4F4F6]">
+                Does RICO store my credit or debit card details?
+              </strong>
+              <br />
+              No. RICO never stores your raw 16-digit card number or CVV on any RICO server. Any
+              payment credentials stay on your own device or with your payment provider, and the AI
+              never sees your real card details.
+            </DocsParagraph>
+            <DocsParagraph>
+              <strong className="text-[#F4F4F6]">Where does my financial data live?</strong>
+              <br />
+              Right on your own device. Your budget rules, receipts, spending history, and
+              verification screenshots are saved locally on your computer—not uploaded to a
+              third-party cloud or shared with advertisers.
+            </DocsParagraph>
+            <DocsParagraph>
+              <strong className="text-[#F4F4F6]">
+                What happens to my data if I stop using RICO?
+              </strong>
+              <br />
+              Because everything is stored locally on your machine in standard open formats, you own
+              your data completely. You can export your spreadsheets and logs or delete your local
+              database at any time with zero lock-in.
+            </DocsParagraph>
+            <DocsCallout title="Your money and data stay yours">
+              RICO never custodies user funds and keeps your financial ledger locally on your device
+              by default. You stay in full control of every approval and every file.
+            </DocsCallout>
+          </DocsSection>
+
+          <DocsSection id="global-and-offline-ai" title="Global Payments & Offline AI">
+            <DocsParagraph>
+              <strong className="text-[#F4F4F6]">
+                Does RICO work outside the US (including Pakistan, Europe, and Asia)?
+              </strong>
+              <br />
+              Yes. RICO is built for users worldwide—including Pakistan, Europe, the UK, Canada, and
+              across Asia. You can track budgets in your home currency (such as PKR, EUR, GBP, AED,
+              INR, or USD), audit international software bills, and get clear warnings about foreign
+              exchange (FX) conversion fees before you pay.
+            </DocsParagraph>
+            <DocsParagraph>
+              <strong className="text-[#F4F4F6]">
+                Can I use RICO if PayPal is not available in my country?
+              </strong>
+              <br />
+              Yes. PayPal is completely optional. Even in countries where PayPal is unavailable or
+              restricted (such as Pakistan), you can use RICO&apos;s local budget guardrails,
+              subscription and invoice audits, receipt tracking, and free student or startup credit
+              playbooks with your local currency and existing payment methods.
+            </DocsParagraph>
+            <DocsParagraph>
+              <strong className="text-[#F4F4F6]">
+                Can I run RICO offline with free AI models?
+              </strong>
+              <br />
+              Yes. You do not have to pay for cloud AI subscriptions to use RICO. You can connect
+              RICO to free local AI models running on your own computer using tools like Ollama or
+              LM Studio, so your budget questions, receipt checks, and playbooks work privately and
+              offline with zero API fees.
+            </DocsParagraph>
+          </DocsSection>
+
+          <DocsSection id="general-architecture" title="General & Architecture">
             <DocsParagraph>
               <strong className="text-[#F4F4F6]">What is RICO?</strong>
               <br />
