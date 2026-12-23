@@ -138,6 +138,275 @@ export function ChangelogMainShell() {
         data-pencil-name="Changelog Releases List"
         className="box-border w-[960px] h-fit shrink-0 flex flex-col gap-0 p-[12px_0px_0px_0px] justify-start items-start bg-[#09090B]"
       >
+        {/* Release 1.2.0 */}
+        <div
+          data-pencil-id="Rel120"
+          data-pencil-name="Release 1.2.0"
+          className="[box-sizing:content-box] w-[960px] h-fit shrink-0 flex flex-row gap-[48px] p-[40px_0px] justify-start items-start bg-[#09090B] [border-width:1px_0px_0px_0px] [border-style:solid] [border-color:#FFFFFF14] [margin:-0.5px_0px_0px_0px]"
+        >
+          <div
+            data-pencil-id="Rel120Meta"
+            data-pencil-name="1.2.0 Meta"
+            className="box-border w-[176px] shrink-0 h-fit flex flex-col gap-[6px] justify-start items-start"
+          >
+            <div
+              data-pencil-id="Rel120Ver"
+              data-pencil-name="1.2.0 Version"
+              className="text-[20px]/[normal] box-border text-[#F4F4F6] font-[Geist,system-ui,sans-serif] font-semibold tracking-[-0.4px] text-left [white-space:nowrap]"
+            >
+              1.2.0
+            </div>
+            <div
+              data-pencil-id="Rel120Date"
+              data-pencil-name="1.2.0 Date"
+              className="text-[14px]/[normal] box-border text-[#F4F4F66B] font-[Geist,system-ui,sans-serif] font-normal text-left [white-space:nowrap]"
+            >
+              December 16, 2026
+            </div>
+            <div
+              data-pencil-id="Rel120Latest"
+              data-pencil-name="1.2.0 Latest Pill"
+              className="box-border w-fit h-[22px] shrink-0 flex flex-row gap-0 p-[0px_9px] justify-center items-center [outline:1px_solid_#FFFFFF33] [outline-offset:-0.5px] rounded-[999px]"
+            >
+              <div
+                data-pencil-id="Rel120LatestLbl"
+                data-pencil-name="Latest Label"
+                className="text-[12px]/[normal] box-border text-[#F4F4F6A3] font-[Geist,system-ui,sans-serif] font-medium text-left [white-space:nowrap]"
+              >
+                Latest
+              </div>
+            </div>
+          </div>
+
+          <div
+            data-pencil-id="Rel120Body"
+            data-pencil-name="1.2.0 Body"
+            className="box-border w-[736px] shrink-0 h-fit flex flex-col gap-0 justify-start items-start"
+          >
+            <div
+              data-pencil-id="Rel120Headline"
+              data-pencil-name="1.2.0 Headline"
+              className="text-[33.6px]/[37px] box-border text-[#F4F4F6] font-[Geist,system-ui,sans-serif] font-semibold tracking-[-1.176px] text-left"
+            >
+              Local-First Desktop, Community Playbooks &amp; Global SDK
+            </div>
+            <div
+              data-pencil-id="Rel120SummaryWrap"
+              data-pencil-name="1.2.0 Summary Wrap"
+              className="box-border w-full h-fit shrink-0 flex flex-row gap-0 p-[14px_0px_0px_0px] justify-start items-start"
+            >
+              <div
+                data-pencil-id="Rel120Summary"
+                data-pencil-name="1.2.0 Summary"
+                className="text-[17px]/[26px] box-border text-[#F4F4F6A3] font-[Geist,system-ui,sans-serif] font-normal text-left"
+              >
+                A major leap toward local-first personal finance: a new desktop workspace with
+                isolated Spaces, six new community SKILL.md playbooks, multi-currency formatting
+                improvements, and developer SDK guardrails.
+              </div>
+            </div>
+
+            <div
+              data-pencil-id="Rel120Highlights"
+              data-pencil-name="1.2.0 Highlights"
+              className="box-border w-full h-fit shrink-0 flex flex-col gap-[12px] p-[32px_0px_0px_0px] justify-start items-start"
+            >
+              <div
+                data-pencil-id="Rel120HHeading"
+                data-pencil-name="1.2.0 Highlights Heading"
+                className="text-[14px]/[normal] box-border text-[#F4F4F6] font-[Geist,system-ui,sans-serif] font-semibold tracking-[-0.07px] text-left [white-space:nowrap]"
+              >
+                Highlights
+              </div>
+              <div
+                data-pencil-id="Rel120HList"
+                data-pencil-name="1.2.0 Highlights List"
+                className="box-border w-full h-fit shrink-0 flex flex-col gap-[10px] justify-start items-start"
+              >
+                <BulletItem
+                  itemId="Rel120I1"
+                  itemName="1.2.0 Item 1"
+                  wrapId="Rel120W1"
+                  wrapName="1.2.0 Dot Wrap 1"
+                  dotId="Rel120D1"
+                  dotName="1.2.0 Dot 1"
+                  textId="Rel120T1"
+                  textName="1.2.0 Text 1"
+                  flexText
+                >
+                  New local-first desktop experience featuring 60-second onboarding, isolated
+                  Spaces, Library hub, Voice Call modal, Ideas and Goals pages, Live Control, and a
+                  12-page Settings panel.
+                </BulletItem>
+                <BulletItem
+                  itemId="Rel120I2"
+                  itemName="1.2.0 Item 2"
+                  wrapId="Rel120W2"
+                  wrapName="1.2.0 Dot Wrap 2"
+                  dotId="Rel120D2"
+                  dotName="1.2.0 Dot 2"
+                  textId="Rel120T2"
+                  textName="1.2.0 Text 2"
+                  flexText
+                >
+                  Added six community finance playbooks to the Skill Store: Student Free-Tools &amp;
+                  Credits, Freelancer Cash-Flow &amp; Emergency Fund, Cloud &amp; AI API Cost
+                  Hygiene, Annual vs Monthly Subscription Audit, First-Time Budget Setup, and
+                  Founder Credits Hunter.
+                </BulletItem>
+                <BulletItem
+                  itemId="Rel120I3"
+                  itemName="1.2.0 Item 3"
+                  wrapId="Rel120W3"
+                  wrapName="1.2.0 Dot Wrap 3"
+                  dotId="Rel120D3"
+                  dotName="1.2.0 Dot 3"
+                  textId="Rel120T3"
+                  textName="1.2.0 Text 3"
+                  flexText
+                >
+                  Launched the multi-platform repository structure (desktop Tauri shell, browser
+                  extension bridge, protocol schemas, and mobile companion tracks) alongside the
+                  deterministic SDK price verifier and zero-dependency Python client (rico-py).
+                </BulletItem>
+                <BulletItem
+                  itemId="Rel120I4"
+                  itemName="1.2.0 Item 4"
+                  wrapId="Rel120W4"
+                  wrapName="1.2.0 Dot Wrap 4"
+                  dotId="Rel120D4"
+                  dotName="1.2.0 Dot 4"
+                  textId="Rel120T4"
+                  textName="1.2.0 Text 4"
+                  flexText
+                >
+                  Improved global number and currency formatting across nine fiat currencies
+                  (including yen-specific precision) and added automated edge-case test coverage.
+                </BulletItem>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        {/* Release 1.1.0 */}
+        <div
+          data-pencil-id="Rel110"
+          data-pencil-name="Release 1.1.0"
+          className="[box-sizing:content-box] w-[960px] h-fit shrink-0 flex flex-row gap-[48px] p-[40px_0px] justify-start items-start bg-[#09090B] [border-width:1px_0px_0px_0px] [border-style:solid] [border-color:#FFFFFF14] [margin:-0.5px_0px_0px_0px]"
+        >
+          <div
+            data-pencil-id="Rel110Meta"
+            data-pencil-name="1.1.0 Meta"
+            className="box-border w-[176px] shrink-0 h-fit flex flex-col gap-[6px] justify-start items-start"
+          >
+            <div
+              data-pencil-id="Rel110Ver"
+              data-pencil-name="1.1.0 Version"
+              className="text-[20px]/[normal] box-border text-[#F4F4F6] font-[Geist,system-ui,sans-serif] font-semibold tracking-[-0.4px] text-left [white-space:nowrap]"
+            >
+              1.1.0
+            </div>
+            <div
+              data-pencil-id="Rel110Date"
+              data-pencil-name="1.1.0 Date"
+              className="text-[14px]/[normal] box-border text-[#F4F4F66B] font-[Geist,system-ui,sans-serif] font-normal text-left [white-space:nowrap]"
+            >
+              November 21, 2026
+            </div>
+          </div>
+
+          <div
+            data-pencil-id="Rel110Body"
+            data-pencil-name="1.1.0 Body"
+            className="box-border w-[736px] shrink-0 h-fit flex flex-col gap-0 justify-start items-start"
+          >
+            <div
+              data-pencil-id="Rel110Headline"
+              data-pencil-name="1.1.0 Headline"
+              className="text-[33.6px]/[37px] box-border text-[#F4F4F6] font-[Geist,system-ui,sans-serif] font-semibold tracking-[-1.176px] text-left"
+            >
+              Adaptive RicoUI, Spending Ledger &amp; Guardrail CI
+            </div>
+            <div
+              data-pencil-id="Rel110SummaryWrap"
+              data-pencil-name="1.1.0 Summary Wrap"
+              className="box-border w-full h-fit shrink-0 flex flex-row gap-0 p-[14px_0px_0px_0px] justify-start items-start"
+            >
+              <div
+                data-pencil-id="Rel110Summary"
+                data-pencil-name="1.1.0 Summary"
+                className="text-[17px]/[26px] box-border text-[#F4F4F6A3] font-[Geist,system-ui,sans-serif] font-normal text-left"
+              >
+                Self-contained generative UI cards, a redesigned Spending Ledger with full light
+                and dark themes, modular founder playbooks, and stricter automated security
+                guardrails.
+              </div>
+            </div>
+
+            <div
+              data-pencil-id="Rel110Highlights"
+              data-pencil-name="1.1.0 Highlights"
+              className="box-border w-full h-fit shrink-0 flex flex-col gap-[12px] p-[32px_0px_0px_0px] justify-start items-start"
+            >
+              <div
+                data-pencil-id="Rel110HHeading"
+                data-pencil-name="1.1.0 Highlights Heading"
+                className="text-[14px]/[normal] box-border text-[#F4F4F6] font-[Geist,system-ui,sans-serif] font-semibold tracking-[-0.07px] text-left [white-space:nowrap]"
+              >
+                Highlights
+              </div>
+              <div
+                data-pencil-id="Rel110HList"
+                data-pencil-name="1.1.0 Highlights List"
+                className="box-border w-full h-fit shrink-0 flex flex-col gap-[10px] justify-start items-start"
+              >
+                <BulletItem
+                  itemId="Rel110I1"
+                  itemName="1.1.0 Item 1"
+                  wrapId="Rel110W1"
+                  wrapName="1.1.0 Dot Wrap 1"
+                  dotId="Rel110D1"
+                  dotName="1.1.0 Dot 1"
+                  textId="Rel110T1"
+                  textName="1.1.0 Text 1"
+                  flexText
+                >
+                  Shipped Adaptive RicoUI with interactive live dashboards, streaming generative
+                  cards, live inspect links, and high-contrast light mode support.
+                </BulletItem>
+                <BulletItem
+                  itemId="Rel110I2"
+                  itemName="1.1.0 Item 2"
+                  wrapId="Rel110W2"
+                  wrapName="1.1.0 Dot Wrap 2"
+                  dotId="Rel110D2"
+                  dotName="1.1.0 Dot 2"
+                  textId="Rel110T2"
+                  textName="1.1.0 Text 2"
+                  flexText
+                >
+                  Redesigned the Spending Ledger workspace with full light/dark theme support and
+                  organized modular skills into core, finance-ops, and founder-playbooks folders.
+                </BulletItem>
+                <BulletItem
+                  itemId="Rel110I3"
+                  itemName="1.1.0 Item 3"
+                  wrapId="Rel110W3"
+                  wrapName="1.1.0 Dot Wrap 3"
+                  dotId="Rel110D3"
+                  dotName="1.1.0 Dot 3"
+                  textId="Rel110T3"
+                  textName="1.1.0 Text 3"
+                  flexText
+                >
+                  Hardened security and CI reliability: resolved CodeQL ReDoS and hostname
+                  validation alerts and enforced 7 static architectural guardrails on every PR.
+                </BulletItem>
+              </div>
+            </div>
+          </div>
+        </div>
+
         {/* Release 1.0.4 */}
         <div
           data-pencil-id="HHB3l"
@@ -162,19 +431,6 @@ export function ChangelogMainShell() {
               className="text-[14px]/[normal] box-border text-[#F4F4F66B] font-[Geist,system-ui,sans-serif] font-normal text-left [white-space:nowrap]"
             >
               October 28, 2026
-            </div>
-            <div
-              data-pencil-id="KQMu4"
-              data-pencil-name="1.0.4 Latest Pill"
-              className="box-border w-fit h-[22px] shrink-0 flex flex-row gap-0 p-[0px_9px] justify-center items-center [outline:1px_solid_#FFFFFF33] [outline-offset:-0.5px] rounded-[999px]"
-            >
-              <div
-                data-pencil-id="AwjkA"
-                data-pencil-name="Latest Label"
-                className="text-[12px]/[normal] box-border text-[#F4F4F6A3] font-[Geist,system-ui,sans-serif] font-medium text-left [white-space:nowrap]"
-              >
-                Latest
-              </div>
             </div>
           </div>
 
