@@ -2,6 +2,7 @@
 
 import React, { useMemo, useState } from "react";
 import { Transaction } from "./types";
+import { formatRelativeTime, formatExactTimestamp } from "@/lib/utils";
 import { ReceiptData } from "./ReceiptDialog";
 import {
   ArrowDown,
@@ -474,8 +475,11 @@ export function AgGridTransactionsTable({
                       {formatPaymentMethod(tx)}
                     </td>
 
-                    <td className="py-3.5 px-3 align-middle font-mono tabular-nums text-[12.5px] text-[var(--rico-text-base)] hidden sm:table-cell whitespace-nowrap">
-                      {tx.timestamp}
+                    <td
+                      title={formatExactTimestamp(tx.timestamp)}
+                      className="py-3.5 px-3 align-middle font-mono tabular-nums text-[12.5px] text-[var(--rico-text-base)] hidden sm:table-cell whitespace-nowrap"
+                    >
+                      {formatRelativeTime(tx.timestamp)}
                     </td>
 
                     <td className="py-3.5 px-3 align-middle whitespace-nowrap">

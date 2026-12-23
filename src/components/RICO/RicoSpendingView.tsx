@@ -9,6 +9,7 @@ import { AgGridTransactionsTable } from "@/components/dashboard/AgGridTransactio
 import { PersonaSavingsPanel } from "@/components/dashboard/PersonaSavingsPanel";
 import { InvoiceOcrPanel } from "@/components/dashboard/InvoiceOcrPanel";
 import { formatFiat } from "@/lib/format-number";
+import { formatRelativeTime, formatExactTimestamp } from "@/lib/utils";
 
 export type SpendingTabId =
   | "rules"
@@ -588,13 +589,19 @@ export function RicoSpendingView({
 
                               <td className="py-3.5 px-3 align-top text-[13px] text-[var(--rico-text-base)] leading-relaxed">
                                 <div>{log.details}</div>
-                                <div className="mt-1 font-mono tabular-nums text-[11.5px] text-[var(--rico-text-muted)] sm:hidden">
-                                  {log.timestamp}
+                                <div
+                                  title={formatExactTimestamp(log.timestamp)}
+                                  className="mt-1 font-mono tabular-nums text-[11.5px] text-[var(--rico-text-muted)] sm:hidden"
+                                >
+                                  {formatRelativeTime(log.timestamp)}
                                 </div>
                               </td>
 
-                              <td className="py-3.5 pl-3 pr-4 align-top text-right font-mono tabular-nums text-[12px] text-[var(--rico-text-base)] whitespace-nowrap hidden sm:table-cell">
-                                {log.timestamp}
+                              <td
+                                title={formatExactTimestamp(log.timestamp)}
+                                className="py-3.5 pl-3 pr-4 align-top text-right font-mono tabular-nums text-[12px] text-[var(--rico-text-base)] whitespace-nowrap hidden sm:table-cell"
+                              >
+                                {formatRelativeTime(log.timestamp)}
                               </td>
                             </tr>
                           );
