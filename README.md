@@ -51,7 +51,7 @@ We are moving RicoAgent to a local-first desktop app so your financial data stay
 
 ## Tests and contributing
 
-Contributions are welcome. Check [open issues](https://github.com/abrarnasirjaffari/RicoAgent/issues) to get started.
+Contributions are welcome. New here? Start with the beginner-friendly [CONTRIBUTING.md](CONTRIBUTING.md) guide (Windows, macOS, and Linux setup), then check [open issues](https://github.com/abrarnasirjaffari/RicoAgent/issues) to get started.
 
 ```bash
 npm --prefix website install
@@ -87,21 +87,35 @@ Thanks to everyone helping build RicoAgent. New contributors are added here auto
       </a>
     </td>
     <td align="center" valign="top" width="120">
-      <a href="https://github.com/BlazedLith">
-        <img src="https://avatars.githubusercontent.com/u/128648028?v=4&amp;s=100" width="64" height="64" alt="BlazedLith" /><br />
-        <sub><b>@BlazedLith</b></sub>
-      </a>
-    </td>
-    <td align="center" valign="top" width="120">
       <a href="https://github.com/saad0-0hehe">
         <img src="https://avatars.githubusercontent.com/u/190999540?v=4&amp;s=100" width="64" height="64" alt="saad0-0hehe" /><br />
         <sub><b>@saad0-0hehe</b></sub>
       </a>
     </td>
     <td align="center" valign="top" width="120">
+      <a href="https://github.com/BlazedLith">
+        <img src="https://avatars.githubusercontent.com/u/128648028?v=4&amp;s=100" width="64" height="64" alt="BlazedLith" /><br />
+        <sub><b>@BlazedLith</b></sub>
+      </a>
+    </td>
+    <td align="center" valign="top" width="120">
       <a href="https://github.com/BernardoCarvajal">
         <img src="https://avatars.githubusercontent.com/u/163200059?v=4&amp;s=100" width="64" height="64" alt="BernardoCarvajal" /><br />
         <sub><b>@BernardoCarvajal</b></sub>
+      </a>
+    </td>
+    <td align="center" valign="top" width="120">
+      <a href="https://github.com/faisaliqbalkhattak">
+        <img src="https://avatars.githubusercontent.com/u/155758917?v=4&amp;s=100" width="64" height="64" alt="faisaliqbalkhattak" /><br />
+        <sub><b>@faisaliqbalkhattak</b></sub>
+      </a>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" valign="top" width="120">
+      <a href="https://github.com/daytonruell">
+        <img src="https://avatars.githubusercontent.com/u/361657369?v=4&amp;s=100" width="64" height="64" alt="daytonruell" /><br />
+        <sub><b>@daytonruell</b></sub>
       </a>
     </td>
     <td align="center" valign="top" width="120">
